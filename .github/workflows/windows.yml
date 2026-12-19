@@ -184,6 +184,7 @@ jobs:
           node scripts/generate-changelog.mjs `
             --version $env:APP_VERSION `
             --to HEAD `
+            --repo $env:CRAFTSHELF_UPDATER_REPO `
             --json-out $changelogJson `
             --md-out $releaseNotesMd
           if ($LASTEXITCODE -ne 0) {

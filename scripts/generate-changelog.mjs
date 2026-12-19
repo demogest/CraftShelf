@@ -32,6 +32,7 @@ Options:
   --version <ver>     Release version (e.g. 0.2.0). Defaults to package.json version.
   --from <tag>        Start tag/ref (exclusive). Auto-detects previous v* tag if omitted.
   --to <ref>          End ref (inclusive). Default: HEAD
+  --repo <owner/repo> GitHub repository for clickable commit/compare links (auto-detected if omitted)
   --json-out <path>   Write structured changelog JSON to this file
   --md-out <path>     Write Markdown release notes to this file
   -h, --help          Show this help message
@@ -43,6 +44,7 @@ function parseArgs(argv) {
     version: "",
     from: "",
     to: "HEAD",
+    repo: "",
     jsonOut: "",
     mdOut: "",
   };
@@ -64,6 +66,8 @@ function parseArgs(argv) {
       opts.from = readNext();
     } else if (arg === "--to") {
       opts.to = readNext();
+    } else if (arg === "--repo") {
+      opts.repo = readNext();
     } else if (arg === "--json-out") {
       opts.jsonOut = readNext();
     } else if (arg === "--md-out") {
@@ -156,12 +160,39 @@ function classifyCommit(subject, body) {
   return { kind: "other", scope, summary };
 }
 
+function normalizeRepoSlug(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const trimmed = raw.trim().replace(/\.git$/i, "");
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  const urlMatch = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/i.exec(trimmed);
+  return urlMatch ? urlMatch[1] : "";
+}
+
+function detectRepoSlug(explicitRepo) {
+  for (const candidate of [
+    explicitRepo,
+    process.env.CRAFTSHELF_UPDATER_REPO,
+    process.env.GITHUB_REPOSITORY,
+  ]) {
+    const slug = normalizeRepoSlug(candidate);
+    if (slug) return slug;
+  }
+  try {
+    const remoteUrl = runGit(["remote", "get-url", "origin"]).trim();
+    return normalizeRepoSlug(remoteUrl);
+  } catch {
+    return "";
+  }
+}
+
 function readCommits(fromTag, toRef) {
   const range = fromTag ? `${fromTag}..${toRef}` : toRef;
   const raw = runGit([
     "log",
     "--no-merges",
-    "--format=%h%x1f%s%x1f%b%x1e",
+    "--format=%H%x1f%h%x1f%s%x1f%b%x1e",
     range,
   ]);
 
@@ -169,12 +200,13 @@ function readCommits(fromTag, toRef) {
   for (const record of raw.split("\x1e")) {
     const trimmed = record.replace(/^\r?\n+/, "");
     if (!trimmed) continue;
-    const [hashRaw, subjectRaw, ...bodyParts] = trimmed.split("\x1f");
+    const [fullHashRaw, hashRaw, subjectRaw, ...bodyParts] = trimmed.split("\x1f");
+    const fullHash = (fullHashRaw || "").trim();
     const hash = (hashRaw || "").trim();
     const subject = (subjectRaw || "").trim();
     const body = bodyParts.join("\x1f").trim();
     if (!hash || !subject) continue;
-    commits.push({ hash, subject, body });
+    commits.push({ fullHash: fullHash || hash, hash, subject, body });
   }
   return commits;
 }
@@ -189,6 +221,7 @@ function buildChangelogSections(commits) {
       scope,
       summary,
       hash: commit.hash,
+      fullHash: commit.fullHash,
     });
   }
 
@@ -206,11 +239,29 @@ function buildChangelogSections(commits) {
   return sections;
 }
 
-function renderMarkdown(version, fromTag, toRef, sections) {
+function stripInternalFields(sections) {
+  return sections.map((section) => ({
+    kind: section.kind,
+    title: section.title,
+    items: section.items.map(({ scope, summary, hash }) => ({
+      scope,
+      summary,
+      hash,
+    })),
+  }));
+}
+
+function renderMarkdown(version, fromTag, toRef, repoSlug, sections) {
   const lines = [`## CraftShelf v${version} 更新日志`, ""];
 
   if (fromTag) {
-    lines.push(`> 变更范围：\`${fromTag}..${toRef}\``, "");
+    const compareTo = toRef === "HEAD" ? `v${version}` : toRef;
+    if (repoSlug) {
+      const compareUrl = `https://github.com/${repoSlug}/compare/${fromTag}...${compareTo}`;
+      lines.push(`> 变更范围：[\`${fromTag}...${compareTo}\`](${compareUrl})`, "");
+    } else {
+      lines.push(`> 变更范围：\`${fromTag}..${toRef}\``, "");
+    }
   }
 
   if (sections.length === 0) {
@@ -222,7 +273,10 @@ function renderMarkdown(version, fromTag, toRef, sections) {
     lines.push(`### ${section.title}`, "");
     for (const item of section.items) {
       const scopePrefix = item.scope ? `**${item.scope}**：` : "";
-      lines.push(`- ${scopePrefix}${item.summary} (\`${item.hash}\`)`);
+      const hashRef = repoSlug
+        ? `[\`${item.hash}\`](https://github.com/${repoSlug}/commit/${item.fullHash || item.hash})`
+        : `\`${item.hash}\``;
+      lines.push(`- ${scopePrefix}${item.summary} (${hashRef})`);
     }
     lines.push("");
   }
@@ -247,10 +301,12 @@ function main() {
 
   const toRef = opts.to.trim() || "HEAD";
   const fromTag = opts.from.trim() ? opts.from.trim() : detectPreviousTag(toRef);
+  const repoSlug = detectRepoSlug(opts.repo);
 
   const commits = readCommits(fromTag, toRef);
-  const changelogSections = buildChangelogSections(commits);
-  const notes = renderMarkdown(version, fromTag, toRef, changelogSections);
+  const sectionsWithFullHash = buildChangelogSections(commits);
+  const notes = renderMarkdown(version, fromTag, toRef, repoSlug, sectionsWithFullHash);
+  const changelogSections = stripInternalFields(sectionsWithFullHash);
 
   const result = {
     version,

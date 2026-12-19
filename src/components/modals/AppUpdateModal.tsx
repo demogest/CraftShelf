@@ -158,6 +158,20 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
     await startAppUpdate();
   };
 
+  const repoBaseUrl = (() => {
+    const match = /^(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/releases\//.exec(
+      info.releaseUrl || "",
+    );
+    return match ? match[1] : null;
+  })();
+
+  const handleOpenCommit = (hash: string) => {
+    if (!repoBaseUrl || !/^[0-9a-fA-F]{7,40}$/.test(hash)) return;
+    void api.openExternalUrl(`${repoBaseUrl}/commit/${hash}`).catch((e) => {
+      pushToast("error", `打开提交链接失败: ${String(e)}`);
+    });
+  };
+
   const renderSection = (section: ChangelogSection, idx: number) => {
     const meta = getSectionMeta(section.kind);
     const Icon = meta.icon;
@@ -175,30 +189,45 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
           </span>
         </div>
         <ul className="space-y-1 pl-1">
-          {section.items.map((item, itemIdx) => (
-            <li
-              key={`${item.hash}-${itemIdx}`}
-              className="flex items-start gap-2 text-xs leading-relaxed text-[var(--text-secondary)]"
-            >
-              <span
-                aria-hidden="true"
-                className={`w-1.5 h-1.5 rounded-full mt-2 shrink-0 opacity-80 ${meta.dotClass}`}
-              />
-              <span className="min-w-0 flex-1 break-words">
-                {item.scope && (
-                  <span className="inline-flex items-center px-1.5 py-0.5 mr-1.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[10px] text-[var(--text-secondary)] align-baseline">
-                    {item.scope}
-                  </span>
-                )}
-                <span className="text-[var(--text-primary)]">{item.summary}</span>
-              </span>
-              {item.hash && (
-                <code className="shrink-0 font-mono text-[10px] text-[var(--text-faint)] pt-0.5 select-text">
-                  {item.hash.slice(0, 7)}
-                </code>
-              )}
-            </li>
-          ))}
+          {section.items.map((item, itemIdx) => {
+            const shortHash = item.hash ? item.hash.slice(0, 7) : "";
+            const canOpenCommit = Boolean(repoBaseUrl && /^[0-9a-fA-F]{7,40}$/.test(item.hash));
+            return (
+              <li
+                key={`${item.hash}-${itemIdx}`}
+                className="flex items-start gap-2 text-xs leading-relaxed text-[var(--text-secondary)]"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`w-1.5 h-1.5 rounded-full mt-2 shrink-0 opacity-80 ${meta.dotClass}`}
+                />
+                <span className="min-w-0 flex-1 break-words">
+                  {item.scope && (
+                    <span className="inline-flex items-center px-1.5 py-0.5 mr-1.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[10px] text-[var(--text-secondary)] align-baseline">
+                      {item.scope}
+                    </span>
+                  )}
+                  <span className="text-[var(--text-primary)]">{item.summary}</span>
+                </span>
+                {shortHash &&
+                  (canOpenCommit ? (
+                    <Tooltip content={`在 GitHub 查看提交 ${shortHash}`}>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenCommit(item.hash)}
+                        className="shrink-0 font-mono text-[10px] text-[var(--text-faint)] hover:text-[var(--accent-text)] hover:underline pt-0.5 transition-colors cursor-pointer"
+                      >
+                        {shortHash}
+                      </button>
+                    </Tooltip>
+                  ) : (
+                    <code className="shrink-0 font-mono text-[10px] text-[var(--text-faint)] pt-0.5 select-text">
+                      {shortHash}
+                    </code>
+                  ))}
+              </li>
+            );
+          })}
         </ul>
       </div>
     );
