@@ -1580,12 +1580,110 @@ fn test_ms_auth_helpers_uuid_jwt_xsts_and_client_id() {
 
     let tmp = TempDir::new().unwrap();
     let db = Database::open(&tmp.path().join("craftshelf.db")).unwrap();
+
+    // Compile-time feature gate helper consistency (never breaks when enabled in future builds)
+    assert!(!crate::core::app_config::parse_bool_flag(None));
+    assert!(!crate::core::app_config::parse_bool_flag(Some("")));
+    assert!(!crate::core::app_config::parse_bool_flag(Some("false")));
+    assert!(!crate::core::app_config::parse_bool_flag(Some("0")));
+    assert!(crate::core::app_config::parse_bool_flag(Some("true")));
+    assert!(crate::core::app_config::parse_bool_flag(Some("TRUE")));
+    assert!(crate::core::app_config::parse_bool_flag(Some(" 1 ")));
+
+    let cfg = crate::core::ms_auth::get_config_status(&db).unwrap();
+    assert_eq!(cfg.enabled, crate::core::ms_auth::ms_auth_enabled());
+
+    // Parameterized config status validation matrix
+    let disabled_cfg = crate::core::ms_auth::compute_config_status(false, Some(valid_id), None);
+    assert!(!disabled_cfg.enabled);
+    assert!(disabled_cfg.effective_configured);
+    assert_eq!(disabled_cfg.source, "builtin");
+    assert_eq!(disabled_cfg.reason.as_deref(), Some("disabled"));
+
+    let missing_cfg = crate::core::ms_auth::compute_config_status(true, None, None);
+    assert!(missing_cfg.enabled);
+    assert!(!missing_cfg.effective_configured);
+    assert_eq!(missing_cfg.source, "none");
+    assert_eq!(missing_cfg.reason.as_deref(), Some("missing"));
+
+    let invalid_cfg = crate::core::ms_auth::compute_config_status(true, Some("not-a-uuid"), None);
+    assert!(!invalid_cfg.effective_configured);
+    assert!(!invalid_cfg.has_builtin_client_id);
+    assert_eq!(invalid_cfg.reason.as_deref(), Some("invalid"));
+
+    let custom_override = crate::core::ms_auth::compute_config_status(
+        true,
+        Some(valid_id),
+        Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+    );
+    assert!(custom_override.effective_configured);
+    assert!(custom_override.has_builtin_client_id);
+    assert_eq!(custom_override.source, "custom");
+    assert_eq!(custom_override.reason, None);
+
+    // Invalid custom Client ID must NOT silently fall back to valid builtin ID
+    let invalid_custom_over_builtin = crate::core::ms_auth::compute_config_status(
+        true,
+        Some(valid_id),
+        Some("bad-custom-id"),
+    );
+    assert!(!invalid_custom_over_builtin.effective_configured);
+    assert!(invalid_custom_over_builtin.has_builtin_client_id);
+    assert_eq!(invalid_custom_over_builtin.source, "none");
+    assert_eq!(invalid_custom_over_builtin.reason.as_deref(), Some("invalid"));
+
     db.set_ms_auth_client_id(Some("12345678-1234-abcd-1234-1234567890ab"))
         .unwrap();
     assert_eq!(
         resolve_client_id(&db).unwrap(),
         "12345678-1234-abcd-1234-1234567890ab"
     );
+    db.set_ms_auth_client_id(None).unwrap();
+
+    // CurseForge API key encryption, transactional legacy migration, corrupted ciphertext recovery, and non-exposure
+    let sample_cf_key = "$2a$10$abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJKLMNOPQ";
+    db.set_setting(
+        crate::core::app_config::SETTING_CURSEFORGE_API_KEY_LEGACY,
+        Some(sample_cf_key),
+    )
+    .unwrap();
+    // Unmigrated plaintext must NOT be reported as encrypted-configured
+    assert!(!db
+        .get_config(&tmp.path().to_string_lossy())
+        .unwrap()
+        .has_curseforge_api_key);
+    // Even if an undecryptable/corrupted encrypted blob exists alongside legacy plaintext,
+    // migration must overwrite it with a valid encrypted copy and remove legacy plaintext atomically.
+    db.set_setting(
+        crate::core::app_config::SETTING_CURSEFORGE_API_KEY_ENC,
+        Some("dpapi:v1:!!!not-valid-base64!!!"),
+    )
+    .unwrap();
+    crate::core::app_config::migrate_legacy_curseforge_key(&db).unwrap();
+    assert!(db
+        .get_setting(crate::core::app_config::SETTING_CURSEFORGE_API_KEY_LEGACY)
+        .unwrap()
+        .is_none());
+    let stored_enc = db
+        .get_setting(crate::core::app_config::SETTING_CURSEFORGE_API_KEY_ENC)
+        .unwrap()
+        .expect("encrypted CurseForge key should be stored");
+    assert_ne!(stored_enc, sample_cf_key);
+    assert_eq!(
+        crate::core::app_config::get_curseforge_api_key(&db)
+            .unwrap()
+            .as_deref(),
+        Some(sample_cf_key)
+    );
+    let app_cfg = db
+        .get_config(&tmp.path().to_string_lossy())
+        .unwrap();
+    assert!(app_cfg.has_curseforge_api_key);
+    crate::core::app_config::set_curseforge_api_key(&db, None).unwrap();
+    assert!(!db
+        .get_config(&tmp.path().to_string_lossy())
+        .unwrap()
+        .has_curseforge_api_key);
 }
 
 #[test]
@@ -1749,4 +1847,182 @@ fn test_avatar_storage_validation_and_persistence() {
 
     storage.remove_avatar(uuid);
     assert!(storage.read_avatar(uuid).unwrap().is_none());
+}
+
+#[test]
+fn test_updater_db_settings_persistence_and_config_contract() {
+    use crate::core::updater_config::{
+        MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM, MIRROR_MODE_OFFICIAL, SETTING_UPDATE_AUTO_CHECK,
+        SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
+        SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let storage = CasStorage::new(tmp.path()).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+    let data_dir = storage.data_dir().to_string_lossy().to_string();
+
+    // 1. Safe backward-compatible defaults on a fresh DB
+    let cfg = db.get_config(&data_dir).unwrap();
+    assert_eq!(cfg.app_version, crate::core::app_config::APP_VERSION);
+    assert!(matches!(cfg.install_kind.as_str(), "portable" | "nsis"));
+    assert!(cfg.update_auto_check);
+    assert_eq!(cfg.update_mirror_mode, MIRROR_MODE_AUTO);
+    assert_eq!(cfg.update_custom_mirror_url, None);
+    assert!(cfg.update_custom_fallback);
+    assert_eq!(cfg.update_ignored_version, None);
+
+    // Verify camelCase JSON contract matches frontend TypeScript types 1:1
+    let json_val = serde_json::to_value(&cfg).unwrap();
+    assert!(json_val.get("appVersion").is_some());
+    assert!(json_val.get("installKind").is_some());
+    assert_eq!(json_val["updateAutoCheck"], serde_json::json!(true));
+    assert_eq!(json_val["updateMirrorMode"], serde_json::json!("auto"));
+    assert_eq!(json_val["updateCustomMirrorUrl"], serde_json::Value::Null);
+    assert_eq!(json_val["updateCustomFallback"], serde_json::json!(true));
+    assert_eq!(json_val["updateIgnoredVersion"], serde_json::Value::Null);
+
+    // 2. Persist custom mirror settings atomically and verify roundtrip
+    db.set_settings_atomic(&[
+        (SETTING_UPDATE_AUTO_CHECK, Some("0")),
+        (SETTING_UPDATE_MIRROR_MODE, Some(MIRROR_MODE_CUSTOM)),
+        (
+            SETTING_UPDATE_CUSTOM_MIRROR_URL,
+            Some("https://mirror.example.com/{path}"),
+        ),
+        (SETTING_UPDATE_CUSTOM_FALLBACK, Some("0")),
+        (SETTING_UPDATE_IGNORED_VERSION, Some("0.2.0")),
+    ])
+    .unwrap();
+
+    let cfg2 = db.get_config(&data_dir).unwrap();
+    assert!(!cfg2.update_auto_check);
+    assert_eq!(cfg2.update_mirror_mode, MIRROR_MODE_CUSTOM);
+    assert_eq!(
+        cfg2.update_custom_mirror_url.as_deref(),
+        Some("https://mirror.example.com/{path}")
+    );
+    assert!(!cfg2.update_custom_fallback);
+    assert_eq!(cfg2.update_ignored_version.as_deref(), Some("0.2.0"));
+
+    // 3. Switch to official & clear ignored version
+    db.set_settings_atomic(&[
+        (SETTING_UPDATE_AUTO_CHECK, Some("1")),
+        (SETTING_UPDATE_MIRROR_MODE, Some(MIRROR_MODE_OFFICIAL)),
+        (SETTING_UPDATE_IGNORED_VERSION, None),
+    ])
+    .unwrap();
+
+    let cfg3 = db.get_config(&data_dir).unwrap();
+    assert!(cfg3.update_auto_check);
+    assert_eq!(cfg3.update_mirror_mode, MIRROR_MODE_OFFICIAL);
+    assert_eq!(cfg3.update_ignored_version, None);
+}
+
+#[test]
+fn test_updater_ipc_models_json_contract() {
+    use crate::models::{
+        AppUpdateInfo, AppUpdateProgressEvent, ApplyAppUpdateResult, ChangelogItem,
+        ChangelogSection, MirrorTestResult, UpdateSettingsInput,
+    };
+
+    let info = AppUpdateInfo {
+        has_update: true,
+        current_version: "0.1.0".into(),
+        latest_version: "0.2.0".into(),
+        tag: "v0.2.0".into(),
+        pub_date: "2026-12-19T12:00:00Z".into(),
+        release_url: "https://github.com/demogest/CraftShelf/releases/tag/v0.2.0".into(),
+        notes: "## 更新日志".into(),
+        changelog_sections: vec![ChangelogSection {
+            kind: "feat".into(),
+            title: "新功能".into(),
+            items: vec![ChangelogItem {
+                scope: Some("updater".into()),
+                summary: "自动更新".into(),
+                hash: "1234567".into(),
+            }],
+        }],
+        install_kind: "portable".into(),
+        asset_filename: "CraftShelf-Portable-v0.2.0-win-x64.zip".into(),
+        asset_size: 1024,
+        asset_sha256: "a".repeat(64),
+        source_label: "内置镜像 (gh-proxy.org)".into(),
+        is_ignored: false,
+        is_dev_build: true,
+        signature_verified: true,
+    };
+    let v = serde_json::to_value(&info).unwrap();
+    for key in [
+        "hasUpdate",
+        "currentVersion",
+        "latestVersion",
+        "tag",
+        "pubDate",
+        "releaseUrl",
+        "notes",
+        "changelogSections",
+        "installKind",
+        "assetFilename",
+        "assetSize",
+        "assetSha256",
+        "sourceLabel",
+        "isIgnored",
+        "isDevBuild",
+        "signatureVerified",
+    ] {
+        assert!(v.get(key).is_some(), "missing camelCase key: {key}");
+    }
+
+    let evt = AppUpdateProgressEvent {
+        stage: "downloading".into(),
+        downloaded_bytes: 512,
+        total_bytes: 1024,
+        speed_bytes_per_sec: 256,
+        source_label: "GitHub 官方直连".into(),
+        message: "downloading".into(),
+    };
+    let ev = serde_json::to_value(&evt).unwrap();
+    for key in [
+        "stage",
+        "downloadedBytes",
+        "totalBytes",
+        "speedBytesPerSec",
+        "sourceLabel",
+        "message",
+    ] {
+        assert!(ev.get(key).is_some(), "missing camelCase key: {key}");
+    }
+
+    let test_res = MirrorTestResult {
+        ok: true,
+        source_label: "GitHub 官方直连".into(),
+        latency_ms: 120,
+        latest_version: Some("0.2.0".into()),
+        error: None,
+    };
+    let tr = serde_json::to_value(&test_res).unwrap();
+    for key in ["ok", "sourceLabel", "latencyMs", "latestVersion", "error"] {
+        assert!(tr.get(key).is_some(), "missing camelCase key: {key}");
+    }
+
+    let apply_res = ApplyAppUpdateResult {
+        started_external_updater: false,
+        install_kind: "portable".into(),
+        message: "dev".into(),
+    };
+    let ar = serde_json::to_value(&apply_res).unwrap();
+    for key in ["startedExternalUpdater", "installKind", "message"] {
+        assert!(ar.get(key).is_some(), "missing camelCase key: {key}");
+    }
+
+    let settings: UpdateSettingsInput = serde_json::from_value(serde_json::json!({
+        "autoCheck": true,
+        "mirrorMode": "custom",
+        "customMirrorUrl": "https://mirror.example.com/{path}",
+        "customFallback": true
+    }))
+    .unwrap();
+    assert!(settings.auto_check);
+    assert_eq!(settings.mirror_mode, "custom");
 }

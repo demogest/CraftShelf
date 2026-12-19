@@ -6,6 +6,9 @@ import type {
   AccountSummary,
   AddonOpResult,
   AppConfig,
+  AppUpdateInfo,
+  AppUpdateProgressEvent,
+  ApplyAppUpdateResult,
   ApplyUpdateItem,
   ApplyUpdatesResult,
   AttachAddonRequest,
@@ -35,6 +38,7 @@ import type {
   MarketSearchResult,
   MarketVersionFile,
   MigrateDataDirResult,
+  MirrorTestResult,
   ModInfo,
   ModUpdateItem,
   MsAuthConfigStatus,
@@ -53,6 +57,7 @@ import type {
   SyncResult,
   SystemEnvSummary,
   UpdatePresetInput,
+  UpdateSettingsInput,
 } from "../types";
 
 export const api = {
@@ -67,6 +72,17 @@ export const api = {
   migrateDataDir: (targetDir: string | null, usePortable: boolean) =>
     invoke<MigrateDataDirResult>("migrate_data_dir", { targetDir, usePortable }),
   restartApp: () => invoke<void>("restart_app"),
+
+  // App Auto-Updater
+  checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
+  downloadAndApplyAppUpdate: () => invoke<ApplyAppUpdateResult>("download_and_apply_app_update"),
+  cancelAppUpdate: () => invoke<boolean>("cancel_app_update"),
+  saveUpdateSettings: (input: UpdateSettingsInput) =>
+    invoke<AppConfig>("save_update_settings", { input }),
+  setIgnoredUpdateVersion: (version: string | null) =>
+    invoke<AppConfig>("set_ignored_update_version", { version }),
+  testUpdateMirror: (mode: string, customUrl: string | null) =>
+    invoke<MirrorTestResult>("test_update_mirror", { mode, customUrl }),
 
   // Accounts & Microsoft Official Auth
   listAccounts: () => invoke<AccountSummary[]>("list_accounts"),
@@ -260,4 +276,6 @@ export const api = {
     listen<GameExitEvent>("game-exit", (e) => handler(e.payload)),
   onMsAuthStage: (handler: (evt: MsAuthStageEvent) => void): Promise<UnlistenFn> =>
     listen<MsAuthStageEvent>("ms-auth-stage", (e) => handler(e.payload)),
+  onAppUpdateProgress: (cb: (e: AppUpdateProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<AppUpdateProgressEvent>("app-update-progress", (e) => cb(e.payload)),
 };

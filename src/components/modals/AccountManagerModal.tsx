@@ -71,11 +71,12 @@ function getTokenStatusMeta(acc: AccountSummary): {
 }
 
 export function AccountManagerModal({
-  initialTab = "microsoft",
+  initialTab = "offline",
   onClose,
 }: AccountManagerModalProps) {
   const accounts = useAppStore((s) => s.accounts);
   const msAuthConfig = useAppStore((s) => s.msAuthConfig);
+  const msAuthConfigError = useAppStore((s) => s.msAuthConfigError);
   const avatarVersion = useAppStore((s) => s.avatarVersion);
   const loadAccounts = useAppStore((s) => s.loadAccounts);
   const loadMsAuthConfig = useAppStore((s) => s.loadMsAuthConfig);
@@ -321,6 +322,8 @@ export function AccountManagerModal({
   };
 
   const configured = msAuthConfig?.effectiveConfigured ?? false;
+  const msAuthEnabled = msAuthConfig?.enabled ?? false;
+  const msConfigLoading = msAuthConfig === null && msAuthConfigError === null;
 
   return (
     <div
@@ -344,7 +347,9 @@ export function AccountManagerModal({
                 <span className="truncate">账号与登录管理</span>
               </h2>
               <p className="modal-subtitle">
-                管理微软正版与离线账号，启动游戏时自动验证并续期正版登录凭证
+                {msAuthEnabled
+                  ? "管理微软正版与离线账号，启动游戏时自动验证并续期正版登录凭证"
+                  : "管理与切换多个离线启动账号（当前构建暂未开放微软正版登录）"}
               </p>
             </div>
           </div>
@@ -380,6 +385,7 @@ export function AccountManagerModal({
               <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
                 {accounts.map((acc) => {
                   const isMs = acc.accountType === "microsoft";
+                  const isMsBlocked = isMs && !msAuthEnabled;
                   const statusMeta = getTokenStatusMeta(acc);
                   const isEditing = editingId === acc.id;
                   const isDeleting = deletingId === acc.id;
@@ -389,23 +395,26 @@ export function AccountManagerModal({
                     <div
                       key={acc.id}
                       role="button"
-                      tabIndex={0}
+                      tabIndex={isMsBlocked ? -1 : 0}
+                      aria-disabled={isMsBlocked || undefined}
                       onClick={() => {
-                        if (!isEditing && !isDeleting && !acc.isActive) {
+                        if (!isEditing && !isDeleting && !acc.isActive && !isMsBlocked) {
                           void setActiveAccount(acc.id);
                         }
                       }}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget) return;
-                        if ((e.key === "Enter" || e.key === " ") && !acc.isActive) {
+                        if ((e.key === "Enter" || e.key === " ") && !acc.isActive && !isMsBlocked) {
                           e.preventDefault();
                           void setActiveAccount(acc.id);
                         }
                       }}
-                      className={`p-3 rounded-xl border transition-colors flex items-center justify-between gap-3 cursor-pointer ${
-                        acc.isActive
-                          ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
-                          : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
+                      className={`p-3 rounded-xl border transition-colors flex items-center justify-between gap-3 ${
+                        isMsBlocked
+                          ? "bg-[var(--bg-elevated)] border-[var(--border-subtle)] opacity-70 cursor-not-allowed"
+                          : acc.isActive
+                            ? "bg-[var(--accent-soft)] border-[var(--accent-border)] cursor-pointer"
+                            : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] cursor-pointer"
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -505,16 +514,19 @@ export function AccountManagerModal({
                         {isMs ? (
                           <Tooltip
                             content={
-                              acc.tokenStatus === "relogin_required"
-                                ? "凭证已失效，请在下方重新登录该微软账号"
-                                : "刷新微软登录凭证、正版昵称与皮肤"
+                              !msAuthEnabled
+                                ? "当前构建暂未开放微软正版登录，无法刷新或使用此账号"
+                                : acc.tokenStatus === "relogin_required"
+                                  ? "凭证已失效，请在下方重新登录该微软账号"
+                                  : "刷新微软登录凭证、正版昵称与皮肤"
                             }
                           >
                             <button
                               type="button"
-                              disabled={isRefreshing || isBusyLogin}
+                              disabled={!msAuthEnabled || isRefreshing || isBusyLogin}
                               aria-label="刷新微软账号凭证"
                               onClick={() => {
+                                if (!msAuthEnabled) return;
                                 if (acc.tokenStatus === "relogin_required") {
                                   setAddTab("microsoft");
                                   if (configured) void handleStartMicrosoftLogin();
@@ -522,7 +534,7 @@ export function AccountManagerModal({
                                   void handleRefreshAccount(acc.id);
                                 }
                               }}
-                              className="btn-icon"
+                              className="btn-icon disabled:opacity-40"
                             >
                               <RefreshCw
                                 className={`!w-3.5 !h-3.5 ${isRefreshing ? "animate-spin text-[var(--accent)]" : ""}`}
@@ -608,20 +620,6 @@ export function AccountManagerModal({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={addTab === "microsoft"}
-                  disabled={isBusyLogin}
-                  onClick={() => setAddTab("microsoft")}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                    addTab === "microsoft"
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  微软正版登录
-                </button>
-                <button
-                  type="button"
-                  role="tab"
                   aria-selected={addTab === "offline"}
                   disabled={isBusyLogin}
                   onClick={() => setAddTab("offline")}
@@ -633,10 +631,65 @@ export function AccountManagerModal({
                 >
                   离线模式
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addTab === "microsoft"}
+                  disabled={isBusyLogin}
+                  onClick={() => setAddTab("microsoft")}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors inline-flex items-center gap-1 ${
+                    addTab === "microsoft"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span>微软正版登录</span>
+                  {msAuthConfig && !msAuthEnabled && (
+                    <span className="px-1 rounded text-[9px] font-semibold bg-amber-500/15 text-amber-600 dark:text-amber-300">
+                      未开放
+                    </span>
+                  )}
+                </button>
               </div>
             </div>
 
             {addTab === "microsoft" ? (
+              msConfigLoading ? (
+                <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[var(--accent)]" />
+                  <span>正在读取微软登录配置状态...</span>
+                </div>
+              ) : msAuthConfigError && !msAuthConfig ? (
+                <div className="p-3.5 rounded-xl bg-rose-500/8 border border-rose-500/25 flex items-start justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <div className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                      无法读取微软登录配置状态
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-secondary)] break-words">
+                      {msAuthConfigError}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadMsAuthConfig()}
+                    className="btn btn-sm btn-ghost shrink-0"
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : !msAuthEnabled ? (
+                <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      当前构建暂未开放微软正版登录
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      当前版本未启用微软正版登录功能，请切换到「离线模式」创建和管理启动账号。
+                    </p>
+                  </div>
+                </div>
+              ) : (
               <div className="space-y-3">
                 {!configured ? (
                   <div className="p-3.5 rounded-xl bg-amber-500/8 border border-amber-500/25 space-y-3">
@@ -805,11 +858,13 @@ export function AccountManagerModal({
                     )}
                     <span>高级设置：Azure Client ID 配置</span>
                     <span className="badge text-[10px] ml-1">
-                      {msAuthConfig?.customClientId
-                        ? "已自定义"
-                        : msAuthConfig?.hasBuiltinClientId
-                          ? "使用内置"
-                          : "未配置"}
+                      {msAuthConfig?.reason === "invalid"
+                        ? "格式无效"
+                        : msAuthConfig?.source === "custom"
+                          ? "已自定义"
+                          : msAuthConfig?.source === "builtin"
+                            ? "使用内置"
+                            : "未配置"}
                     </span>
                   </button>
 
@@ -861,6 +916,7 @@ export function AccountManagerModal({
                   )}
                 </div>
               </div>
+              )
             ) : (
               <form onSubmit={(e) => void handleCreateOffline(e)} className="space-y-2.5">
                 <div className="flex items-center gap-2">

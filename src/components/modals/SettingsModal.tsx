@@ -6,6 +6,7 @@ import {
   ExternalLink,
   FolderInput,
   FolderOpen,
+  Globe,
   HardDrive,
   HelpCircle,
   Loader2,
@@ -15,15 +16,17 @@ import {
   RotateCcw,
   ScanSearch,
   Settings2,
+  Sparkles,
   ToggleRight,
   Wand2,
+  Wifi,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
-import type { DetectedMcDir } from "../../types";
+import type { DetectedMcDir, MirrorTestResult } from "../../types";
 import { normalizePathForCompare } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
 
@@ -40,6 +43,13 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
   const startFeatureTour = useAppStore((s) => s.startFeatureTour);
   const startSetupWizard = useAppStore((s) => s.startSetupWizard);
   const pushToast = useAppStore((s) => s.pushToast);
+  const appUpdateInfo = useAppStore((s) => s.appUpdateInfo);
+  const checkingAppUpdate = useAppStore((s) => s.checkingAppUpdate);
+  const updatingApp = useAppStore((s) => s.updatingApp);
+  const checkForAppUpdates = useAppStore((s) => s.checkForAppUpdates);
+  const openAppUpdateModal = useAppStore((s) => s.openAppUpdateModal);
+  const clearIgnoredAppUpdate = useAppStore((s) => s.clearIgnoredAppUpdate);
+  const saveUpdateSettings = useAppStore((s) => s.saveUpdateSettings);
 
   const [dirInput, setDirInput] = useState(config?.gameModsDir ?? "");
   const [detected, setDetected] = useState<DetectedMcDir[]>([]);
@@ -49,6 +59,24 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
   const [migrating, setMigrating] = useState(false);
   const [migratedPath, setMigratedPath] = useState<string | null>(null);
   const [confirmRestartWithGames, setConfirmRestartWithGames] = useState(false);
+
+  const normalizeMirrorMode = (m?: string): "auto" | "official" | "custom" =>
+    m === "official" || m === "custom" ? m : "auto";
+  const [mirrorMode, setMirrorMode] = useState<"auto" | "official" | "custom">(() =>
+    normalizeMirrorMode(config?.updateMirrorMode),
+  );
+  const [customMirrorUrl, setCustomMirrorUrl] = useState(config?.updateCustomMirrorUrl ?? "");
+  const [customFallback, setCustomFallback] = useState(config?.updateCustomFallback ?? true);
+  const [savingUpdateSettings, setSavingUpdateSettings] = useState(false);
+  const [testingMirror, setTestingMirror] = useState(false);
+  const [mirrorTestResult, setMirrorTestResult] = useState<MirrorTestResult | null>(null);
+
+  useEffect(() => {
+    if (!config) return;
+    setMirrorMode(normalizeMirrorMode(config.updateMirrorMode));
+    setCustomMirrorUrl(config.updateCustomMirrorUrl ?? "");
+    setCustomFallback(config.updateCustomFallback);
+  }, [config?.updateMirrorMode, config?.updateCustomMirrorUrl, config?.updateCustomFallback]);
 
   useEscapeKey(onClose, scanning || migrating);
 
@@ -137,6 +165,98 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
 
   const busy = scanning || migrating;
   const currentMode = config?.disabledMode ?? "omit";
+  const autoCheckEnabled = config?.updateAutoCheck ?? true;
+  const installKindLabel = config?.installKind === "nsis" ? "安装版" : "便携版";
+
+  const handleManualCheckUpdate = async () => {
+    const info = await checkForAppUpdates(false);
+    if (info?.hasUpdate) {
+      onClose();
+    }
+  };
+
+  const handleToggleAutoCheck = async () => {
+    const savedMode = normalizeMirrorMode(config?.updateMirrorMode);
+    setSavingUpdateSettings(true);
+    try {
+      await saveUpdateSettings({
+        autoCheck: !autoCheckEnabled,
+        mirrorMode: savedMode,
+        customMirrorUrl: config?.updateCustomMirrorUrl ?? null,
+        customFallback: config?.updateCustomFallback ?? true,
+      });
+    } finally {
+      setSavingUpdateSettings(false);
+    }
+  };
+
+  const handleSelectMirrorMode = async (mode: "auto" | "official" | "custom") => {
+    setMirrorMode(mode);
+    setMirrorTestResult(null);
+    if (mode === "custom") {
+      return;
+    }
+    setSavingUpdateSettings(true);
+    try {
+      const ok = await saveUpdateSettings({
+        autoCheck: autoCheckEnabled,
+        mirrorMode: mode,
+        customMirrorUrl: config?.updateCustomMirrorUrl ?? null,
+        customFallback: config?.updateCustomFallback ?? true,
+      });
+      if (!ok) {
+        setMirrorMode(normalizeMirrorMode(config?.updateMirrorMode));
+      }
+    } finally {
+      setSavingUpdateSettings(false);
+    }
+  };
+
+  const handleSaveCustomMirror = async () => {
+    const trimmed = customMirrorUrl.trim();
+    if (!trimmed) {
+      pushToast("info", "请输入自定义加速镜像站地址");
+      return;
+    }
+    setSavingUpdateSettings(true);
+    try {
+      await saveUpdateSettings({
+        autoCheck: autoCheckEnabled,
+        mirrorMode: "custom",
+        customMirrorUrl: trimmed,
+        customFallback,
+      });
+    } finally {
+      setSavingUpdateSettings(false);
+    }
+  };
+
+  const handleTestMirror = async () => {
+    const trimmed = customMirrorUrl.trim();
+    if (mirrorMode === "custom" && !trimmed) {
+      pushToast("info", "请先输入自定义加速镜像站地址");
+      return;
+    }
+    setTestingMirror(true);
+    setMirrorTestResult(null);
+    try {
+      const res = await api.testUpdateMirror(
+        mirrorMode,
+        mirrorMode === "custom" ? trimmed : null,
+      );
+      setMirrorTestResult(res);
+    } catch (e) {
+      setMirrorTestResult({
+        ok: false,
+        sourceLabel: mirrorMode === "custom" ? trimmed : mirrorMode,
+        latencyMs: 0,
+        latestVersion: null,
+        error: String(e),
+      });
+    } finally {
+      setTestingMirror(false);
+    }
+  };
 
   return (
     <div
@@ -461,6 +581,270 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
               )}
             </section>
           )}
+
+          {/* ── Section: App Auto-Update & Mirror Acceleration ── */}
+          <section
+            className="space-y-3 pt-5 border-t border-[var(--border-subtle)]"
+            aria-labelledby="settings-updater-heading"
+          >
+            <div className="space-y-0.5">
+              <h3
+                id="settings-updater-heading"
+                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+              >
+                <Globe className="w-4 h-4 text-[var(--accent)]" />
+                应用更新与加速镜像
+              </h3>
+              <p className="field-hint pl-5.5">
+                通过 Ed25519 签名验证与 SHA-256 校验安全升级，支持内置加速源与自定义镜像站。
+              </p>
+            </div>
+
+            {/* Version + Check Update + Ignored Version */}
+            <div className="well px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    CraftShelf v{config?.appVersion || "—"}
+                  </span>
+                  <span className="badge">{installKindLabel}</span>
+                  {appUpdateInfo?.hasUpdate && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        openAppUpdateModal();
+                      }}
+                      className="badge badge-accent hover:opacity-90 transition-opacity"
+                    >
+                      <Sparkles />
+                      新版本 v{appUpdateInfo.latestVersion}
+                    </button>
+                  )}
+                </div>
+                {config?.updateIgnoredVersion && (
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    当前已忽略版本 <span className="font-mono">v{config.updateIgnoredVersion}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                {config?.updateIgnoredVersion && (
+                  <button
+                    type="button"
+                    disabled={busy || checkingAppUpdate}
+                    onClick={() => void clearIgnoredAppUpdate()}
+                    className="btn btn-ghost btn-sm text-[var(--text-secondary)]"
+                  >
+                    取消忽略 v{config.updateIgnoredVersion}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || checkingAppUpdate || updatingApp}
+                  onClick={() => void handleManualCheckUpdate()}
+                  className="btn btn-secondary btn-sm"
+                >
+                  {checkingAppUpdate ? (
+                    <Loader2 className="animate-spin" />
+                  ) : (
+                    <RefreshCw />
+                  )}
+                  {checkingAppUpdate ? "检查中..." : "立即检查更新"}
+                </button>
+              </div>
+            </div>
+
+            {/* Auto-check toggle */}
+            <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <div className="min-w-0 space-y-0.5">
+                <div id="settings-auto-check-label" className="font-medium text-[var(--text-primary)]">
+                  启动时自动检查更新
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  应用启动后静默检测新版本，失败不打扰，不会影响正常使用
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoCheckEnabled}
+                aria-labelledby="settings-auto-check-label"
+                disabled={savingUpdateSettings}
+                onClick={() => void handleToggleAutoCheck()}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  autoCheckEnabled
+                    ? "bg-[var(--accent)]"
+                    : "bg-[var(--border-strong)]"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                    autoCheckEnabled ? "translate-x-[18px]" : "translate-x-[3px]"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* 3-option mirror mode cards */}
+            <div className="space-y-2">
+              <span className="section-label">更新源与加速策略</span>
+              <div role="group" aria-label="更新源与加速策略" className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      id: "auto",
+                      title: "自动加速（推荐）",
+                      desc: "内置加速镜像优先，失败自动回退 GitHub 官方",
+                    },
+                    {
+                      id: "official",
+                      title: "GitHub 官方直连",
+                      desc: "直连 GitHub Releases，自动跟随系统代理",
+                    },
+                    {
+                      id: "custom",
+                      title: "自定义加速镜像站",
+                      desc: "填写自建或公益加速地址，支持前缀与模板",
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = mirrorMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={savingUpdateSettings}
+                      aria-pressed={active}
+                      onClick={() => void handleSelectMirrorMode(opt.id)}
+                      className={`p-3 rounded-xl border text-left flex items-start gap-2.5 transition-colors ${
+                        active
+                          ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                          : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`mt-0.5 w-3.5 h-3.5 rounded-full border-2 shrink-0 grid place-items-center transition-colors ${
+                          active ? "border-[var(--accent)]" : "border-[var(--border-strong)]"
+                        }`}
+                      >
+                        {active && <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />}
+                      </span>
+                      <span className="min-w-0 space-y-1">
+                        <span className="block font-semibold text-[var(--text-primary)] leading-snug">
+                          {opt.title}
+                        </span>
+                        <span className="block text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                          {opt.desc}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Custom mirror config panel */}
+            {mirrorMode === "custom" && (
+              <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3 animate-fade-in">
+                <div className="field">
+                  <label htmlFor="settings-custom-mirror" className="field-label">
+                    自定义加速镜像站 URL
+                  </label>
+                  <input
+                    id="settings-custom-mirror"
+                    type="text"
+                    value={customMirrorUrl}
+                    onChange={(e) => {
+                      setCustomMirrorUrl(e.target.value);
+                      setMirrorTestResult(null);
+                    }}
+                    placeholder="https://gh-proxy.org/ 或 https://mirror.example.com/{path}"
+                    className="input font-mono text-[11px]"
+                  />
+                  <p className="field-hint leading-relaxed">
+                    支持三种格式：前缀拼接（如 <code className="px-1 rounded bg-[var(--bg-hover)]">https://gh-proxy.org/</code>）、
+                    完整链接模板 <code className="px-1 rounded bg-[var(--bg-hover)]">{"{url}"}</code> 或相对路径模板{" "}
+                    <code className="px-1 rounded bg-[var(--bg-hover)]">{"{path}"}</code>。仅允许{" "}
+                    <code className="px-1 rounded bg-[var(--bg-hover)]">https://</code>（本地调试支持{" "}
+                    <code className="px-1 rounded bg-[var(--bg-hover)]">http://127.0.0.1</code>）。
+                  </p>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] select-none">
+                  <input
+                    type="checkbox"
+                    checked={customFallback}
+                    onChange={(e) => setCustomFallback(e.target.checked)}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>自定义镜像不可用时自动回退内置源与官方直连</span>
+                </label>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={savingUpdateSettings || !customMirrorUrl.trim()}
+                    onClick={() => void handleSaveCustomMirror()}
+                    className="btn btn-primary btn-sm"
+                  >
+                    {savingUpdateSettings ? <Loader2 className="animate-spin" /> : <Check />}
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingMirror || !customMirrorUrl.trim()}
+                    onClick={() => void handleTestMirror()}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    {testingMirror ? <Loader2 className="animate-spin" /> : <Wifi />}
+                    {testingMirror ? "测试中..." : "测试连接"}
+                  </button>
+                </div>
+
+                {mirrorTestResult && (
+                  <div
+                    role="status"
+                    className={`callout text-[11px] ${
+                      mirrorTestResult.ok ? "callout-success" : "callout-danger"
+                    }`}
+                  >
+                    {mirrorTestResult.ok ? <CheckCircle2 /> : <AlertTriangle />}
+                    <div className="min-w-0 space-y-0.5 break-words">
+                      {mirrorTestResult.ok ? (
+                        <>
+                          <div className="font-semibold text-[var(--accent-text)]">
+                            连接正常 · 延迟 {mirrorTestResult.latencyMs} ms
+                            {mirrorTestResult.latestVersion
+                              ? ` · 检测到 v${mirrorTestResult.latestVersion}`
+                              : ""}
+                          </div>
+                          <div className="text-[var(--text-secondary)]">
+                            命中源：{mirrorTestResult.sourceLabel}（Ed25519 验签通过）
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="font-semibold text-[var(--danger)]">
+                            连接失败
+                            {mirrorTestResult.latencyMs > 0
+                              ? `（耗时 ${mirrorTestResult.latencyMs} ms）`
+                              : ""}
+                          </div>
+                          <div className="text-[var(--text-secondary)]">
+                            {mirrorTestResult.error || "无法拉取或校验更新清单"}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* ── Section: Onboarding Guide & Setup Wizard ── */}
           <section className="space-y-3 pt-5 border-t border-[var(--border-subtle)]" aria-labelledby="settings-guide-heading">

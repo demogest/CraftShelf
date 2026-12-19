@@ -29,7 +29,8 @@ export const FEATURE_TOUR_STEPS: readonly FeatureTourStepDef[] = [
   {
     id: "welcome",
     title: "欢迎使用 CraftShelf",
-    description: "默认将花 30 秒带你快速认识界面各核心功能区，快速上手日常使用。",
+    description:
+      "首次使用可先花 30 秒快速认识界面各功能区，或直接进入全套配置向导完成 Java、游戏目录与首个预设初始化。",
     showWizardCta: true,
     nextBtnText: "开始功能导览 →",
   },
@@ -96,7 +97,7 @@ export const FEATURE_TOUR_STEPS: readonly FeatureTourStepDef[] = [
     side: "bottom",
     align: "end",
     showWizardCta: true,
-    nextBtnText: "完成并开始使用",
+    nextBtnText: "开始使用",
   },
 ];
 

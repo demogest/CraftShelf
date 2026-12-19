@@ -20,7 +20,7 @@ const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
 
 fn build_client() -> AppResult<Client> {
     let mut builder = Client::builder()
-        .user_agent("CraftShelf/0.2.0 (Minecraft Mod & Version Manager)")
+        .user_agent(crate::core::app_config::HTTP_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120));
     if let Some(proxy_url) = crate::core::marketplace::detect_windows_system_proxy() {

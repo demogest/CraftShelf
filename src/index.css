@@ -935,8 +935,8 @@
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-xl);
   padding: 1.125rem 1.25rem;
-  min-width: 300px;
-  max-width: 380px;
+  min-width: 310px;
+  max-width: 400px;
   font-family: var(--font-sans);
 }
 
@@ -998,30 +998,41 @@
 
 .driver-popover.craftshelf-tour-popover .driver-popover-navigation-btns {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.375rem;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-navigation-btns button + button {
+  margin-inline-start: 0;
 }
 
 .driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn,
-.driver-popover.craftshelf-tour-popover button.driver-popover-next-btn {
+.driver-popover.craftshelf-tour-popover button.driver-popover-next-btn,
+.driver-popover.craftshelf-tour-popover button.craftshelf-tour-wizard-btn {
   font-family: var(--font-sans);
   font-size: 0.75rem;
   line-height: 1rem;
   font-weight: 600;
   text-shadow: none;
+  white-space: nowrap;
   height: 1.875rem;
   padding: 0 0.75rem;
   border-radius: var(--radius-md);
+  cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn {
+.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn,
+.driver-popover.craftshelf-tour-popover button.craftshelf-tour-wizard-btn {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
 }
 
-.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn:hover {
+.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn:hover,
+.driver-popover.craftshelf-tour-popover button.craftshelf-tour-wizard-btn:hover {
   background: var(--bg-hover);
   border-color: var(--border-strong);
   color: var(--text-primary);
@@ -1056,76 +1067,13 @@
   border-bottom-color: var(--bg-surface);
 }
 
-.craftshelf-tour-wizard-cta {
-  margin-top: 0.875rem;
-}
-
-.craftshelf-tour-wizard-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.5625rem 0.75rem;
-  border-radius: var(--radius-lg);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color 0.15s ease,
-    border-color 0.15s ease,
-    transform 0.1s ease;
-}
-
-.craftshelf-tour-wizard-btn:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.craftshelf-tour-wizard-btn:active {
-  transform: scale(0.99);
-}
-
-.craftshelf-tour-wizard-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.125rem;
-  min-width: 0;
-}
-
-.craftshelf-tour-wizard-title {
-  font-size: 0.75rem;
-  font-weight: 600;
-  color: var(--text-primary);
-  line-height: 1.125rem;
-}
-
-.craftshelf-tour-wizard-sub {
-  font-size: 0.6875rem;
-  color: var(--text-muted);
-  line-height: 1rem;
-}
-
-.craftshelf-tour-wizard-arrow {
-  font-size: 1.125rem;
-  line-height: 1;
-  color: var(--text-muted);
-  flex-shrink: 0;
-  transition: transform 0.15s ease, color 0.15s ease;
-}
-
-.craftshelf-tour-wizard-btn:hover .craftshelf-tour-wizard-arrow {
-  color: var(--text-primary);
-  transform: translateX(2px);
-}
-
 .craftshelf-tour-skip-btn {
   all: unset;
   box-sizing: border-box;
   font-family: var(--font-sans);
   font-size: 0.75rem;
   font-weight: 500;
+  white-space: nowrap;
   color: var(--text-muted);
   padding: 0.25rem 0.375rem;
   margin-left: -0.375rem;

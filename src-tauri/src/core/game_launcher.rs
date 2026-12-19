@@ -261,7 +261,7 @@ pub fn save_launch_profile(
 
 fn build_client() -> AppResult<Client> {
     let mut builder = Client::builder()
-        .user_agent("CraftShelf/0.3.0 (Minecraft Launcher)")
+        .user_agent(crate::core::app_config::HTTP_USER_AGENT_LAUNCHER)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120));
     if let Some(proxy_url) = detect_windows_system_proxy() {
@@ -1154,7 +1154,10 @@ fn build_for_arch(
         natives_dir.to_string_lossy().to_string(),
     );
     vars.insert("launcher_name", "CraftShelf".to_string());
-    vars.insert("launcher_version", "0.3.0".to_string());
+    vars.insert(
+        "launcher_version",
+        crate::core::app_config::APP_VERSION.to_string(),
+    );
     vars.insert("classpath", classpath_str.to_string());
     vars.insert(
         "library_directory",
@@ -1209,7 +1212,10 @@ fn build_for_arch(
             natives_dir.to_string_lossy()
         ));
         args.push("-Dminecraft.launcher.brand=CraftShelf".to_string());
-        args.push("-Dminecraft.launcher.version=0.3.0".to_string());
+        args.push(format!(
+            "-Dminecraft.launcher.version={}",
+            crate::core::app_config::APP_VERSION
+        ));
         args.push("-cp".to_string());
         args.push(classpath_str.to_string());
     }
@@ -1849,8 +1855,30 @@ pub async fn launch_game(
     let total: usize = args.iter().map(|a| a.encode_utf16().count() + 3).sum();
     if cfg!(windows) && total > 20_000 {
         if java.major_version >= 9 {
+            let args_dir = std::env::temp_dir().join("craftshelf-launch");
+            fs::create_dir_all(&args_dir)?;
+            // Best-effort cleanup of stale launch arg files from previous abnormal exits (>24h).
+            if let Ok(entries) = fs::read_dir(&args_dir) {
+                let cutoff = std::time::SystemTime::now()
+                    .checked_sub(Duration::from_secs(24 * 60 * 60));
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let is_craftshelf_args = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(".craftshelf-") && n.ends_with(".args"));
+                    if is_craftshelf_args {
+                        let is_stale = cutoff
+                            .and_then(|c| entry.metadata().ok()?.modified().ok().map(|m| m < c))
+                            .unwrap_or(false);
+                        if is_stale {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
             let temp = TempFile(safe_join_under(
-                &ver_dir,
+                &args_dir,
                 &format!(".craftshelf-{instance_id}.args"),
             )?);
             let content = args

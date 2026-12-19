@@ -1,7 +1,41 @@
+# Local environment & build overrides
+.env
+.env.*
+!.env.example
+!.env.*.example
+scripts/.env.local.ps1
+!scripts/.env.local.ps1.example
+
+# Build outputs & dependencies
 node_modules/
 dist/
 dist-portable/
 src-tauri/target/
 src-tauri/gen/schemas/
+
+# Runtime data & portable markers
+CraftShelfData/
+.minecraft/
+craftshelf.db
+craftshelf.db-wal
+craftshelf.db-shm
+craftshelf_data_dir.txt
+data_dir.txt
+.craftshelf-*.args
+
+# Signing credentials & certificates
+*.pfx
+*.p12
+*.key
+*.pem
+*.updater-key.pem
+scripts/.updater-private-key.pem
+
+# Backups, logs & editor/OS junk
 .ui-backup-*/
 *.log
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db

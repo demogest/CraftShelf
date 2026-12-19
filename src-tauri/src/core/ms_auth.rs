@@ -1,3 +1,4 @@
+use crate::core::app_config;
 use crate::core::auth_crypto::{self, DecryptError};
 use crate::core::marketplace::detect_windows_system_proxy;
 use crate::core::storage::CasStorage;
@@ -17,8 +18,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-/// Optional compile-time Azure Entra ID Application Client ID injected during official builds.
-const BUILTIN_MS_CLIENT_ID: Option<&str> = option_env!("CRAFTSHELF_MS_CLIENT_ID");
+pub const MS_AUTH_DISABLED_MSG: &str =
+    "当前构建暂未开放微软正版登录，请使用离线账号。";
+
+/// Whether Microsoft Official Login is enabled in the current build (`CRAFTSHELF_MS_AUTH_ENABLED`).
+pub fn ms_auth_enabled() -> bool {
+    app_config::ms_auth_enabled()
+}
+
+/// Guard all Microsoft authentication entry points (login, refresh, session check, launch, switch).
+pub fn ensure_ms_auth_enabled() -> AppResult<()> {
+    if !ms_auth_enabled() {
+        return Err(AppError::InvalidInput(MS_AUTH_DISABLED_MSG.into()));
+    }
+    Ok(())
+}
 
 const MS_DEVICE_CODE_URL: &str =
     "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
@@ -88,9 +102,7 @@ struct McProfileResult {
 }
 
 fn builtin_client_id() -> Option<&'static str> {
-    BUILTIN_MS_CLIENT_ID
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    app_config::builtin_ms_client_id()
 }
 
 /// Validate a Microsoft Entra ID (Azure) Application Client ID (standard 36-char UUID).
@@ -113,33 +125,94 @@ pub fn validate_client_id_format(raw: &str) -> AppResult<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-pub fn get_config_status(db: &Database) -> AppResult<MsAuthConfigStatus> {
-    let has_builtin = builtin_client_id().is_some();
-    let custom = db.get_ms_auth_client_id()?;
-    let effective_configured = custom.is_some() || has_builtin;
-    Ok(MsAuthConfigStatus {
-        has_builtin_client_id: has_builtin,
-        custom_client_id: custom,
+/// Single source of truth resolving effective Azure Client ID and its source.
+/// Custom Client ID always takes precedence over built-in; an invalid custom ID fails explicitly
+/// rather than silently falling back, keeping UI status and runtime login 100% consistent.
+fn resolve_effective_client_id(
+    builtin: Option<&str>,
+    custom: Option<&str>,
+) -> Result<Option<(String, &'static str)>, (&'static str, AppError)> {
+    let custom_clean = custom.map(str::trim).filter(|s| !s.is_empty());
+    let builtin_clean = builtin.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(raw) = custom_clean {
+        return validate_client_id_format(raw)
+            .map(|norm| Some((norm, "custom")))
+            .map_err(|err| ("invalid", err));
+    }
+    if let Some(raw) = builtin_clean {
+        return validate_client_id_format(raw)
+            .map(|norm| Some((norm, "builtin")))
+            .map_err(|err| ("invalid", err));
+    }
+    Ok(None)
+}
+
+/// Pure helper computing configuration status and validation reason from inputs.
+/// Uses `resolve_effective_client_id` so UI status (`effective_configured`, `source`, `reason`)
+/// matches runtime login validation in every edge case.
+pub fn compute_config_status(
+    enabled: bool,
+    builtin: Option<&str>,
+    custom: Option<&str>,
+) -> MsAuthConfigStatus {
+    let builtin_valid = builtin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|v| validate_client_id_format(v).is_ok());
+    let custom_clean = custom.map(str::trim).filter(|s| !s.is_empty());
+
+    let (effective_configured, source, invalid_err) =
+        match resolve_effective_client_id(builtin, custom) {
+            Ok(Some((_, src))) => (true, src.to_string(), false),
+            Ok(None) => (false, "none".to_string(), false),
+            Err(_) => (false, "none".to_string(), true),
+        };
+
+    let reason = if !enabled {
+        Some("disabled".to_string())
+    } else if effective_configured {
+        None
+    } else if invalid_err {
+        Some("invalid".to_string())
+    } else {
+        Some("missing".to_string())
+    };
+
+    MsAuthConfigStatus {
+        enabled,
+        has_builtin_client_id: builtin_valid,
+        custom_client_id: custom_clean.map(ToString::to_string),
         effective_configured,
-    })
+        source,
+        reason,
+    }
+}
+
+pub fn get_config_status(db: &Database) -> AppResult<MsAuthConfigStatus> {
+    let custom = db.get_ms_auth_client_id()?;
+    Ok(compute_config_status(
+        ms_auth_enabled(),
+        builtin_client_id(),
+        custom.as_deref(),
+    ))
 }
 
 pub fn resolve_client_id(db: &Database) -> AppResult<String> {
-    if let Some(custom) = db.get_ms_auth_client_id()? {
-        return validate_client_id_format(&custom);
+    let custom = db.get_ms_auth_client_id()?;
+    match resolve_effective_client_id(builtin_client_id(), custom.as_deref()) {
+        Ok(Some((id, _))) => Ok(id),
+        Ok(None) => Err(AppError::InvalidInput(
+            "尚未配置微软登录 Azure Client ID。请在「账号管理 → 高级设置」中填入已通过 Mojang 审批的 Azure 应用 Client ID。"
+                .into(),
+        )),
+        Err((_, err)) => Err(err),
     }
-    if let Some(builtin) = builtin_client_id() {
-        return validate_client_id_format(builtin);
-    }
-    Err(AppError::InvalidInput(
-        "尚未配置微软登录 Azure Client ID。请在「账号管理 → 高级设置」中填入已通过 Mojang 审批的 Azure 应用 Client ID。"
-            .into(),
-    ))
 }
 
 fn build_http_client() -> AppResult<Client> {
     let mut builder = Client::builder()
-        .user_agent("CraftShelf/0.3.0 (Minecraft Launcher)")
+        .user_agent(app_config::HTTP_USER_AGENT_LAUNCHER)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(45));
     if let Some(proxy_url) = detect_windows_system_proxy() {
@@ -271,6 +344,7 @@ fn emit_stage(app: Option<&AppHandle>, stage: &str, label: &str) {
 
 /// Step 1: Request an OAuth 2.0 Device Code from Microsoft Entra ID (`/consumers`).
 pub async fn start_device_code_login(db: &Database) -> AppResult<DeviceCodeStartInfo> {
+    ensure_ms_auth_enabled()?;
     let client_id = resolve_client_id(db)?;
     let client = build_http_client()?;
 
@@ -347,6 +421,7 @@ pub async fn poll_and_complete_login(
     initial_interval_secs: u64,
     expires_in_secs: u64,
 ) -> AppResult<AccountSummary> {
+    ensure_ms_auth_enabled()?;
     let client_id = resolve_client_id(db)?;
     let client = build_http_client()?;
     let mut interval_secs = initial_interval_secs.clamp(2, 30);
@@ -761,6 +836,7 @@ pub async fn ensure_valid_mc_session(
     account_id: &str,
     force_refresh: bool,
 ) -> AppResult<(AccountRecord, ValidMcSession)> {
+    ensure_ms_auth_enabled()?;
     let rec = db
         .get_account_record(account_id)?
         .ok_or_else(|| AppError::NotFound(format!("未找到账号: {account_id}")))?;
@@ -839,6 +915,7 @@ pub async fn refresh_microsoft_account(
     storage: &CasStorage,
     account_id: &str,
 ) -> AppResult<AccountSummary> {
+    ensure_ms_auth_enabled()?;
     let (rec, _) = ensure_valid_mc_session(db, storage, account_id, true).await?;
     let active_id = db.get_active_account_id()?;
     Ok(account_to_summary(&rec, active_id.as_deref()))

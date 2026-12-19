@@ -78,7 +78,7 @@ export function FeatureTour() {
         showButtons: ["next", "previous", "close"],
         nextBtnText: "下一步 →",
         prevBtnText: "上一步",
-        doneBtnText: "完成并开始使用",
+        doneBtnText: "开始使用",
         allowClose: true,
         allowKeyboardControl: true,
         popoverClass: "craftshelf-tour-popover",
@@ -96,15 +96,14 @@ export function FeatureTour() {
 
           // Clean up any previously injected elements before rendering the current step
           popover.wrapper
-            .querySelectorAll(".craftshelf-tour-wizard-cta, .craftshelf-tour-skip-btn")
+            .querySelectorAll(".craftshelf-tour-wizard-btn, .craftshelf-tour-skip-btn")
             .forEach((node) => node.remove());
 
           if (isWelcome) {
-            // Replace progress text on welcome card with a subtle "skip" action on footer left
             const skipBtn = document.createElement("button");
             skipBtn.type = "button";
             skipBtn.className = "craftshelf-tour-skip-btn";
-            skipBtn.textContent = "跳过导览";
+            skipBtn.textContent = "跳过";
             skipBtn.addEventListener("click", (e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -116,27 +115,11 @@ export function FeatureTour() {
           }
 
           if (stepDef.showWizardCta) {
-            const ctaWrap = document.createElement("div");
-            ctaWrap.className = "craftshelf-tour-wizard-cta";
-
-            const ctaBtn = document.createElement("button");
-            ctaBtn.type = "button";
-            ctaBtn.className = "craftshelf-tour-wizard-btn";
-            ctaBtn.innerHTML = `
-              <span class="craftshelf-tour-wizard-body">
-                <span class="craftshelf-tour-wizard-title">${
-                  isWelcome ? "改用「全套配置向导」" : "继续进入「全套配置向导」"
-                }</span>
-                <span class="craftshelf-tour-wizard-sub">${
-                  isWelcome
-                    ? "跳过导览，分步完成 Java、游戏目录与首个预设配置"
-                    : "按向导一步步配好 Java、游戏目录与首个模组预设"
-                }</span>
-              </span>
-              <span class="craftshelf-tour-wizard-arrow" aria-hidden="true">›</span>
-            `;
-
-            ctaBtn.addEventListener("click", (e) => {
+            const wizardBtn = document.createElement("button");
+            wizardBtn.type = "button";
+            wizardBtn.className = "craftshelf-tour-wizard-btn";
+            wizardBtn.textContent = isWelcome ? "全套配置向导" : "配置向导";
+            wizardBtn.addEventListener("click", (e) => {
               e.preventDefault();
               e.stopPropagation();
               switchingToWizardRef.current = true;
@@ -144,8 +127,7 @@ export function FeatureTour() {
               switchTourToWizard();
             });
 
-            ctaWrap.appendChild(ctaBtn);
-            popover.description.insertAdjacentElement("afterend", ctaWrap);
+            popover.nextButton.insertAdjacentElement("beforebegin", wizardBtn);
           }
         },
         onDestroyed: () => {

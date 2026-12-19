@@ -4,6 +4,7 @@ import {
   Compass,
   FolderOpen,
   HelpCircle,
+  Loader2,
   Maximize2,
   Minimize2,
   Minus,
@@ -32,6 +33,10 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const startFeatureTour = useAppStore((s) => s.startFeatureTour);
   const startSetupWizard = useAppStore((s) => s.startSetupWizard);
+  const appUpdateInfo = useAppStore((s) => s.appUpdateInfo);
+  const updatingApp = useAppStore((s) => s.updatingApp);
+  const appUpdateProgress = useAppStore((s) => s.appUpdateProgress);
+  const openAppUpdateModal = useAppStore((s) => s.openAppUpdateModal);
   const [maximized, setMaximized] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const helpMenuRef = useRef<HTMLDivElement>(null);
@@ -92,6 +97,20 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
     ? config.gameModsDir.split(/[\\/]/).filter(Boolean).slice(-2).join("\\")
     : null;
 
+  const showUpdateBadge =
+    Boolean(appUpdateInfo?.hasUpdate) && (!appUpdateInfo?.isIgnored || updatingApp);
+  const updatePct =
+    updatingApp && appUpdateProgress
+      ? appUpdateProgress.stage === "downloading"
+        ? appUpdateProgress.totalBytes > 0
+          ? Math.min(
+              100,
+              Math.round((appUpdateProgress.downloadedBytes / appUpdateProgress.totalBytes) * 100),
+            )
+          : null
+        : 100
+      : null;
+
   return (
     <header
       data-tauri-drag-region
@@ -148,8 +167,42 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
         </button>
       </Tooltip>
 
-      {/* Right: Guide Menu + Theme + Settings + Native Window Controls */}
+      {/* Right: Update Pill + Guide Menu + Theme + Settings + Native Window Controls */}
       <div data-tauri-drag-region className="h-full flex items-center justify-end gap-0.5 min-w-0">
+        {showUpdateBadge && appUpdateInfo && (
+          <Tooltip
+            side="bottom"
+            content={
+              updatingApp
+                ? `正在更新至 CraftShelf v${appUpdateInfo.latestVersion}，点击查看详情`
+                : `发现新版本 CraftShelf v${appUpdateInfo.latestVersion}，点击查看更新日志`
+            }
+          >
+            <button
+              type="button"
+              onClick={openAppUpdateModal}
+              className="mr-1 h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11px] font-medium bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 transition-colors shrink-0"
+            >
+              {updatingApp ? (
+                <>
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span className="tabular-nums font-mono">
+                    {updatePct !== null ? `${updatePct}%` : "更新中"}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                  </span>
+                  <span className="truncate max-w-[120px]">新版本 v{appUpdateInfo.latestVersion}</span>
+                </>
+              )}
+            </button>
+          </Tooltip>
+        )}
+
         <div ref={helpMenuRef} className="relative">
           <Tooltip side="bottom" content={helpOpen ? null : "新手引导与配置向导"}>
             <button

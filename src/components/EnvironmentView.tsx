@@ -21,7 +21,7 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api/tauri";
 import {
   getJavaMcHint,
@@ -88,16 +88,14 @@ export function EnvironmentView() {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [cfKeyInput, setCfKeyInput] = useState(config?.curseforgeApiKey ?? "");
+  const [cfKeyInput, setCfKeyInput] = useState("");
   const [showCfKey, setShowCfKey] = useState(false);
   const [savingCfKey, setSavingCfKey] = useState(false);
   const [cfKeyError, setCfKeyError] = useState<string | null>(null);
   const [uninstallingPath, setUninstallingPath] = useState<string | null>(null);
   const [busyUninstallPath, setBusyUninstallPath] = useState<string | null>(null);
 
-  useEffect(() => {
-    setCfKeyInput(config?.curseforgeApiKey ?? "");
-  }, [config?.curseforgeApiKey]);
+  const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
 
   const handleAddJava = async () => {
     const picked = await api.pickJavaExe();
@@ -304,7 +302,7 @@ export function EnvironmentView() {
                   <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
                     <KeyRound className="w-3.5 h-3.5 text-orange-500 shrink-0" />
                     CurseForge API Key
-                    {config?.curseforgeApiKey ? (
+                    {hasCfKey ? (
                       <span className="badge badge-accent">已配置</span>
                     ) : (
                       <span className="badge">未配置</span>
@@ -335,8 +333,8 @@ export function EnvironmentView() {
                       setCfKeyError(null);
                     }}
                     placeholder={
-                      config?.curseforgeApiKey
-                        ? "已验证并配置 Key（重新输入可覆盖）"
+                      hasCfKey
+                        ? "已通过系统加密保存（重新输入可覆盖）"
                         : "粘贴以 $2a$10$ 开头的 60 位 CurseForge Core API Key"
                     }
                     aria-label="CurseForge API Key"
@@ -362,14 +360,18 @@ export function EnvironmentView() {
                     setCfKeyError(null);
                     const res = await setCurseforgeApiKey(cfKeyInput);
                     setSavingCfKey(false);
-                    if (!res.ok) setCfKeyError(res.error ?? "验证失败");
+                    if (res.ok) {
+                      setCfKeyInput("");
+                    } else {
+                      setCfKeyError(res.error ?? "验证失败");
+                    }
                   }}
                   className="btn btn-primary"
                 >
                   {savingCfKey && <Loader2 className="animate-spin" />}
                   {savingCfKey ? "验证中..." : "验证保存"}
                 </button>
-                {config?.curseforgeApiKey && (
+                {hasCfKey && (
                   <button
                     type="button"
                     onClick={() => {

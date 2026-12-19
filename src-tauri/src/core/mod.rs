@@ -1,4 +1,6 @@
 pub mod analyzer;
+pub mod app_config;
+pub mod app_updater;
 pub mod auth_crypto;
 pub mod cn_mod_dict;
 pub mod dep_resolver;
@@ -14,5 +16,6 @@ pub mod ms_auth;
 pub mod share_engine;
 pub mod storage;
 pub mod sync_engine;
+pub mod updater_config;
 pub mod version_installer;
 pub mod version_scanner;

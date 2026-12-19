@@ -80,8 +80,76 @@ export interface AppConfig {
   defaultJavaPath: string | null;
   javaInstallDir: string | null;
   downloadMirror: "bmclapi" | "official" | string;
-  curseforgeApiKey: string | null;
+  hasCurseforgeApiKey: boolean;
   onboardingCompleted: boolean;
+  appVersion: string;
+  installKind: "nsis" | "portable" | string;
+  updateAutoCheck: boolean;
+  updateMirrorMode: "auto" | "official" | "custom" | string;
+  updateCustomMirrorUrl: string | null;
+  updateCustomFallback: boolean;
+  updateIgnoredVersion: string | null;
+}
+
+export interface UpdateSettingsInput {
+  autoCheck: boolean;
+  mirrorMode: "auto" | "official" | "custom";
+  customMirrorUrl: string | null;
+  customFallback: boolean;
+}
+
+export interface ChangelogItem {
+  scope: string | null;
+  summary: string;
+  hash: string;
+}
+
+export interface ChangelogSection {
+  kind: string;
+  title: string;
+  items: ChangelogItem[];
+}
+
+export interface AppUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  tag: string;
+  pubDate: string;
+  releaseUrl: string;
+  notes: string;
+  changelogSections: ChangelogSection[];
+  installKind: "nsis" | "portable" | string;
+  assetFilename: string;
+  assetSize: number;
+  assetSha256: string;
+  sourceLabel: string;
+  isIgnored: boolean;
+  isDevBuild: boolean;
+  signatureVerified: boolean;
+}
+
+export interface AppUpdateProgressEvent {
+  stage: "downloading" | "verifying" | "extracting" | "applying";
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  sourceLabel: string;
+  message: string;
+}
+
+export interface MirrorTestResult {
+  ok: boolean;
+  sourceLabel: string;
+  latencyMs: number;
+  latestVersion: string | null;
+  error: string | null;
+}
+
+export interface ApplyAppUpdateResult {
+  startedExternalUpdater: boolean;
+  installKind: "nsis" | "portable" | string;
+  message: string;
 }
 
 export type OnboardingMode = "idle" | "tour" | "wizard";
@@ -581,9 +649,12 @@ export interface AccountSummary {
 }
 
 export interface MsAuthConfigStatus {
+  enabled: boolean;
   hasBuiltinClientId: boolean;
   customClientId: string | null;
   effectiveConfigured: boolean;
+  source: "builtin" | "custom" | "none" | string;
+  reason: "disabled" | "missing" | "invalid" | null;
 }
 
 export interface DeviceCodeStartInfo {

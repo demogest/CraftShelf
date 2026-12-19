@@ -29,7 +29,7 @@ pub const SOURCE_LABEL_TUNA: &str = "清华 TUNA 镜像";
 pub const SOURCE_LABEL_ADOPTIUM: &str = "Adoptium 官方";
 
 /// Network & progress reporting tuning parameters.
-pub const HTTP_USER_AGENT: &str = "CraftShelf/0.3.0 (Java Runtime Manager)";
+pub const HTTP_USER_AGENT: &str = crate::core::app_config::HTTP_USER_AGENT_JAVA;
 pub const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);

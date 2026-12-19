@@ -289,8 +289,8 @@ export function Sidebar({
         <Tooltip
           content={
             activeAccount
-              ? `当前账号：${activeAccount.username}\n点击管理多账号或登录微软正版`
-              : "点击登录微软正版或配置离线账号"
+              ? `当前账号：${activeAccount.username}\n点击切换或管理启动账号`
+              : "点击管理或新建启动账号"
           }
           side="right"
         >

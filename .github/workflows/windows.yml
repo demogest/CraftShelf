@@ -1,0 +1,291 @@
+name: CraftShelf Windows CI & Release
+
+on:
+  push:
+    branches: ["master", "main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      package_release_assets:
+        description: "Build NSIS installer and clean Portable ZIP artifacts"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Build & Verify (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      IS_PACKAGE: >-
+        ${{
+          (github.event_name == 'push' && github.ref_type == 'tag') ||
+          (github.event_name == 'workflow_dispatch' && inputs.package_release_assets == true)
+        }}
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Validate version consistency
+        id: version
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag") {
+            pwsh -NoProfile -File scripts/check-version.ps1 -ExpectedTag $env:GITHUB_REF_NAME
+          } else {
+            pwsh -NoProfile -File scripts/check-version.ps1
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Check Rust formatting (non-blocking)
+        continue-on-error: true
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Verify Tauri release compilation (CI)
+        if: env.IS_PACKAGE != 'true'
+        env:
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_PUBLIC_KEY)) {
+            Remove-Item Env:CRAFTSHELF_UPDATER_PUBLIC_KEY -ErrorAction SilentlyContinue
+          }
+          if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_REPO)) {
+            Remove-Item Env:CRAFTSHELF_UPDATER_REPO -ErrorAction SilentlyContinue
+          }
+          npm run tauri -- build --ci --no-bundle -- --locked
+
+      - name: Build Windows NSIS installer
+        if: env.IS_PACKAGE == 'true'
+        env:
+          CRAFTSHELF_MS_CLIENT_ID: ${{ secrets.CRAFTSHELF_MS_CLIENT_ID || vars.CRAFTSHELF_MS_CLIENT_ID || '' }}
+          CRAFTSHELF_MS_AUTH_ENABLED: ${{ vars.CRAFTSHELF_MS_AUTH_ENABLED || 'false' }}
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+        run: |
+          $id = $env:CRAFTSHELF_MS_CLIENT_ID
+          if ([string]::IsNullOrWhiteSpace($id)) {
+            $env:CRAFTSHELF_MS_AUTH_ENABLED = "false"
+            Write-Host "No CRAFTSHELF_MS_CLIENT_ID configured; building with Microsoft auth disabled."
+          } elseif ($id.Trim() -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+            throw "Invalid CRAFTSHELF_MS_CLIENT_ID format; expected standard UUID."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_PUBLIC_KEY)) {
+            Remove-Item Env:CRAFTSHELF_UPDATER_PUBLIC_KEY -ErrorAction SilentlyContinue
+          }
+          if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_REPO)) {
+            Remove-Item Env:CRAFTSHELF_UPDATER_REPO -ErrorAction SilentlyContinue
+          }
+
+          npm run tauri -- build --ci --bundles nsis -- --locked
+
+      - name: Package clean portable archive, manifest & checksums
+        if: env.IS_PACKAGE == 'true'
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          CRAFTSHELF_UPDATER_PRIVATE_KEY: ${{ secrets.CRAFTSHELF_UPDATER_PRIVATE_KEY || '' }}
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || github.repository }}
+          IS_TAG_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          $metaDir = Join-Path $env:RUNNER_TEMP "release-meta"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $metaDir -Force | Out-Null
+
+          pwsh -NoProfile -File scripts/package-portable.ps1 `
+            -ExePath "src-tauri/target/release/craftshelf.exe" `
+            -OutputDir $outDir `
+            -Version $env:APP_VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "Portable packaging failed with exit code $LASTEXITCODE."
+          }
+
+          $expectedZip = Join-Path $outDir "CraftShelf-Portable-v$env:APP_VERSION-win-x64.zip"
+          if (-not (Test-Path -LiteralPath $expectedZip -PathType Leaf)) {
+            throw "Expected portable archive not found: $expectedZip"
+          }
+
+          $installers = @(
+            Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -File
+          )
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 NSIS installer, found $($installers.Count)."
+          }
+          $copiedInstaller = Join-Path $outDir $installers[0].Name
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $copiedInstaller
+
+          $releaseTag = if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            $env:RELEASE_TAG.Trim()
+          } else {
+            "v$env:APP_VERSION"
+          }
+
+          $changelogJson = Join-Path $metaDir "changelog.json"
+          $releaseNotesMd = Join-Path $metaDir "release-notes.md"
+          node scripts/generate-changelog.mjs `
+            --version $env:APP_VERSION `
+            --to HEAD `
+            --json-out $changelogJson `
+            --md-out $releaseNotesMd
+          if ($LASTEXITCODE -ne 0) {
+            throw "Changelog generation failed with exit code $LASTEXITCODE."
+          }
+
+          $manifestPath = Join-Path $outDir "update-manifest.json"
+          $manifestArgs = @(
+            "scripts/generate-update-manifest.mjs",
+            "--version", $env:APP_VERSION,
+            "--tag", $releaseTag,
+            "--repo", $env:CRAFTSHELF_UPDATER_REPO,
+            "--nsis-file", $copiedInstaller,
+            "--portable-file", $expectedZip,
+            "--changelog-json", $changelogJson,
+            "--out", $manifestPath
+          )
+          if ($env:IS_TAG_RELEASE -ne "true" -and [string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_PRIVATE_KEY)) {
+            $manifestArgs += "--allow-unsigned"
+          }
+          node @manifestArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Update manifest generation failed with exit code $LASTEXITCODE."
+          }
+          if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw "Expected update manifest not found: $manifestPath"
+          }
+
+          $checksums = Get-ChildItem -LiteralPath $outDir -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          $checksums | Set-Content -LiteralPath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+
+      - name: Upload build artifacts
+        if: env.IS_PACKAGE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: craftshelf-windows-x64
+          path: ${{ runner.temp }}/release-assets/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload release metadata
+        if: env.IS_PACKAGE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: craftshelf-release-meta
+          path: ${{ runner.temp }}/release-meta/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: >-
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: craftshelf-windows-x64
+          path: assets
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: craftshelf-release-meta
+          path: release-meta
+
+      - name: Verify SHA-256 checksums
+        working-directory: assets
+        run: sha256sum --check SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -s release-meta/release-notes.md ]; then
+            gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --notes-file release-meta/release-notes.md \
+              --title "CraftShelf $RELEASE_TAG" \
+              assets/*
+          else
+            gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --generate-notes \
+              --title "CraftShelf $RELEASE_TAG" \
+              assets/*
+          fi

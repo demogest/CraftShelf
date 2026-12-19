@@ -150,7 +150,7 @@ export function DiscoverView() {
   const requestIdRef = useRef(0);
 
   const [showKeyBox, setShowKeyBox] = useState(false);
-  const [keyInput, setKeyInput] = useState(config?.curseforgeApiKey ?? "");
+  const [keyInput, setKeyInput] = useState("");
   const [showKeyText, setShowKeyText] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
@@ -200,7 +200,7 @@ export function DiscoverView() {
     loader,
     sortBy,
     page,
-    config?.curseforgeApiKey,
+    config?.hasCurseforgeApiKey,
     searchNonce,
     pushToast,
   ]);
@@ -232,7 +232,7 @@ export function DiscoverView() {
 
   const pageSize = 18;
   const totalPages = result ? Math.max(1, Math.ceil(result.totalHits / pageSize)) : 1;
-  const hasCfKey = Boolean(config?.curseforgeApiKey);
+  const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -294,7 +294,8 @@ export function DiscoverView() {
               <button
                 type="button"
                 onClick={() => {
-                  setKeyInput(config?.curseforgeApiKey ?? "");
+                  setKeyInput("");
+                  setKeyError(null);
                   setShowKeyBox((v) => !v);
                 }}
                 aria-expanded={showKeyBox}
@@ -328,7 +329,11 @@ export function DiscoverView() {
                     setKeyInput(e.target.value);
                     setKeyError(null);
                   }}
-                  placeholder="粘贴以 $2a$10$ 开头的 60 位 Core API Key..."
+                  placeholder={
+                    hasCfKey
+                      ? "已通过系统加密保存（输入新 Key 可覆盖）"
+                      : "粘贴以 $2a$10$ 开头的 60 位 Core API Key..."
+                  }
                   aria-label="CurseForge Core API Key"
                   aria-invalid={keyError ? true : undefined}
                   className="input h-8 pr-8 font-mono text-[11px] bg-[var(--bg-surface)]"
@@ -353,6 +358,7 @@ export function DiscoverView() {
                   const res = await setCurseforgeApiKey(keyInput);
                   setSavingKey(false);
                   if (res.ok) {
+                    setKeyInput("");
                     setShowKeyBox(false);
                     setPage(1);
                   } else {
@@ -364,7 +370,7 @@ export function DiscoverView() {
                 {savingKey && <Loader2 className="animate-spin" />}
                 {savingKey ? "验证中..." : "验证并保存"}
               </button>
-              {config?.curseforgeApiKey && (
+              {hasCfKey && (
                 <button
                   type="button"
                   onClick={async () => {

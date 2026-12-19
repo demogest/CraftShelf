@@ -22,6 +22,7 @@ pub struct AppState {
     pub cas_lock: Arc<RwLock<()>>,
     pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -58,6 +59,14 @@ pub fn run() {
             let sync_lock = Arc::new(Mutex::new(()));
             let cas_lock = Arc::new(RwLock::new(()));
 
+            // Clean up any leftover portable self-update temporary / backup binaries from a prior update
+            crate::core::app_updater::cleanup_stale_update_artifacts();
+
+            // Transparently encrypt any legacy plaintext CurseForge API key on startup
+            if let Err(err) = crate::core::app_config::migrate_legacy_curseforge_key(&db_arc) {
+                eprintln!("[CraftShelf] 迁移旧版 CurseForge API Key 至加密存储失败: {err}");
+            }
+
             // Run metadata cache upgrade off the main UI startup thread
             {
                 let db_bg = db_arc.clone();
@@ -78,6 +87,7 @@ pub fn run() {
                 cas_lock,
                 java_install_cancel: Arc::new(Mutex::new(None)),
                 ms_login_cancel: Arc::new(Mutex::new(None)),
+                app_update_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -199,6 +209,12 @@ pub fn run() {
             commands::market::resolve_market_dependencies,
             commands::market::resolve_missing_preset_dependencies,
             commands::market::install_resolved_dependencies,
+            commands::updater::check_app_update,
+            commands::updater::download_and_apply_app_update,
+            commands::updater::cancel_app_update,
+            commands::updater::save_update_settings,
+            commands::updater::set_ignored_update_version,
+            commands::updater::test_update_mirror,
         ])
         .run(tauri::generate_context!())
         .expect("error while running CraftShelf application");

@@ -1,4 +1,4 @@
-use crate::core::{dep_resolver, marketplace};
+use crate::core::{app_config, dep_resolver, marketplace};
 use crate::error::AppResult;
 use crate::models::{
     AppConfig, ApplyUpdateItem, ApplyUpdatesResult, DependencyPlan, InstallMarketItemRequest,
@@ -20,9 +20,7 @@ pub async fn set_curseforge_api_key(
         marketplace::verify_curseforge_api_key(key).await?;
     }
 
-    state
-        .db
-        .set_setting("curseforge_api_key", cleaned.as_deref())?;
+    app_config::set_curseforge_api_key(&state.db, cleaned.as_deref())?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }
@@ -32,7 +30,7 @@ pub async fn search_market(
     state: State<'_, AppState>,
     req: MarketSearchRequest,
 ) -> AppResult<MarketSearchResult> {
-    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let cf_key = app_config::get_curseforge_api_key(&state.db)?;
     marketplace::search_market(&req, cf_key.as_deref()).await
 }
 
@@ -45,7 +43,7 @@ pub async fn get_market_project_versions(
     loader: Option<String>,
     target_preset_id: Option<String>,
 ) -> AppResult<Vec<MarketVersionFile>> {
-    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let cf_key = app_config::get_curseforge_api_key(&state.db)?;
     marketplace::get_project_versions(
         &state.db,
         &source,
@@ -64,7 +62,7 @@ pub async fn install_market_item(
     state: State<'_, AppState>,
     req: InstallMarketItemRequest,
 ) -> AppResult<InstallMarketItemResult> {
-    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let cf_key = app_config::get_curseforge_api_key(&state.db)?;
     marketplace::install_market_item(&state.db, &state.storage, &req, cf_key.as_deref(), |evt| {
         let _ = app.emit("task-progress", evt);
     })
@@ -97,7 +95,7 @@ pub async fn resolve_market_dependencies(
     state: State<'_, AppState>,
     req: ResolveDependenciesRequest,
 ) -> AppResult<DependencyPlan> {
-    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let cf_key = app_config::get_curseforge_api_key(&state.db)?;
     marketplace::validate_target(
         &req.target_kind,
         req.target_preset_id.as_deref(),
@@ -111,7 +109,7 @@ pub async fn resolve_missing_preset_dependencies(
     state: State<'_, AppState>,
     preset_id: String,
 ) -> AppResult<DependencyPlan> {
-    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let cf_key = app_config::get_curseforge_api_key(&state.db)?;
     dep_resolver::resolve_missing_preset_dependencies(&state.db, &preset_id, cf_key.as_deref())
         .await
 }
@@ -123,7 +121,7 @@ pub async fn install_resolved_dependencies(
     preset_id: String,
     items: Vec<ResolvedDependencyItem>,
 ) -> AppResult<InstallMarketItemResult> {
-    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let cf_key = app_config::get_curseforge_api_key(&state.db)?;
     let summary = state.db.get_preset_summary(&preset_id)?;
     let mut installed_files = Vec::new();
     let mut deps_installed = 0usize;

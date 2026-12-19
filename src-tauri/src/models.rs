@@ -124,8 +124,15 @@ pub struct AppConfig {
     pub default_java_path: Option<String>,
     pub java_install_dir: Option<String>,
     pub download_mirror: String,
-    pub curseforge_api_key: Option<String>,
+    pub has_curseforge_api_key: bool,
     pub onboarding_completed: bool,
+    pub app_version: String,
+    pub install_kind: String,
+    pub update_auto_check: bool,
+    pub update_mirror_mode: String,
+    pub update_custom_mirror_url: Option<String>,
+    pub update_custom_fallback: bool,
+    pub update_ignored_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -785,9 +792,12 @@ pub struct AccountSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MsAuthConfigStatus {
+    pub enabled: bool,
     pub has_builtin_client_id: bool,
     pub custom_client_id: Option<String>,
     pub effective_configured: bool,
+    pub source: String, // "builtin" | "custom" | "none"
+    pub reason: Option<String>, // "disabled" | "missing" | "invalid"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,5 +834,84 @@ pub struct GameExitEvent {
     pub version_id: String,
     pub exit_code: Option<i32>,
     pub crashed: bool,
+    pub message: String,
+}
+
+// ============================================================
+// App Auto-Updater Models
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettingsInput {
+    pub auto_check: bool,
+    pub mirror_mode: String,
+    pub custom_mirror_url: Option<String>,
+    pub custom_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogItem {
+    pub scope: Option<String>,
+    pub summary: String,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogSection {
+    pub kind: String,
+    pub title: String,
+    pub items: Vec<ChangelogItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInfo {
+    pub has_update: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag: String,
+    pub pub_date: String,
+    pub release_url: String,
+    pub notes: String,
+    pub changelog_sections: Vec<ChangelogSection>,
+    pub install_kind: String,
+    pub asset_filename: String,
+    pub asset_size: u64,
+    pub asset_sha256: String,
+    pub source_label: String,
+    pub is_ignored: bool,
+    pub is_dev_build: bool,
+    pub signature_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateProgressEvent {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub source_label: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorTestResult {
+    pub ok: bool,
+    pub source_label: String,
+    pub latency_ms: u64,
+    pub latest_version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyAppUpdateResult {
+    pub started_external_updater: bool,
+    pub install_kind: String,
     pub message: String,
 }

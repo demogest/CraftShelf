@@ -278,8 +278,8 @@ export function VersionsView() {
               <Tooltip
                 content={
                   activeAccount
-                    ? `当前账号：${activeAccount.username}（${activeAccount.accountType === "microsoft" ? "微软正版" : "离线模式"}）\n点击切换或登录微软正版账号`
-                    : "点击配置启动账号或登录微软正版"
+                    ? `当前账号：${activeAccount.username}（${activeAccount.accountType === "microsoft" ? "微软正版" : "离线模式"}）\n点击切换或管理启动账号`
+                    : "点击配置启动账号"
                 }
                 side="bottom"
               >

@@ -6,4 +6,5 @@ pub mod market;
 pub mod mods;
 pub mod presets;
 pub mod share;
+pub mod updater;
 pub mod versions;

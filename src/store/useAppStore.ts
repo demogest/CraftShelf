@@ -10,6 +10,8 @@ import {
 import type {
   AccountSummary,
   AppConfig,
+  AppUpdateInfo,
+  AppUpdateProgressEvent,
   CreatePresetInput,
   GameExitEvent,
   GameLogEntry,
@@ -33,6 +35,7 @@ import type {
   SyncPreview,
   SystemEnvSummary,
   UpdatePresetInput,
+  UpdateSettingsInput,
 } from "../types";
 import { normalizePathForCompare } from "../utils/format";
 
@@ -78,6 +81,7 @@ interface AppStore {
   // Account & Microsoft Auth state
   accounts: AccountSummary[];
   msAuthConfig: MsAuthConfigStatus | null;
+  msAuthConfigError: string | null;
   showAccountModal: boolean;
   accountModalInitialTab: "microsoft" | "offline";
   avatarVersion: number;
@@ -88,6 +92,14 @@ interface AppStore {
   launchingVersionId: string | null;
   gameLogs: GameLogEntry[];
   showConsole: boolean;
+
+  // App Auto-Updater state
+  appUpdateInfo: AppUpdateInfo | null;
+  checkingAppUpdate: boolean;
+  updatingApp: boolean;
+  appUpdateProgress: AppUpdateProgressEvent | null;
+  appUpdateError: string | null;
+  showAppUpdateModal: boolean;
 
   init: () => Promise<void>;
   refreshAll: (preferPresetId?: string | null) => Promise<void>;
@@ -175,12 +187,25 @@ interface AppStore {
   handleGameExit: (evt: GameExitEvent) => void;
   clearGameLogs: () => void;
   setShowConsole: (show: boolean) => void;
+
+  // App Auto-Updater actions
+  checkForAppUpdates: (silent?: boolean) => Promise<AppUpdateInfo | null>;
+  startAppUpdate: () => Promise<boolean>;
+  cancelAppUpdate: () => Promise<void>;
+  openAppUpdateModal: () => void;
+  closeAppUpdateModal: () => void;
+  ignoreCurrentAppUpdate: () => Promise<boolean>;
+  clearIgnoredAppUpdate: () => Promise<boolean>;
+  saveUpdateSettings: (input: UpdateSettingsInput) => Promise<boolean>;
+  setAppUpdateProgress: (evt: AppUpdateProgressEvent | null) => void;
 }
 
 let selectPresetReqId = 0;
 let refreshVersionsReqId = 0;
 let refreshSyncReqId = 0;
 let nextLogSeq = 1;
+let hasScheduledStartupUpdateCheck = false;
+let hasAutoOpenedAppUpdateModal = false;
 const exitedInstanceIds = new Set<string>();
 
 function recordExitedInstance(instanceId: string) {
@@ -230,14 +255,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
   onboardingDeferredMissingJava: null,
   accounts: [],
   msAuthConfig: null,
+  msAuthConfigError: null,
   showAccountModal: false,
-  accountModalInitialTab: "microsoft",
+  accountModalInitialTab: "offline",
   avatarVersion: 1,
   launchProfile: null,
   runningGames: [],
   launchingVersionId: null,
   gameLogs: [],
   showConsole: false,
+  appUpdateInfo: null,
+  checkingAppUpdate: false,
+  updatingApp: false,
+  appUpdateProgress: null,
+  appUpdateError: null,
+  showAppUpdateModal: false,
 
   pushToast: (type, message) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -286,6 +318,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
       void get().loadLaunchProfile();
       void get().loadAccounts();
       void get().loadMsAuthConfig();
+
+      // Schedule background silent app update check ~2.5s after init
+      if (config.updateAutoCheck && !hasScheduledStartupUpdateCheck) {
+        hasScheduledStartupUpdateCheck = true;
+        window.setTimeout(() => {
+          if (get().config?.updateAutoCheck) {
+            void get().checkForAppUpdates(true);
+          }
+        }, 2500);
+      }
     } catch (e) {
       set({ initialized: true, loading: false });
       get().pushToast("error", `初始化失败: ${String(e)}`);
@@ -313,6 +355,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
               defaultJavaPath: freshConfig.defaultJavaPath,
               javaInstallDir: freshConfig.javaInstallDir,
               downloadMirror: freshConfig.downloadMirror,
+              appVersion: freshConfig.appVersion,
+              installKind: freshConfig.installKind,
+              updateAutoCheck: freshConfig.updateAutoCheck,
+              updateMirrorMode: freshConfig.updateMirrorMode,
+              updateCustomMirrorUrl: freshConfig.updateCustomMirrorUrl,
+              updateCustomFallback: freshConfig.updateCustomFallback,
+              updateIgnoredVersion: freshConfig.updateIgnoredVersion,
             }
           : freshConfig,
         envLoading: false,
@@ -1049,9 +1098,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   loadMsAuthConfig: async () => {
     try {
       const msAuthConfig = await api.getMsAuthConfig();
-      set({ msAuthConfig });
-    } catch {
-      // ignore on boot
+      set({ msAuthConfig, msAuthConfigError: null });
+    } catch (e) {
+      set({ msAuthConfigError: String(e) });
     }
   },
 
@@ -1145,8 +1194,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  openAccountModal: (initialTab = "microsoft") =>
-    set({ showAccountModal: true, accountModalInitialTab: initialTab }),
+  openAccountModal: (initialTab) =>
+    set((s) => ({
+      showAccountModal: true,
+      accountModalInitialTab:
+        initialTab ?? (s.msAuthConfig?.enabled ? "microsoft" : "offline"),
+    })),
 
   closeAccountModal: () => set({ showAccountModal: false }),
 
@@ -1254,7 +1307,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (rawErr.includes("[AUTH_RELOGIN_REQUIRED]")) {
         const clean = rawErr.replace("[AUTH_RELOGIN_REQUIRED]", "").trim();
         void get().loadAccounts();
-        set({ showAccountModal: true, accountModalInitialTab: "microsoft" });
+        set((s) => ({
+          showAccountModal: true,
+          accountModalInitialTab: s.msAuthConfig?.enabled ? "microsoft" : "offline",
+        }));
         get().pushToast("error", clean);
         return;
       }
@@ -1324,4 +1380,131 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   clearGameLogs: () => set({ gameLogs: [] }),
   setShowConsole: (showConsole) => set({ showConsole }),
+
+  checkForAppUpdates: async (silent = false) => {
+    if (get().checkingAppUpdate) {
+      return get().appUpdateInfo;
+    }
+    set((s) => ({
+      checkingAppUpdate: true,
+      appUpdateError: silent ? s.appUpdateError : null,
+    }));
+    try {
+      const info = await api.checkAppUpdate();
+      set({
+        appUpdateInfo: info,
+        checkingAppUpdate: false,
+        appUpdateError: null,
+      });
+      if (info.hasUpdate) {
+        if (silent) {
+          if (
+            !info.isIgnored &&
+            get().onboardingMode === "idle" &&
+            !hasAutoOpenedAppUpdateModal
+          ) {
+            hasAutoOpenedAppUpdateModal = true;
+            set({ showAppUpdateModal: true });
+          }
+        } else {
+          set({ showAppUpdateModal: true });
+        }
+      } else if (!silent) {
+        get().pushToast("success", `已是最新版本 v${info.currentVersion}`);
+      }
+      return info;
+    } catch (e) {
+      set({ checkingAppUpdate: false });
+      if (!silent) {
+        get().pushToast("error", `检查更新失败: ${String(e)}`);
+      }
+      return null;
+    }
+  },
+
+  startAppUpdate: async () => {
+    if (get().updatingApp) return false;
+    set({ updatingApp: true, appUpdateError: null, appUpdateProgress: null });
+    try {
+      const res = await api.downloadAndApplyAppUpdate();
+      set({ updatingApp: false, appUpdateProgress: null });
+      if (res.startedExternalUpdater) {
+        get().pushToast("success", res.message || "更新已准备就绪，正在重启以完成安装...");
+      } else {
+        get().pushToast("info", res.message || "更新包已完成下载与完整性校验");
+      }
+      return true;
+    } catch (e) {
+      const msg = String(e);
+      const lower = msg.toLowerCase();
+      if (msg.includes("已取消") || lower.includes("cancel")) {
+        set({ updatingApp: false, appUpdateProgress: null, appUpdateError: null });
+        get().pushToast("info", "已取消应用更新下载");
+        return false;
+      }
+      set({ updatingApp: false, appUpdateProgress: null, appUpdateError: msg });
+      get().pushToast("error", `更新失败: ${msg}`);
+      return false;
+    }
+  },
+
+  cancelAppUpdate: async () => {
+    try {
+      await api.cancelAppUpdate();
+    } catch {
+      // ignore if already finished
+    }
+  },
+
+  openAppUpdateModal: () => set({ showAppUpdateModal: true, appUpdateError: null }),
+
+  closeAppUpdateModal: () =>
+    set((s) => (s.updatingApp ? s : { showAppUpdateModal: false })),
+
+  ignoreCurrentAppUpdate: async () => {
+    const ver = get().appUpdateInfo?.latestVersion;
+    if (!ver) return false;
+    try {
+      const config = await api.setIgnoredUpdateVersion(ver);
+      set((s) => ({
+        config,
+        showAppUpdateModal: false,
+        appUpdateInfo: s.appUpdateInfo ? { ...s.appUpdateInfo, isIgnored: true } : null,
+      }));
+      get().pushToast("info", `已忽略版本 v${ver}，可在设置中随时取消忽略`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `忽略版本失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  clearIgnoredAppUpdate: async () => {
+    try {
+      const config = await api.setIgnoredUpdateVersion(null);
+      set((s) => ({
+        config,
+        appUpdateInfo: s.appUpdateInfo ? { ...s.appUpdateInfo, isIgnored: false } : null,
+      }));
+      get().pushToast("success", "已取消忽略更新版本");
+      return true;
+    } catch (e) {
+      get().pushToast("error", `取消忽略失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  saveUpdateSettings: async (input) => {
+    try {
+      const config = await api.saveUpdateSettings(input);
+      set({ config });
+      get().pushToast("success", "已保存应用更新与镜像设置");
+      return true;
+    } catch (e) {
+      get().pushToast("error", `保存更新设置失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  setAppUpdateProgress: (appUpdateProgress) => set({ appUpdateProgress }),
 }));

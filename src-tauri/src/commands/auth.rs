@@ -41,7 +41,13 @@ pub fn set_active_account(
     state: State<'_, AppState>,
     account_id: String,
 ) -> AppResult<Vec<AccountSummary>> {
-    state.db.set_active_account(account_id.trim())?;
+    let id = account_id.trim();
+    if let Some(rec) = state.db.get_account_record(id)? {
+        if rec.account_type == "microsoft" {
+            ms_auth::ensure_ms_auth_enabled()?;
+        }
+    }
+    state.db.set_active_account(id)?;
     build_summaries(&state)
 }
 

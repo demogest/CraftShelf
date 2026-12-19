@@ -17,6 +17,7 @@ import { TitleBar } from "./components/TitleBar";
 import { VersionsView } from "./components/VersionsView";
 import { AccountManagerModal } from "./components/modals/AccountManagerModal";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
+import { AppUpdateModal } from "./components/modals/AppUpdateModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ImportModal } from "./components/modals/ImportModal";
 import { InstallJavaModal } from "./components/modals/InstallJavaModal";
@@ -58,6 +59,10 @@ export default function App() {
   const showAccountModal = useAppStore((s) => s.showAccountModal);
   const accountModalInitialTab = useAppStore((s) => s.accountModalInitialTab);
   const closeAccountModal = useAppStore((s) => s.closeAccountModal);
+  const appUpdateInfo = useAppStore((s) => s.appUpdateInfo);
+  const showAppUpdateModal = useAppStore((s) => s.showAppUpdateModal);
+  const closeAppUpdateModal = useAppStore((s) => s.closeAppUpdateModal);
+  const setAppUpdateProgress = useAppStore((s) => s.setAppUpdateProgress);
 
   const [dragging, setDragging] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -91,6 +96,25 @@ export default function App() {
       unlisten?.();
     };
   }, [setProgress]);
+
+  // Listen to app auto-updater download/apply progress events
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .onAppUpdateProgress((evt) => {
+        if (!disposed) setAppUpdateProgress(evt);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [setAppUpdateProgress]);
 
   // Listen to Minecraft stdout/stderr logs (batched via rAF) and exit events
   useEffect(() => {
@@ -443,6 +467,17 @@ export default function App() {
         <AccountManagerModal
           initialTab={accountModalInitialTab}
           onClose={closeAccountModal}
+        />
+      )}
+
+      {showAppUpdateModal && appUpdateInfo && (
+        <AppUpdateModal
+          info={appUpdateInfo}
+          onClose={closeAppUpdateModal}
+          onOpenSettings={() => {
+            closeAppUpdateModal();
+            setShowSettings(true);
+          }}
         />
       )}
 

@@ -227,7 +227,7 @@ pub(crate) fn build_client() -> AppResult<Client> {
         return Ok(client.clone());
     }
     let mut builder = Client::builder()
-        .user_agent("CraftShelf/0.3.0 (Minecraft Mod & Version Manager)")
+        .user_agent(crate::core::app_config::HTTP_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
