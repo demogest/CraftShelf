@@ -74,8 +74,8 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT key, value FROM settings WHERE key IN (
                     'game_mods_dir', 'active_preset_id', 'disabled_mode', 'theme',
-                    'active_game_root_id', 'default_java_path', 'download_mirror',
-                    'curseforge_api_key'
+                    'active_game_root_id', 'default_java_path', 'java_install_dir',
+                    'download_mirror', 'curseforge_api_key'
                 )",
             )?;
             let mut map: HashMap<String, String> = HashMap::new();
@@ -96,6 +96,7 @@ impl Database {
                 data_dir: data_dir.to_string(),
                 active_game_root_id: map.remove("active_game_root_id"),
                 default_java_path: map.remove("default_java_path"),
+                java_install_dir: map.remove("java_install_dir"),
                 download_mirror: map
                     .remove("download_mirror")
                     .unwrap_or_else(|| "bmclapi".to_string()),
@@ -254,6 +255,114 @@ impl Database {
         self.with_conn(|conn| {
             conn.execute("DELETE FROM custom_javas WHERE path = ?1", params![trimmed])?;
             Ok(())
+        })
+    }
+
+    pub fn list_managed_javas(&self) -> AppResult<Vec<crate::models::ManagedJavaRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, major_version, full_version, image_type, arch, vendor,
+                        install_dir, java_exe_path, installed_at
+                 FROM managed_javas
+                 ORDER BY major_version DESC, installed_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(crate::models::ManagedJavaRecord {
+                    id: r.get(0)?,
+                    major_version: r.get::<_, u32>(1)?,
+                    full_version: r.get(2)?,
+                    image_type: r.get(3)?,
+                    arch: r.get(4)?,
+                    vendor: r.get(5)?,
+                    install_dir: r.get(6)?,
+                    java_exe_path: r.get(7)?,
+                    installed_at: r.get(8)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_managed_java(&self, rec: &crate::models::ManagedJavaRecord) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO managed_javas (
+                    id, major_version, full_version, image_type, arch, vendor,
+                    install_dir, java_exe_path, installed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(install_dir) DO UPDATE SET
+                    id = excluded.id,
+                    major_version = excluded.major_version,
+                    full_version = excluded.full_version,
+                    image_type = excluded.image_type,
+                    arch = excluded.arch,
+                    vendor = excluded.vendor,
+                    java_exe_path = excluded.java_exe_path,
+                    installed_at = excluded.installed_at",
+                params![
+                    rec.id,
+                    rec.major_version,
+                    rec.full_version,
+                    rec.image_type,
+                    rec.arch,
+                    rec.vendor,
+                    rec.install_dir,
+                    rec.java_exe_path,
+                    rec.installed_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn find_managed_java_by_id(
+        &self,
+        id: &str,
+    ) -> AppResult<Option<crate::models::ManagedJavaRecord>> {
+        self.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, major_version, full_version, image_type, arch, vendor,
+                            install_dir, java_exe_path, installed_at
+                     FROM managed_javas WHERE id = ?1 LIMIT 1",
+                    params![id],
+                    |r| {
+                        Ok(crate::models::ManagedJavaRecord {
+                            id: r.get(0)?,
+                            major_version: r.get::<_, u32>(1)?,
+                            full_version: r.get(2)?,
+                            image_type: r.get(3)?,
+                            arch: r.get(4)?,
+                            vendor: r.get(5)?,
+                            install_dir: r.get(6)?,
+                            java_exe_path: r.get(7)?,
+                            installed_at: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    pub fn delete_managed_java_by_id(&self, id: &str) -> AppResult<usize> {
+        self.with_conn(|conn| {
+            let n = conn.execute("DELETE FROM managed_javas WHERE id = ?1", params![id])?;
+            Ok(n)
+        })
+    }
+
+    pub fn delete_managed_java_by_install_dir(&self, stored_dir: &str) -> AppResult<usize> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "DELETE FROM managed_javas WHERE install_dir = ?1",
+                params![stored_dir],
+            )?;
+            Ok(n)
         })
     }
 

@@ -122,6 +122,7 @@ pub struct AppConfig {
     pub data_dir: String,
     pub active_game_root_id: Option<String>,
     pub default_java_path: Option<String>,
+    pub java_install_dir: Option<String>,
     pub download_mirror: String,
     pub curseforge_api_key: Option<String>,
 }
@@ -302,6 +303,61 @@ pub struct JavaRuntime {
     pub is_jdk: bool,
     pub source: String,
     pub valid: bool,
+    pub managed_id: Option<String>,
+    pub install_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedJavaRecord {
+    pub id: String,
+    pub major_version: u32,
+    pub full_version: String,
+    pub image_type: String,
+    pub arch: String,
+    pub vendor: String,
+    pub install_dir: String,
+    pub java_exe_path: String,
+    pub installed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteJavaRelease {
+    pub major_version: u32,
+    pub full_version: String,
+    pub image_type: String,
+    pub arch: String,
+    pub vendor: String,
+    pub file_name: String,
+    pub download_url: String,
+    pub fallback_urls: Vec<String>,
+    pub sha256: String,
+    pub file_size: Option<u64>,
+    pub source_label: String,
+    pub mc_hint: String,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallJavaRequest {
+    pub major_version: u32,
+    #[serde(default)]
+    pub image_type: String,
+    pub install_root_dir: Option<String>,
+    #[serde(default)]
+    pub save_as_default_dir: bool,
+    #[serde(default)]
+    pub set_as_default_java: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallJavaResult {
+    pub runtime: JavaRuntime,
+    pub install_dir: String,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

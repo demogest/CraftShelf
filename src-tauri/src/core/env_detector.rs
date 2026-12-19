@@ -204,6 +204,8 @@ pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<Jav
                     is_jdk,
                     source: source.to_string(),
                     valid: true,
+                    managed_id: None,
+                    install_dir: Some(display_path(home)),
                 });
             }
         }
@@ -282,6 +284,8 @@ pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<Jav
         is_jdk,
         source: source.to_string(),
         valid: true,
+        managed_id: None,
+        install_dir: home_dir.map(display_path),
     })
 }
 

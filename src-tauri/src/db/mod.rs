@@ -189,6 +189,18 @@ impl Database {
                     path TEXT PRIMARY KEY,
                     added_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS managed_javas (
+                    id TEXT PRIMARY KEY,
+                    major_version INTEGER NOT NULL,
+                    full_version TEXT NOT NULL,
+                    image_type TEXT NOT NULL,
+                    arch TEXT NOT NULL,
+                    vendor TEXT NOT NULL,
+                    install_dir TEXT NOT NULL UNIQUE,
+                    java_exe_path TEXT NOT NULL,
+                    installed_at TEXT NOT NULL
+                );
                 ",
             )?;
             Ok(())

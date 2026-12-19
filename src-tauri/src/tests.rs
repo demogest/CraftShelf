@@ -387,6 +387,8 @@ fn test_java_release_parser_and_compat_matrix() {
         is_jdk: true,
         source: "test".into(),
         valid: true,
+        managed_id: None,
+        install_dir: Some("C:\\Java\\21".into()),
     }];
     assert_eq!(check_java_compat("1.21.1", &only_j21, None).status, "ok");
     assert_eq!(check_java_compat("1.20.1", &only_j21, None).status, "ok");
@@ -1305,4 +1307,50 @@ fn test_p1_s1_s2_share_hash_mismatch_and_apply_preset_protection() {
         existing_jar.is_file(),
         "apply_preset must NOT delete existing mods when preset_id is invalid"
     );
+}
+
+#[test]
+fn test_managed_javas_db_crud_and_config_java_install_dir() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("test.db")).unwrap();
+
+    let cfg0 = db.get_config(&tmp.path().to_string_lossy()).unwrap();
+    assert_eq!(cfg0.java_install_dir, None);
+
+    db.set_setting(
+        crate::core::java_config::SETTING_JAVA_INSTALL_DIR,
+        Some(r"D:\JavaRuntimes"),
+    )
+    .unwrap();
+    let cfg1 = db.get_config(&tmp.path().to_string_lossy()).unwrap();
+    assert_eq!(cfg1.java_install_dir.as_deref(), Some(r"D:\JavaRuntimes"));
+
+    let rec = crate::models::ManagedJavaRecord {
+        id: "mj-21".into(),
+        major_version: 21,
+        full_version: "21.0.6+7".into(),
+        image_type: "jre".into(),
+        arch: "x64".into(),
+        vendor: crate::core::java_config::JAVA_VENDOR_ADOPTIUM.into(),
+        install_dir: "runtimes/temurin-21-jre-x64".into(),
+        java_exe_path: "runtimes/temurin-21-jre-x64/bin/java.exe".into(),
+        installed_at: "2026-12-19T00:00:00Z".into(),
+    };
+    db.upsert_managed_java(&rec).unwrap();
+    let list = db.list_managed_javas().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].full_version, "21.0.6+7");
+
+    // Reinstall at same install_dir updates in-place via ON CONFLICT(install_dir)
+    let mut updated = rec.clone();
+    updated.id = "mj-21-new".into();
+    updated.full_version = "21.0.7+6".into();
+    db.upsert_managed_java(&updated).unwrap();
+    let list2 = db.list_managed_javas().unwrap();
+    assert_eq!(list2.len(), 1);
+    assert_eq!(list2[0].id, "mj-21-new");
+    assert_eq!(list2[0].full_version, "21.0.7+6");
+
+    assert_eq!(db.delete_managed_java_by_id("mj-21-new").unwrap(), 1);
+    assert!(db.list_managed_javas().unwrap().is_empty());
 }

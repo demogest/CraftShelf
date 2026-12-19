@@ -20,6 +20,9 @@ pub enum AppError {
     #[error("未找到目标: {0}")]
     NotFound(String),
 
+    #[error("已取消: {0}")]
+    Cancelled(String),
+
     #[error("{0}")]
     Other(String),
 }

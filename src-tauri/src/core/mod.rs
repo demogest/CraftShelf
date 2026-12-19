@@ -4,6 +4,7 @@ pub mod dep_resolver;
 pub mod env_detector;
 pub mod fs_safety;
 pub mod game_launcher;
+pub mod java_config;
 pub mod marketplace;
 pub mod mc_locator;
 pub mod mod_parser;
