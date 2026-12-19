@@ -17,7 +17,9 @@ import { VersionsView } from "./components/VersionsView";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ImportModal } from "./components/modals/ImportModal";
+import { InstallJavaModal } from "./components/modals/InstallJavaModal";
 import { MissingDepsModal } from "./components/modals/MissingDepsModal";
+import { MissingJavaModal } from "./components/modals/MissingJavaModal";
 import { PresetFormModal } from "./components/modals/PresetFormModal";
 import { SettingsModal } from "./components/modals/SettingsModal";
 import { SwitchConfirmModal } from "./components/modals/SwitchConfirmModal";
@@ -41,6 +43,11 @@ export default function App() {
   const clearImportPreview = useAppStore((s) => s.clearImportPreview);
   const appendGameLogs = useAppStore((s) => s.appendGameLogs);
   const handleGameExit = useAppStore((s) => s.handleGameExit);
+  const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
+  const installJavaInitialMajor = useAppStore((s) => s.installJavaInitialMajor);
+  const closeInstallJavaModal = useAppStore((s) => s.closeInstallJavaModal);
+  const missingJavaPrompt = useAppStore((s) => s.missingJavaPrompt);
+  const dismissMissingJavaPrompt = useAppStore((s) => s.dismissMissingJavaPrompt);
 
   const [dragging, setDragging] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -387,6 +394,20 @@ export default function App() {
         <MissingDepsModal
           preset={currentDetail.preset}
           onClose={() => setShowMissingDepsModal(false)}
+        />
+      )}
+
+      {showInstallJavaModal && (
+        <InstallJavaModal
+          initialMajor={installJavaInitialMajor}
+          onClose={closeInstallJavaModal}
+        />
+      )}
+
+      {missingJavaPrompt && (
+        <MissingJavaModal
+          prompt={missingJavaPrompt}
+          onClose={(suppress) => dismissMissingJavaPrompt(suppress)}
         />
       )}
     </div>
