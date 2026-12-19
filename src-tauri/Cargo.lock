@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "craftshelf"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
