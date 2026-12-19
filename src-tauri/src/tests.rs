@@ -1474,18 +1474,25 @@ fn test_portable_default_java_path_and_runtimes_dir_init() {
         .unwrap();
     assert!(!Path::new(&raw_stored).is_absolute());
 
+    let canon_lower = |p: &str| display_path(&fs::canonicalize(p).unwrap()).to_lowercase();
+    let new_canon = display_path(&fs::canonicalize(&new_data).unwrap()).to_lowercase();
+
     // When read under new_data (while old_data still exists), must resolve to new_data!
     let resolved = resolve_default_java_path(&db, &new_data).unwrap().unwrap();
-    let new_canon = display_path(&fs::canonicalize(&new_data).unwrap()).to_lowercase();
-    assert!(resolved.to_lowercase().starts_with(&new_canon));
+    assert!(
+        canon_lower(&resolved).starts_with(&new_canon),
+        "expected resolved path ({resolved}) to live under {}",
+        new_data.display()
+    );
 
     // AppConfig also exposes resolved absolute path for UI matching
     let cfg = db.get_config(&new_data.to_string_lossy()).unwrap();
-    assert!(cfg
-        .default_java_path
-        .unwrap()
-        .to_lowercase()
-        .starts_with(&new_canon));
+    let cfg_default = cfg.default_java_path.unwrap();
+    assert!(
+        canon_lower(&cfg_default).starts_with(&new_canon),
+        "expected config default_java_path ({cfg_default}) to live under {}",
+        new_data.display()
+    );
 
     // pick_best_java fast path must pick new_data's java, NOT old_data's java
     let picked = crate::core::game_launcher::pick_best_java(
@@ -1496,7 +1503,12 @@ fn test_portable_default_java_path_and_runtimes_dir_init() {
         &serde_json::json!({}),
     )
     .unwrap();
-    assert!(picked.path.to_lowercase().starts_with(&new_canon));
+    assert!(
+        canon_lower(&picked.path).starts_with(&new_canon),
+        "expected picked java path ({}) to live under {}",
+        picked.path,
+        new_data.display()
+    );
 }
 
 #[test]
