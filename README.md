@@ -18,8 +18,7 @@
 ```text
 CraftShelf/
 ├── .github/
-│   ├── workflows/windows.yml     # Windows CI 门禁与 Tag 自动构建发布流水线
-│   └── dependabot.yml            # npm / Cargo / GitHub Actions 依赖更新
+│   └── workflows/windows.yml     # Windows CI 门禁与 Tag 自动构建发布流水线
 ├── docs/
 │   ├── configuration.md          # 配置解耦、本地环境与 CI/CD 说明
 │   └── superpowers/              # 特性设计规格与实施计划
