@@ -660,7 +660,7 @@ dependencies = [
  "toml 0.8.23",
  "uuid",
  "walkdir",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
  "winreg",
  "zip",
 ]
