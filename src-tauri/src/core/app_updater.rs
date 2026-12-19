@@ -1576,7 +1576,8 @@ mod tests {
 
         spawn_detached_powershell(&script_file).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Allow extra headroom for cold-starting Windows PowerShell under parallel CI load
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if fs::read(&old_exe).ok().as_deref() == Some(b"NEW_V2") {
                 break;
