@@ -1279,6 +1279,7 @@ async fn add_loader<F: Fn(ProgressEvent)>(
 
 pub async fn install_new_version<F>(
     db: &Database,
+    data_dir: &Path,
     req: &InstallVersionRequest,
     mirror: &str,
     on_progress: F,
@@ -1370,7 +1371,7 @@ where
         if let Some((lk, lv, _)) =
             super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
         {
-            match super::game_launcher::pick_best_java(db, &req.mc_version, None, &ver_doc) {
+            match super::game_launcher::pick_best_java(db, data_dir, &req.mc_version, None, &ver_doc) {
                 Ok(java) => {
                     on_progress(ProgressEvent {
                         task: "install-version".into(),

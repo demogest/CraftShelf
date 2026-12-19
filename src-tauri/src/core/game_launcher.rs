@@ -829,6 +829,7 @@ pub(crate) async fn run_forge_installer_headless(
 
 pub(crate) fn pick_best_java(
     db: &Database,
+    data_dir: &Path,
     mc_version: &str,
     explicit_java: Option<&str>,
     doc: &Value,
@@ -855,7 +856,11 @@ pub(crate) fn pick_best_java(
             }
         }
     }
-    let runtimes = env_detector::detect_java_runtimes(&db.list_custom_javas()?);
+    let runtimes = env_detector::detect_java_runtimes_with_managed(
+        &db.list_custom_javas()?,
+        &db.list_managed_javas()?,
+        data_dir,
+    );
     let compat =
         env_detector::check_java_requirement(mc_version, &runtimes, default.as_deref(), major);
     runtimes
@@ -1401,7 +1406,7 @@ pub async fn launch_game(
         .rev()
         .find(|d| d["javaVersion"]["majorVersion"].is_u64())
         .unwrap_or(base);
-    let java = pick_best_java(db, &mc_ver, explicit_java, requirement)?;
+    let java = pick_best_java(db, storage.data_dir(), &mc_ver, explicit_java, requirement)?;
     let java_exe = java.path;
     let arch = &java.arch;
     if arch_bits(arch) == "32" && max_memory_mb > 1536 {

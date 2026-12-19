@@ -547,8 +547,28 @@ pub fn migrate_data_directory_with_db(
         }
     }
 
-    // Copy vault (blobs + icons)
+    // Copy vault (blobs + icons) and managed Java runtimes
     copied += copy_dir_all(&current_dir.join("vault"), &target_dir.join("vault"))?;
+    let old_runtimes = current_dir.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR);
+    let new_runtimes = target_dir.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR);
+    copied += copy_dir_all(&old_runtimes, &new_runtimes)?;
+
+    // Rebase default_java_path in migrated DB if it pointed inside old <data_dir>/runtimes
+    if target_db.is_file() {
+        if let Ok(migrated_db) = crate::db::Database::open(&target_db) {
+            if let Ok(Some(def_java)) = migrated_db.get_setting(crate::core::java_config::SETTING_DEFAULT_JAVA_PATH) {
+                let norm_old_rt = normalize_path_for_compare(&old_runtimes);
+                let norm_def = normalize_path_for_compare(Path::new(&def_java));
+                if let Ok(rel) = norm_def.strip_prefix(&norm_old_rt) {
+                    let rebased = new_runtimes.join(rel);
+                    let _ = migrated_db.set_setting(
+                        crate::core::java_config::SETTING_DEFAULT_JAVA_PATH,
+                        Some(&rebased.to_string_lossy()),
+                    );
+                }
+            }
+        }
+    }
 
     // Persist pointer in default AppData
     fs::create_dir_all(default_app_data)?;

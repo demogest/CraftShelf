@@ -14,10 +14,13 @@ pub async fn list_installed_versions(
     root_path: String,
 ) -> AppResult<Vec<InstalledVersion>> {
     let db = state.db.clone();
+    let data_dir = state.storage.data_dir().to_path_buf();
     let pb = PathBuf::from(root_path.trim());
     tauri::async_runtime::spawn_blocking(move || {
         let custom_javas = db.list_custom_javas()?;
-        let runtimes = env_detector::detect_java_runtimes(&custom_javas);
+        let managed_javas = db.list_managed_javas()?;
+        let runtimes =
+            env_detector::detect_java_runtimes_with_managed(&custom_javas, &managed_javas, &data_dir);
         let default_java = db.get_setting("default_java_path")?;
         version_scanner::scan_installed_versions(&pb, &runtimes, default_java.as_deref())
     })
@@ -72,7 +75,7 @@ pub async fn install_game_version(
         .db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    version_installer::install_new_version(&state.db, &req, &mirror, |evt| {
+    version_installer::install_new_version(&state.db, state.storage.data_dir(), &req, &mirror, |evt| {
         let _ = app.emit("task-progress", evt);
     })
     .await

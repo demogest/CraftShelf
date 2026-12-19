@@ -1,4 +1,7 @@
-use crate::models::{JavaCompatCheck, JavaRuntime, SystemEnvSummary};
+use crate::core::java_config::{
+    DEFAULT_RUNTIMES_SUBDIR, MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE,
+};
+use crate::models::{JavaCompatCheck, JavaRuntime, ManagedJavaRecord, SystemEnvSummary};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -182,7 +185,7 @@ pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<Jav
         || bundled(&resolved)
         || matches!(
             source,
-            ".minecraft 内置" | "手动添加" | "PCL2 发现" | "官方启动器内置"
+            ".minecraft 内置" | "手动添加" | "PCL2 发现" | "官方启动器内置" | MANAGED_JAVA_SOURCE
         );
     let display = display_path(&resolved);
     let java_exe = Path::new(&display);
@@ -289,16 +292,101 @@ pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<Jav
     })
 }
 
+pub fn resolve_managed_path(data_dir: &Path, stored: &str) -> PathBuf {
+    let p = PathBuf::from(stored.trim());
+    if p.is_relative() {
+        data_dir.join(p)
+    } else {
+        p
+    }
+}
+
+pub fn to_stored_managed_path(data_dir: &Path, abs_path: &Path) -> String {
+    let base = fs::canonicalize(data_dir)
+        .map(|p| PathBuf::from(display_path(&p)))
+        .unwrap_or_else(|_| PathBuf::from(display_path(data_dir)));
+    let target = fs::canonicalize(abs_path)
+        .map(|p| PathBuf::from(display_path(&p)))
+        .unwrap_or_else(|_| PathBuf::from(display_path(abs_path)));
+
+    if let Ok(rel) = target.strip_prefix(&base) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let base_s = base.to_string_lossy().replace('\\', "/");
+        let target_s = target.to_string_lossy().replace('\\', "/");
+        let base_trimmed = base_s.trim_end_matches('/');
+        let base_prefix = format!("{}/", base_trimmed.to_ascii_lowercase());
+        if target_s.to_ascii_lowercase().starts_with(&base_prefix) {
+            return target_s[base_trimmed.len() + 1..].to_string();
+        }
+    }
+
+    display_path(&target)
+}
+
+fn read_marker_managed_id(marker_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(marker_path).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    doc.get("managedId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn detect_java_runtimes(custom_paths: &[String]) -> Vec<JavaRuntime> {
-    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    detect_java_runtimes_with_managed(custom_paths, &[], Path::new(""))
+}
+
+pub fn detect_java_runtimes_with_managed(
+    custom_paths: &[String],
+    managed: &[ManagedJavaRecord],
+    data_dir: &Path,
+) -> Vec<JavaRuntime> {
+    let mut candidates: Vec<(PathBuf, String, Option<String>)> = Vec::new();
+
+    // 0a. Managed Java records from SQLite (relative paths resolve against current data_dir)
+    for rec in managed {
+        let exe_path = resolve_managed_path(data_dir, &rec.java_exe_path);
+        candidates.push((
+            exe_path,
+            MANAGED_JAVA_SOURCE.to_string(),
+            Some(rec.id.clone()),
+        ));
+    }
+
+    // 0b. Portable marker fallback scan under <data_dir>/runtimes/*
+    if !data_dir.as_os_str().is_empty() {
+        let runtimes_root = data_dir.join(DEFAULT_RUNTIMES_SUBDIR);
+        if let Ok(entries) = fs::read_dir(&runtimes_root) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let marker = dir.join(MANAGED_JAVA_MARKER);
+                if marker.is_file() {
+                    let exe = dir.join("bin").join(JAVA_BIN);
+                    if exe.is_file() {
+                        let marker_id = read_marker_managed_id(&marker);
+                        candidates.push((exe, MANAGED_JAVA_SOURCE.to_string(), marker_id));
+                    }
+                }
+            }
+        }
+    }
 
     for cp in custom_paths {
-        candidates.push((PathBuf::from(cp), "手动添加".to_string()));
+        candidates.push((PathBuf::from(cp), "手动添加".to_string(), None));
     }
+
+    let mut plain_candidates: Vec<(PathBuf, String)> = Vec::new();
 
     // 1. JAVA_HOME
     if let Ok(jh) = std::env::var("JAVA_HOME") {
-        candidates.push((
+        plain_candidates.push((
             PathBuf::from(&jh).join("bin").join(JAVA_BIN),
             "JAVA_HOME".to_string(),
         ));
@@ -309,7 +397,7 @@ pub fn detect_java_runtimes(custom_paths: &[String]) -> Vec<JavaRuntime> {
         for dir in std::env::split_paths(&path_env) {
             let exe = dir.join(JAVA_BIN);
             if exe.is_file() {
-                candidates.push((exe, "系统 PATH".to_string()));
+                plain_candidates.push((exe, "系统 PATH".to_string()));
             }
         }
     }
@@ -326,7 +414,7 @@ pub fn detect_java_runtimes(custom_paths: &[String]) -> Vec<JavaRuntime> {
         ("C:\\Program Files (x86)\\Java", "系统目录 (x86)"),
     ];
     for (root, label) in common_roots {
-        scan_java_root(Path::new(root), label, 2, &mut candidates);
+        scan_java_root(Path::new(root), label, 2, &mut plain_candidates);
     }
 
     // Official Minecraft Launcher bundled runtime
@@ -337,25 +425,29 @@ pub fn detect_java_runtimes(custom_paths: &[String]) -> Vec<JavaRuntime> {
             .join("LocalCache")
             .join("Local")
             .join("runtime");
-        scan_java_root(&uwp_runtime, "官方启动器内置", 4, &mut candidates);
+        scan_java_root(&uwp_runtime, "官方启动器内置", 4, &mut plain_candidates);
 
         let scoop_java = local.join("Programs").join("Eclipse Adoptium");
-        scan_java_root(&scoop_java, "用户目录", 2, &mut candidates);
+        scan_java_root(&scoop_java, "用户目录", 2, &mut plain_candidates);
     }
 
     if let Some(roaming) = dirs::data_dir() {
         let mc_runtime = roaming.join(".minecraft").join("runtime");
-        scan_java_root(&mc_runtime, ".minecraft 内置", 4, &mut candidates);
+        scan_java_root(&mc_runtime, ".minecraft 内置", 4, &mut plain_candidates);
     }
 
     // 4. Windows Registry (JavaSoft, Adoptium, Azul, PCL2)
     #[cfg(target_os = "windows")]
-    collect_registry_javas(&mut candidates);
+    collect_registry_javas(&mut plain_candidates);
+
+    for (p, src) in plain_candidates {
+        candidates.push((p, src, None));
+    }
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut runtimes = Vec::new();
 
-    for (path, source) in candidates {
+    for (path, source, managed_id) in candidates {
         if !java_name(&path) || !path.is_absolute() {
             continue;
         }
@@ -366,7 +458,8 @@ pub fn detect_java_runtimes(custom_paths: &[String]) -> Vec<JavaRuntime> {
         if seen.contains(&key) {
             continue;
         }
-        if let Some(rt) = probe_java_executable(&path, &source) {
+        if let Some(mut rt) = probe_java_executable(&path, &source) {
+            rt.managed_id = managed_id;
             seen.insert(key);
             runtimes.push(rt);
         }
@@ -375,6 +468,7 @@ pub fn detect_java_runtimes(custom_paths: &[String]) -> Vec<JavaRuntime> {
     runtimes.sort_by(|a, b| {
         b.major_version
             .cmp(&a.major_version)
+            .then_with(|| b.managed_id.is_some().cmp(&a.managed_id.is_some()))
             .then_with(|| b.is_jdk.cmp(&a.is_jdk))
             .then_with(|| a.path.cmp(&b.path))
     });
@@ -691,6 +785,60 @@ mod detection_regressions {
             display_path(Path::new(r"\\?\UNC\server\share\java")),
             r"\\server\share\java"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_relative_path_resolves_per_data_dir_and_discovers_marker() -> std::io::Result<()> {
+        use crate::core::java_config::{MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE};
+
+        let old_dir = tempfile::tempdir()?;
+        let new_dir = tempfile::tempdir()?;
+        for root in [old_dir.path(), new_dir.path()] {
+            let rt_dir = root.join("runtimes").join("temurin-21-jre-x64");
+            fs::create_dir_all(rt_dir.join("bin"))?;
+            fs::write(
+                rt_dir.join("release"),
+                "JAVA_VERSION=\"21.0.6\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nOS_ARCH=\"amd64\"",
+            )?;
+            fs::write(rt_dir.join("bin").join(JAVA_BIN), b"dummy")?;
+            fs::write(rt_dir.join(MANAGED_JAVA_MARKER), r#"{"managedId":"mj-21"}"#)?;
+        }
+
+        let stored_rel = to_stored_managed_path(
+            old_dir.path(),
+            &old_dir.path().join("runtimes").join("temurin-21-jre-x64"),
+        );
+        assert_eq!(stored_rel, "runtimes/temurin-21-jre-x64");
+
+        let rec = crate::models::ManagedJavaRecord {
+            id: "mj-21".into(),
+            major_version: 21,
+            full_version: "21.0.6".into(),
+            image_type: "jre".into(),
+            arch: "x64".into(),
+            vendor: "Eclipse Adoptium".into(),
+            install_dir: stored_rel,
+            java_exe_path: format!("runtimes/temurin-21-jre-x64/bin/{JAVA_BIN}"),
+            installed_at: "2026-12-19T00:00:00Z".into(),
+        };
+        let detected = detect_java_runtimes_with_managed(&[], &[rec], new_dir.path());
+        let managed = detected
+            .iter()
+            .find(|r| r.source == MANAGED_JAVA_SOURCE)
+            .expect("should detect managed java under new_dir");
+        assert_eq!(managed.managed_id.as_deref(), Some("mj-21"));
+        let new_canon = PathBuf::from(display_path(&fs::canonicalize(new_dir.path())?));
+        assert!(Path::new(&managed.path).starts_with(&new_canon));
+        assert!(!managed
+            .path
+            .to_lowercase()
+            .contains(&old_dir.path().to_string_lossy().to_lowercase()));
+
+        let fallback = detect_java_runtimes_with_managed(&[], &[], new_dir.path());
+        assert!(fallback.iter().any(|r| {
+            r.source == MANAGED_JAVA_SOURCE && r.managed_id.as_deref() == Some("mj-21")
+        }));
         Ok(())
     }
 }

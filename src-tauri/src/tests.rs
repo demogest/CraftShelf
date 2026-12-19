@@ -1354,3 +1354,79 @@ fn test_managed_javas_db_crud_and_config_java_install_dir() {
     assert_eq!(db.delete_managed_java_by_id("mj-21-new").unwrap(), 1);
     assert!(db.list_managed_javas().unwrap().is_empty());
 }
+
+#[test]
+fn test_migrate_data_dir_copies_runtimes_and_rebases_default_java() {
+    use crate::core::java_config::{
+        DEFAULT_RUNTIMES_SUBDIR, MANAGED_JAVA_MARKER, SETTING_DEFAULT_JAVA_PATH,
+    };
+
+    let base = TempDir::new().unwrap();
+    let old_data = base.path().join("old_data");
+    let new_data = base.path().join("new_data");
+    let app_data = base.path().join("app_data");
+    let ext_dir = base.path().join("external_java");
+    let ext_java = ext_dir.join("bin").join("java.exe");
+
+    fs::create_dir_all(old_data.join("vault").join("blobs")).unwrap();
+    let rt_dir = old_data
+        .join(DEFAULT_RUNTIMES_SUBDIR)
+        .join("temurin-21-jre-x64");
+    fs::create_dir_all(rt_dir.join("bin")).unwrap();
+    fs::write(rt_dir.join("bin").join("java.exe"), b"bin").unwrap();
+    fs::write(rt_dir.join(MANAGED_JAVA_MARKER), b"{}").unwrap();
+    fs::create_dir_all(ext_java.parent().unwrap()).unwrap();
+    fs::write(&ext_java, b"ext").unwrap();
+
+    let db = Database::open(&old_data.join("craftshelf.db")).unwrap();
+    let old_default = rt_dir.join("bin").join("java.exe");
+    db.set_setting(
+        SETTING_DEFAULT_JAVA_PATH,
+        Some(&old_default.to_string_lossy()),
+    )
+    .unwrap();
+    db.upsert_managed_java(&crate::models::ManagedJavaRecord {
+        id: "ext-1".into(),
+        major_version: 17,
+        full_version: "17.0.14".into(),
+        image_type: "jre".into(),
+        arch: "x64".into(),
+        vendor: "Eclipse Adoptium".into(),
+        install_dir: ext_dir.to_string_lossy().to_string(),
+        java_exe_path: ext_java.to_string_lossy().to_string(),
+        installed_at: "2026-12-19T00:00:00Z".into(),
+    })
+    .unwrap();
+
+    crate::core::storage::migrate_data_directory_with_db(
+        Some(&db),
+        &old_data,
+        &app_data,
+        &new_data,
+        false,
+    )
+    .unwrap();
+    assert!(new_data
+        .join(DEFAULT_RUNTIMES_SUBDIR)
+        .join("temurin-21-jre-x64")
+        .join("bin")
+        .join("java.exe")
+        .is_file());
+
+    let migrated_db = Database::open(&new_data.join("craftshelf.db")).unwrap();
+    let new_default = migrated_db
+        .get_setting(SETTING_DEFAULT_JAVA_PATH)
+        .unwrap()
+        .unwrap();
+    assert!(
+        new_default
+            .to_lowercase()
+            .starts_with(&new_data.to_string_lossy().to_lowercase()),
+        "expected rebased default_java_path under new_data, got: {new_default}"
+    );
+    let ext_row = migrated_db
+        .find_managed_java_by_id("ext-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ext_row.java_exe_path, ext_java.to_string_lossy());
+}
