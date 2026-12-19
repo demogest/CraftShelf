@@ -1,5 +1,11 @@
 import { create } from "zustand";
 import { api } from "../api/tauri";
+import {
+  extractMissingJavaMajorFromError,
+  isJavaInstallCancelledError,
+  isUsableJavaRuntime,
+  JAVA_STORAGE_CONFIG,
+} from "../config/java";
 import type {
   AppConfig,
   CreatePresetInput,
@@ -9,9 +15,12 @@ import type {
   GameRoot,
   ImportPreview,
   InstalledVersion,
+  InstallJavaRequest,
+  InstallJavaResult,
   JavaRuntime,
   LaunchGameRequest,
   LaunchProfileConfig,
+  MissingJavaPrompt,
   ModInfo,
   PresetDetail,
   PresetSummary,
@@ -21,6 +30,7 @@ import type {
   SystemEnvSummary,
   UpdatePresetInput,
 } from "../types";
+import { normalizePathForCompare } from "../utils/format";
 
 export interface ToastItem {
   id: string;
@@ -51,6 +61,11 @@ interface AppStore {
   installedVersions: InstalledVersion[];
   envLoading: boolean;
   versionsLoading: boolean;
+  installingJava: boolean;
+  showInstallJavaModal: boolean;
+  installJavaInitialMajor: number | null;
+  missingJavaPrompt: MissingJavaPrompt | null;
+  hasCheckedInitialJava: boolean;
 
   // Game Launcher state
   launchProfile: LaunchProfileConfig | null;
@@ -75,8 +90,16 @@ interface AppStore {
   removeGameRoot: (rootId: string) => Promise<boolean>;
   refreshInstalledVersions: (overrideRootPath?: string) => Promise<void>;
   setDefaultJava: (path: string | null) => Promise<boolean>;
+  setJavaInstallDir: (path: string | null) => Promise<boolean>;
   addCustomJava: (path: string) => Promise<boolean>;
   removeCustomJava: (path: string) => Promise<boolean>;
+  installJavaRuntime: (req: InstallJavaRequest) => Promise<InstallJavaResult | null>;
+  cancelJavaInstall: () => Promise<void>;
+  uninstallManagedJava: (managedId: string | null, installDir: string) => Promise<boolean>;
+  openInstallJavaModal: (initialMajor?: number | null) => void;
+  closeInstallJavaModal: () => void;
+  openMissingJavaPrompt: (prompt: MissingJavaPrompt) => void;
+  dismissMissingJavaPrompt: (suppressFutureStartup?: boolean) => void;
   setDownloadMirror: (mirror: "bmclapi" | "official") => Promise<boolean>;
   setCurseforgeApiKey: (apiKey: string | null) => Promise<{ ok: boolean; error?: string }>;
   renameVersion: (rootPath: string, oldId: string, newId: string) => Promise<boolean>;
@@ -164,6 +187,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   installedVersions: [],
   envLoading: false,
   versionsLoading: false,
+  installingJava: false,
+  showInstallJavaModal: false,
+  installJavaInitialMajor: null,
+  missingJavaPrompt: null,
+  hasCheckedInitialJava: false,
   launchProfile: null,
   runningGames: [],
   launchingVersionId: null,
@@ -238,6 +266,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
               ...s.config,
               activeGameRootId: freshConfig.activeGameRootId,
               defaultJavaPath: freshConfig.defaultJavaPath,
+              javaInstallDir: freshConfig.javaInstallDir,
               downloadMirror: freshConfig.downloadMirror,
             }
           : freshConfig,
@@ -250,6 +279,46 @@ export const useAppStore = create<AppStore>((set, get) => ({
       } else {
         refreshVersionsReqId++;
         set({ installedVersions: [], versionsLoading: false });
+      }
+
+      // Auto-detect missing Java once per session after initial scan completes
+      if (!get().hasCheckedInitialJava) {
+        set({ hasCheckedInitialJava: true });
+        const usableJavas = get().javaRuntimes.filter(isUsableJavaRuntime);
+        let suppressed = false;
+        try {
+          suppressed =
+            window.localStorage.getItem(JAVA_STORAGE_CONFIG.suppressStartupPromptStorageKey) === "1";
+        } catch {
+          suppressed = false;
+        }
+        if (usableJavas.length === 0 && !suppressed && !get().missingJavaPrompt) {
+          const versions = get().installedVersions;
+          let recommendedMajor: number = JAVA_STORAGE_CONFIG.defaultRecommendedMajor;
+          if (versions.length > 0) {
+            const counts = new Map<number, number>();
+            for (const v of versions) {
+              const maj = v.javaCompat.recommendedMajor || JAVA_STORAGE_CONFIG.defaultRecommendedMajor;
+              counts.set(maj, (counts.get(maj) ?? 0) + 1);
+            }
+            let topCount = 0;
+            for (const [maj, cnt] of counts.entries()) {
+              if (cnt > topCount) {
+                topCount = cnt;
+                recommendedMajor = maj;
+              }
+            }
+          }
+          set({
+            missingJavaPrompt: {
+              reason: "startup",
+              requiredMajor: recommendedMajor,
+              recommendedMajor,
+              message:
+                "未检测到本机可用的 Java 运行环境。一键安装 Eclipse Temurin 绿色版 Java 后即可直接启动 Minecraft 与加载器。",
+            },
+          });
+        }
       }
     } catch (e) {
       set({ envLoading: false });
@@ -326,6 +395,97 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("error", `更新默认 Java 失败: ${String(e)}`);
       return false;
     }
+  },
+
+  setJavaInstallDir: async (path) => {
+    try {
+      const config = await api.setJavaInstallDir(path);
+      set({ config });
+      get().pushToast(
+        "success",
+        config.javaInstallDir ? "已更新默认 Java 安装目录" : "已恢复默认 Java 安装目录",
+      );
+      return true;
+    } catch (e) {
+      get().pushToast("error", `更新 Java 安装目录失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  installJavaRuntime: async (req) => {
+    if (get().installingJava) {
+      get().pushToast("info", "已有 Java 安装任务正在进行，请稍候或先取消");
+      return null;
+    }
+    set({ installingJava: true });
+    try {
+      const result = await api.installJavaRuntime(req);
+      const [javaRuntimes, freshConfig] = await Promise.all([
+        api.scanJavaRuntimes(),
+        api.getConfig(),
+      ]);
+      set({
+        javaRuntimes,
+        config: freshConfig,
+        installingJava: false,
+        progress: null,
+      });
+      await get().refreshInstalledVersions();
+      get().pushToast(
+        "success",
+        `已安装 Java ${result.runtime.majorVersion} (${result.runtime.fullVersion})`,
+      );
+      return result;
+    } catch (e) {
+      set({ installingJava: false, progress: null });
+      if (isJavaInstallCancelledError(e)) {
+        get().pushToast("info", "已取消 Java 安装");
+      } else {
+        get().pushToast("error", `安装 Java 失败: ${String(e)}`);
+      }
+      return null;
+    }
+  },
+
+  cancelJavaInstall: async () => {
+    try {
+      await api.cancelJavaInstall();
+    } catch {
+      // ignore if already finished
+    }
+  },
+
+  uninstallManagedJava: async (managedId, installDir) => {
+    try {
+      const javaRuntimes = await api.uninstallManagedJava(managedId, installDir);
+      const freshConfig = await api.getConfig();
+      set({ javaRuntimes, config: freshConfig });
+      await get().refreshInstalledVersions();
+      get().pushToast("info", "已卸载托管的 Java 运行环境");
+      return true;
+    } catch (e) {
+      get().pushToast("error", `卸载 Java 失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  openInstallJavaModal: (initialMajor = null) =>
+    set({ showInstallJavaModal: true, installJavaInitialMajor: initialMajor ?? null }),
+
+  closeInstallJavaModal: () =>
+    set((s) => (s.installingJava ? s : { showInstallJavaModal: false, installJavaInitialMajor: null })),
+
+  openMissingJavaPrompt: (missingJavaPrompt) => set({ missingJavaPrompt }),
+
+  dismissMissingJavaPrompt: (suppressFutureStartup = false) => {
+    if (suppressFutureStartup) {
+      try {
+        window.localStorage.setItem(JAVA_STORAGE_CONFIG.suppressStartupPromptStorageKey, "1");
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    set((s) => (s.installingJava ? s : { missingJavaPrompt: null }));
   },
 
   addCustomJava: async (path) => {
@@ -809,6 +969,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", "已有版本正在准备启动，请稍候...");
       return;
     }
+    // Pre-check compatibility and prompt user to auto-install Java if missing
+    if (!req.javaPath) {
+      const matchedVer = get().installedVersions.find(
+        (v) =>
+          v.id === req.versionId &&
+          normalizePathForCompare(v.rootPath) === normalizePathForCompare(req.rootPath),
+      );
+      if (matchedVer && matchedVer.javaCompat.status !== "ok") {
+        set({
+          missingJavaPrompt: {
+            reason: "launch",
+            requiredMajor: matchedVer.javaCompat.requiredMajor,
+            recommendedMajor: matchedVer.javaCompat.recommendedMajor,
+            versionId: matchedVer.id,
+            mcVersion: matchedVer.mcVersion,
+            message: matchedVer.javaCompat.message,
+            pendingLaunch: req,
+          },
+        });
+        return;
+      }
+    }
+
     set({ launchingVersionId: req.versionId, showConsole: true });
     try {
       const info = await api.launchGame(req);
@@ -844,6 +1027,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
     } catch (e) {
       set({ progress: null, launchingVersionId: null });
+      const missingMajor = !req.javaPath ? extractMissingJavaMajorFromError(e) : null;
+      if (missingMajor) {
+        set({
+          missingJavaPrompt: {
+            reason: "launch",
+            requiredMajor: missingMajor,
+            recommendedMajor: missingMajor,
+            versionId: req.versionId,
+            message: String(e),
+            pendingLaunch: req,
+          },
+        });
+        return;
+      }
       get().pushToast("error", `启动失败: ${String(e)}`);
     }
   },

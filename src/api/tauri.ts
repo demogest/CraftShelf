@@ -20,6 +20,8 @@ import type {
   ImportPreview,
   ImportResult,
   InstalledVersion,
+  InstallJavaRequest,
+  InstallJavaResult,
   InstallMarketItemRequest,
   InstallMarketItemResult,
   InstallVersionRequest,
@@ -37,6 +39,7 @@ import type {
   PresetSummary,
   ProgressEvent,
   RemoteAddonsBundle,
+  RemoteJavaRelease,
   RemoteMcVersion,
   ResolveDependenciesRequest,
   ResolvedDependencyItem,
@@ -107,6 +110,14 @@ export const api = {
   addCustomJava: (path: string) => invoke<JavaRuntime[]>("add_custom_java", { path }),
   removeCustomJava: (path: string) => invoke<void>("remove_custom_java", { path }),
   setDefaultJava: (path: string | null) => invoke<AppConfig>("set_default_java", { path }),
+  setJavaInstallDir: (path: string | null) => invoke<AppConfig>("set_java_install_dir", { path }),
+  fetchRemoteJavaReleases: (imageType: "jre" | "jdk" = "jre") =>
+    invoke<RemoteJavaRelease[]>("fetch_remote_java_releases", { imageType }),
+  installJavaRuntime: (req: InstallJavaRequest) =>
+    invoke<InstallJavaResult>("install_java_runtime", { req }),
+  cancelJavaInstall: () => invoke<boolean>("cancel_java_install"),
+  uninstallManagedJava: (managedId: string | null, installDir: string) =>
+    invoke<JavaRuntime[]>("uninstall_managed_java", { managedId, installDir }),
   setDownloadMirror: (mirror: string) => invoke<AppConfig>("set_download_mirror", { mirror }),
   scanGameRoots: () => invoke<GameRoot[]>("scan_game_roots"),
   addGameRoot: (name: string, path: string) => invoke<GameRoot>("add_game_root", { name, path }),

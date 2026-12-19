@@ -78,6 +78,7 @@ export interface AppConfig {
   dataDir: string;
   activeGameRootId: string | null;
   defaultJavaPath: string | null;
+  javaInstallDir: string | null;
   downloadMirror: "bmclapi" | "official" | string;
   curseforgeApiKey: string | null;
 }
@@ -204,6 +205,48 @@ export interface JavaRuntime {
   isJdk: boolean;
   source: string;
   valid: boolean;
+  managedId: string | null;
+  installDir: string | null;
+}
+
+export interface RemoteJavaRelease {
+  majorVersion: number;
+  fullVersion: string;
+  imageType: "jre" | "jdk" | string;
+  arch: string;
+  vendor: string;
+  fileName: string;
+  downloadUrl: string;
+  fallbackUrls: string[];
+  sha256: string;
+  fileSize: number | null;
+  sourceLabel: string;
+  mcHint: string;
+  recommended: boolean;
+}
+
+export interface InstallJavaRequest {
+  majorVersion: number;
+  imageType: "jre" | "jdk";
+  installRootDir: string | null;
+  saveAsDefaultDir: boolean;
+  setAsDefaultJava: boolean;
+}
+
+export interface InstallJavaResult {
+  runtime: JavaRuntime;
+  installDir: string;
+  elapsedMs: number;
+}
+
+export interface MissingJavaPrompt {
+  reason: "startup" | "launch";
+  requiredMajor: number;
+  recommendedMajor: number;
+  versionId?: string;
+  mcVersion?: string;
+  message: string;
+  pendingLaunch?: LaunchGameRequest;
 }
 
 export interface SystemEnvSummary {
