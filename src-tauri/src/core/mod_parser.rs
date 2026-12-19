@@ -1,0 +1,1026 @@
+use crate::core::storage::CasStorage;
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{ModDependency, ModInfo, ModLoader};
+use chrono::Utc;
+use serde_json::Value as JsonValue;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::Path;
+use zip::ZipArchive;
+
+/// Bump whenever metadata/JiJ parsing improves so existing cached mods in SQLite auto-refresh once on startup.
+pub const MOD_PARSER_VERSION: &str = "3";
+
+#[derive(Debug, Clone)]
+pub struct ParsedMod {
+    pub info: ModInfo,
+    pub icon_bytes: Option<Vec<u8>>,
+}
+
+pub fn parse_mod_from_file(path: &Path, hash: String, file_size: u64) -> ParsedMod {
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{}.jar", hash.chars().take(8).collect::<String>()));
+    let clean_name = file_name
+        .strip_suffix(".disabled")
+        .unwrap_or(&file_name)
+        .to_string();
+
+    match File::open(path).ok().and_then(|f| ZipArchive::new(f).ok()) {
+        Some(mut archive) => parse_from_archive(
+            &mut archive,
+            hash,
+            file_size,
+            clean_name,
+            &mut ArchiveBudget::default(),
+            0,
+        ),
+        None => fallback_parsed_mod(hash, file_size, clean_name, None),
+    }
+}
+
+pub fn parse_mod_from_bytes(bytes: &[u8], hash: String, file_name: &str) -> ParsedMod {
+    let clean_name = file_name
+        .strip_suffix(".disabled")
+        .unwrap_or(file_name)
+        .to_string();
+    let file_size = bytes.len() as u64;
+    let cursor = Cursor::new(bytes);
+    match ZipArchive::new(cursor).ok() {
+        Some(mut archive) => parse_from_archive(
+            &mut archive,
+            hash,
+            file_size,
+            clean_name,
+            &mut ArchiveBudget::default(),
+            0,
+        ),
+        None => fallback_parsed_mod(hash, file_size, clean_name, None),
+    }
+}
+
+const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_NESTED_JAR_BYTES: u64 = 24 * 1024 * 1024;
+
+#[derive(Default)]
+struct ArchiveBudget {
+    nested_bytes: u64,
+    jars: usize,
+    scanned: usize,
+}
+
+fn read_entry<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+    consumed: Option<&mut u64>,
+) -> Option<Vec<u8>> {
+    let entry = archive
+        .by_name(name.trim().trim_start_matches('/').trim_start_matches("./"))
+        .ok()?;
+    let mut bytes = Vec::new();
+    let result = entry.take(limit + 1).read_to_end(&mut bytes);
+    // Charge even failed reads (including CRC failures and oversized entries).
+    if let Some(consumed) = consumed {
+        *consumed += bytes.len() as u64;
+    }
+    result.ok()?;
+    (!bytes.is_empty() && bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn provide(id: &str, version: &str) -> ModDependency {
+    ModDependency {
+        mod_id: id.trim().to_owned(),
+        version_range: version.to_owned(),
+        mandatory: false,
+        kind: "provides".into(),
+    }
+}
+
+const DESCRIPTORS: &[&str] = &[
+    "fabric.mod.json",
+    "quilt.mod.json",
+    "META-INF/neoforge.mods.toml",
+    "META-INF/mods.toml",
+    "mcmod.info",
+];
+
+fn collect_embedded_provides<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    doc: Option<&JsonValue>,
+    budget: &mut ArchiveBudget,
+    depth: u8,
+) -> Vec<ModDependency> {
+    let mut provided = Vec::new();
+    if let Some(arr) = doc.and_then(|d| d["provides"].as_array()) {
+        for item in arr {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| item["id"].as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                provided.push(provide(id, item["version"].as_str().unwrap_or("*")));
+            }
+        }
+    }
+    if depth >= 2 || budget.jars >= 64 {
+        return provided;
+    }
+
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut enqueue = |path: &str, artifact: Option<&str>| {
+        let name = path.trim().trim_start_matches('/').trim_start_matches("./");
+        if paths.len() < 64
+            && name.to_ascii_lowercase().ends_with(".jar")
+            && seen.insert(name.to_owned())
+        {
+            paths.push((name.to_owned(), artifact.map(str::to_owned)));
+        }
+    };
+    if let Some(jars) = doc.and_then(|d| d["jars"].as_array()) {
+        for jar in jars.iter().take(64) {
+            if let Some(path) = jar.as_str().or_else(|| jar["file"].as_str()) {
+                enqueue(path, None);
+            }
+        }
+    }
+    if let Some(meta) = read_zip_text(archive, "META-INF/jarjar/metadata.json")
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
+    {
+        if let Some(jars) = meta["jars"].as_array() {
+            for jar in jars.iter().take(64) {
+                if let Some(path) = jar["path"].as_str() {
+                    enqueue(path, jar["identifier"]["artifact"].as_str());
+                }
+            }
+        }
+    }
+    for name in archive.file_names().take(4096 - budget.scanned) {
+        budget.scanned += 1;
+        if name.to_ascii_lowercase().starts_with("meta-inf/jarjar/") {
+            enqueue(name, None);
+        }
+    }
+    for (name, artifact) in paths {
+        let remaining = (48 * 1024 * 1024u64).saturating_sub(budget.nested_bytes);
+        if budget.jars >= 64 || remaining == 0 {
+            break;
+        }
+        budget.jars += 1;
+        let Some(bytes) = read_entry(
+            archive,
+            &name,
+            remaining.min(MAX_NESTED_JAR_BYTES),
+            Some(&mut budget.nested_bytes),
+        ) else {
+            continue;
+        };
+        let Ok(mut inner) = ZipArchive::new(Cursor::new(&bytes)) else {
+            continue;
+        };
+        if inner.is_empty() {
+            continue;
+        }
+        let has_descriptor = DESCRIPTORS
+            .iter()
+            .any(|path| inner.index_for_name(path).is_some());
+        if !has_descriptor {
+            if let Some(id) = artifact.filter(|id| !id.trim().is_empty()) {
+                provided.push(provide(&id, "*"));
+            }
+            continue;
+        }
+        let nested = parse_from_archive(
+            &mut inner,
+            String::new(),
+            bytes.len() as u64,
+            name,
+            budget,
+            depth + 1,
+        )
+        .info;
+        if nested.loader != ModLoader::Unknown && !nested.mod_id.is_empty() {
+            provided.push(provide(&nested.mod_id, &nested.version));
+            provided.extend(
+                nested
+                    .dependencies
+                    .into_iter()
+                    .filter(|d| d.kind == "provides"),
+            );
+        }
+    }
+    provided.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
+    provided.dedup();
+    provided
+}
+
+fn refresh_metadata(db: &Database, storage: &CasStorage, existing: ModInfo) -> AppResult<()> {
+    let blob = storage.blob_path(&existing.hash)?;
+    let file = File::open(blob)?;
+    let size = file.metadata()?.len();
+    let mut archive = ZipArchive::new(file)?;
+    let mut parsed = parse_from_archive(
+        &mut archive,
+        existing.hash.clone(),
+        size,
+        existing.default_file_name,
+        &mut ArchiveBudget::default(),
+        0,
+    );
+    if parsed.info.loader == ModLoader::Unknown {
+        if existing.loader != ModLoader::Unknown
+            || DESCRIPTORS
+                .iter()
+                .any(|n| archive.index_for_name(n).is_some())
+        {
+            return Err(AppError::Other(format!("无法重新解析 {}", existing.hash)));
+        }
+        return Ok(());
+    }
+    if let Some(bytes) = parsed.icon_bytes {
+        storage.store_icon(&existing.hash, &bytes)?;
+    }
+    parsed.info.imported_at = existing.imported_at;
+    parsed.info.has_icon |= existing.has_icon;
+    db.upsert_mod(&parsed.info)
+}
+
+pub fn upgrade_cached_mods_metadata(db: &Database, storage: &CasStorage) {
+    let Ok(current) = db.get_setting("mod_parser_version") else {
+        return;
+    };
+    if current.as_deref() == Some(MOD_PARSER_VERSION) {
+        return;
+    }
+    let Ok(mods) = db.get_all_mods() else {
+        return;
+    };
+    let mut failed = false;
+    for info in mods {
+        if let Err(err) = refresh_metadata(db, storage, info) {
+            failed = true;
+            eprintln!("刷新模组元数据失败：{err}");
+        }
+    }
+    if !failed {
+        if let Err(err) = db.set_setting("mod_parser_version", Some(MOD_PARSER_VERSION)) {
+            eprintln!("保存解析器版本失败：{err}");
+        }
+    }
+}
+
+fn parse_from_archive<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    hash: String,
+    file_size: u64,
+    file_name: String,
+    budget: &mut ArchiveBudget,
+    depth: u8,
+) -> ParsedMod {
+    let manifest = read_manifest(archive);
+
+    for (path, quilt) in [("fabric.mod.json", false), ("quilt.mod.json", true)] {
+        let Some(doc) = read_zip_text(archive, path)
+            .and_then(|raw| serde_json::from_str::<JsonValue>(&raw).ok())
+        else {
+            continue;
+        };
+        let parsed = if quilt {
+            parse_quilt(&doc, archive, &hash, file_size, &file_name)
+        } else {
+            parse_fabric(&doc, archive, &hash, file_size, &file_name)
+        };
+        if let Some(mut parsed) = parsed {
+            let loader = if quilt {
+                doc.get("quilt_loader")
+            } else {
+                Some(&doc)
+            };
+            parsed
+                .info
+                .dependencies
+                .extend(collect_embedded_provides(archive, loader, budget, depth));
+            return parsed;
+        }
+    }
+
+    if let Some(raw) = read_zip_text(archive, "META-INF/neoforge.mods.toml") {
+        if let Some(mut parsed) = parse_forge_toml(
+            &raw,
+            ModLoader::Neoforge,
+            &manifest,
+            archive,
+            &hash,
+            file_size,
+            &file_name,
+        ) {
+            parsed
+                .info
+                .dependencies
+                .extend(collect_embedded_provides(archive, None, budget, depth));
+            return parsed;
+        }
+    }
+
+    if let Some(raw) = read_zip_text(archive, "META-INF/mods.toml") {
+        if let Some(mut parsed) = parse_forge_toml(
+            &raw,
+            ModLoader::Forge,
+            &manifest,
+            archive,
+            &hash,
+            file_size,
+            &file_name,
+        ) {
+            parsed
+                .info
+                .dependencies
+                .extend(collect_embedded_provides(archive, None, budget, depth));
+            return parsed;
+        }
+    }
+
+    if let Some(raw) = read_zip_text(archive, "mcmod.info") {
+        if let Some(parsed) = parse_legacy_mcmod(&raw, archive, &hash, file_size, &file_name) {
+            return parsed;
+        }
+    }
+
+    fallback_parsed_mod(hash, file_size, file_name, Some(&manifest))
+}
+
+fn read_zip_text<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_name: &str,
+) -> Option<String> {
+    let buf = read_zip_bytes(archive, entry_name)?;
+    let s = String::from_utf8_lossy(&buf);
+    Some(s.trim_start_matches('\u{feff}').to_string())
+}
+
+fn read_zip_bytes<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_name: &str,
+) -> Option<Vec<u8>> {
+    read_entry(archive, entry_name, MAX_METADATA_BYTES, None)
+}
+
+fn read_manifest<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let Some(raw) = read_zip_text(archive, "META-INF/MANIFEST.MF") else {
+        return map;
+    };
+    let mut current_key: Option<String> = None;
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(' ') {
+            if let Some(k) = &current_key {
+                if let Some(v) = map.get_mut(k) {
+                    v.push_str(rest);
+                }
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            map.insert(key.clone(), val);
+            current_key = Some(key);
+        } else {
+            current_key = None;
+        }
+    }
+    map
+}
+
+fn clean_mc_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+fn parse_fabric<R: Read + std::io::Seek>(
+    v: &JsonValue,
+    archive: &mut ZipArchive<R>,
+    hash: &str,
+    file_size: u64,
+    file_name: &str,
+) -> Option<ParsedMod> {
+    let mod_id = v.get("id")?.as_str()?.trim().to_string();
+    if mod_id.is_empty() {
+        return None;
+    }
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mod_id.clone());
+    let version = v
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .trim()
+        .to_string();
+    let description = v
+        .get("description")
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .unwrap_or_default();
+
+    let mut authors = Vec::new();
+    if let Some(arr) = v.get("authors").and_then(|x| x.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    authors.push(s.trim().to_string());
+                }
+            } else if let Some(s) = item.get("name").and_then(|n| n.as_str()) {
+                if !s.trim().is_empty() {
+                    authors.push(s.trim().to_string());
+                }
+            }
+        }
+    }
+
+    let license = match v.get("license") {
+        Some(JsonValue::String(s)) => Some(s.trim().to_string()),
+        Some(JsonValue::Array(arr)) => {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .collect();
+            if list.is_empty() {
+                None
+            } else {
+                Some(list.join(", "))
+            }
+        }
+        _ => None,
+    };
+
+    let homepage = v
+        .get("contact")
+        .and_then(|c| c.get("homepage"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sources = v
+        .get("contact")
+        .and_then(|c| c.get("sources"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut mc_version = None;
+    let mut dependencies = Vec::new();
+    if let Some(deps) = v.get("depends").and_then(|x| x.as_object()) {
+        for (dep_id, range_val) in deps {
+            let range = match range_val {
+                JsonValue::String(s) => s.clone(),
+                JsonValue::Array(arr) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" || "),
+                _ => "*".to_string(),
+            };
+            if dep_id == "minecraft" {
+                mc_version = Some(range.clone());
+            }
+            dependencies.push(ModDependency {
+                mod_id: dep_id.clone(),
+                version_range: range,
+                mandatory: true,
+                kind: "depends".to_string(),
+            });
+        }
+    }
+
+    let icon_path = match v.get("icon") {
+        Some(JsonValue::String(s)) => Some(s.clone()),
+        Some(JsonValue::Object(map)) => map
+            .iter()
+            .filter_map(|(k, val)| {
+                let sz = k.parse::<u32>().unwrap_or(0);
+                val.as_str().map(|p| (sz, p.to_string()))
+            })
+            .max_by_key(|(sz, _)| *sz)
+            .map(|(_, p)| p),
+        _ => None,
+    };
+    let icon_bytes = icon_path.and_then(|p| read_zip_bytes(archive, &p));
+
+    Some(ParsedMod {
+        info: ModInfo {
+            hash: hash.to_string(),
+            mod_id,
+            name,
+            version,
+            description,
+            authors,
+            loader: ModLoader::Fabric,
+            mc_version,
+            license,
+            homepage,
+            sources,
+            file_size,
+            default_file_name: file_name.to_string(),
+            has_icon: icon_bytes.is_some(),
+            dependencies,
+            imported_at: Utc::now().to_rfc3339(),
+            preset_count: 0,
+            preset_names: Vec::new(),
+        },
+        icon_bytes,
+    })
+}
+
+fn parse_quilt<R: Read + std::io::Seek>(
+    v: &JsonValue,
+    archive: &mut ZipArchive<R>,
+    hash: &str,
+    file_size: u64,
+    file_name: &str,
+) -> Option<ParsedMod> {
+    let ql = v.get("quilt_loader")?;
+    let mod_id = ql.get("id")?.as_str()?.trim().to_string();
+    if mod_id.is_empty() {
+        return None;
+    }
+    let version = ql
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .trim()
+        .to_string();
+    let meta = ql.get("metadata");
+
+    let name = meta
+        .and_then(|m| m.get("name"))
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mod_id.clone());
+    let description = meta
+        .and_then(|m| m.get("description"))
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .unwrap_or_default();
+
+    let mut authors = Vec::new();
+    if let Some(obj) = meta
+        .and_then(|m| m.get("contributors"))
+        .and_then(|x| x.as_object())
+    {
+        for (author, _) in obj {
+            authors.push(author.clone());
+        }
+    }
+
+    let license = meta
+        .and_then(|m| m.get("license"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let homepage = meta
+        .and_then(|m| m.get("contact"))
+        .and_then(|c| c.get("homepage"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let sources = meta
+        .and_then(|m| m.get("contact"))
+        .and_then(|c| c.get("sources"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+
+    let mut mc_version = None;
+    let mut dependencies = Vec::new();
+    if let Some(arr) = ql.get("depends").and_then(|x| x.as_array()) {
+        for dep in arr {
+            if let Some(s) = dep.as_str() {
+                dependencies.push(ModDependency {
+                    mod_id: s.to_string(),
+                    version_range: "*".to_string(),
+                    mandatory: true,
+                    kind: "depends".to_string(),
+                });
+            } else if let Some(dep_id) = dep.get("id").and_then(|x| x.as_str()) {
+                let versions = match &dep["versions"] {
+                    JsonValue::Array(v) => v
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" || "),
+                    v => v.as_str().unwrap_or("*").to_owned(),
+                };
+                let optional = dep
+                    .get("optional")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if dep_id == "minecraft" {
+                    mc_version = Some(versions.clone());
+                }
+                dependencies.push(ModDependency {
+                    mod_id: dep_id.to_string(),
+                    version_range: versions,
+                    mandatory: !optional,
+                    kind: "depends".to_string(),
+                });
+            }
+        }
+    }
+
+    let icon_path = meta.and_then(|m| match m.get("icon") {
+        Some(JsonValue::String(s)) => Some(s.clone()),
+        Some(JsonValue::Object(map)) => map
+            .iter()
+            .filter_map(|(k, val)| {
+                let sz = k.parse::<u32>().unwrap_or(0);
+                val.as_str().map(|p| (sz, p.to_string()))
+            })
+            .max_by_key(|(sz, _)| *sz)
+            .map(|(_, p)| p),
+        _ => None,
+    });
+    let icon_bytes = icon_path.and_then(|p| read_zip_bytes(archive, &p));
+
+    Some(ParsedMod {
+        info: ModInfo {
+            hash: hash.to_string(),
+            mod_id,
+            name,
+            version,
+            description,
+            authors,
+            loader: ModLoader::Quilt,
+            mc_version,
+            license,
+            homepage,
+            sources,
+            file_size,
+            default_file_name: file_name.to_string(),
+            has_icon: icon_bytes.is_some(),
+            dependencies,
+            imported_at: Utc::now().to_rfc3339(),
+            preset_count: 0,
+            preset_names: Vec::new(),
+        },
+        icon_bytes,
+    })
+}
+
+fn parse_forge_toml<R: Read + std::io::Seek>(
+    raw: &str,
+    loader: ModLoader,
+    manifest: &HashMap<String, String>,
+    archive: &mut ZipArchive<R>,
+    hash: &str,
+    file_size: u64,
+    file_name: &str,
+) -> Option<ParsedMod> {
+    let doc: toml::Value = toml::from_str(raw).ok()?;
+    let mods = doc.get("mods")?.as_array()?;
+    let first = mods.first()?;
+
+    let mod_id = first.get("modId")?.as_str()?.trim().to_string();
+    if mod_id.is_empty() {
+        return None;
+    }
+    let name = first
+        .get("displayName")
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mod_id.clone());
+
+    let raw_version = first
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .trim();
+    let version = if raw_version.contains("${file.jarVersion}") {
+        manifest
+            .get("implementation-version")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        raw_version.to_string()
+    };
+
+    let description = first
+        .get("description")
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .unwrap_or_default();
+
+    let authors = first
+        .get("authors")
+        .and_then(|x| x.as_str())
+        .map(|s| {
+            s.split(',')
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let license = doc
+        .get("license")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let homepage = first
+        .get("displayURL")
+        .or_else(|| doc.get("issueTrackerURL"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let sources = doc
+        .get("issueTrackerURL")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut mc_version = None;
+    let mut dependencies = Vec::new();
+
+    // If a single jar declares multiple [[mods]] blocks, record secondary modIds as `provides`
+    for extra in mods.iter().skip(1) {
+        if let Some(extra_id) = extra.get("modId").and_then(|x| x.as_str()) {
+            let trimmed = extra_id.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&mod_id) {
+                dependencies.push(ModDependency {
+                    mod_id: trimmed.to_string(),
+                    version_range: extra
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("*")
+                        .to_string(),
+                    mandatory: false,
+                    kind: "provides".to_string(),
+                });
+            }
+        }
+    }
+
+    if let Some(deps_table) = doc.get("dependencies").and_then(|x| x.as_table()) {
+        let ids: HashSet<_> = mods
+            .iter()
+            .filter_map(|m| m.get("modId")?.as_str())
+            .map(|id| id.trim().to_ascii_lowercase())
+            .collect();
+        for (owner, list) in deps_table {
+            if !ids.contains(&owner.to_ascii_lowercase()) {
+                continue;
+            }
+            let Some(dep_list) = list.as_array() else {
+                continue;
+            };
+            for dep in dep_list {
+                let Some(dep_id) = dep.get("modId").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let range = dep
+                    .get("versionRange")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("*")
+                    .to_string();
+                let mandatory = dep
+                    .get("mandatory")
+                    .and_then(|x| x.as_bool())
+                    .or_else(|| {
+                        dep.get("type")
+                            .and_then(|x| x.as_str())
+                            .map(|t| t.eq_ignore_ascii_case("required"))
+                    })
+                    .unwrap_or(true);
+                if dep_id == "minecraft" {
+                    mc_version = Some(range.clone());
+                }
+                dependencies.push(ModDependency {
+                    mod_id: dep_id.to_string(),
+                    version_range: range,
+                    mandatory,
+                    kind: "depends".to_string(),
+                });
+            }
+        }
+    }
+
+    let requires = |id: &str| {
+        dependencies
+            .iter()
+            .any(|d| d.kind == "depends" && d.mandatory && d.mod_id.eq_ignore_ascii_case(id))
+    };
+    let loader = if loader == ModLoader::Forge
+        && (doc
+            .get("modLoader")
+            .and_then(|v| v.as_str())
+            .is_some_and(|l| {
+                l.eq_ignore_ascii_case("neoforge") || l.eq_ignore_ascii_case("neofml")
+            })
+            || (requires("neoforge") && !requires("forge")))
+    {
+        ModLoader::Neoforge
+    } else {
+        loader
+    };
+    let logo_file = first
+        .get("logoFile")
+        .or_else(|| doc.get("logoFile"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let icon_bytes = logo_file.and_then(|p| read_zip_bytes(archive, &p));
+
+    Some(ParsedMod {
+        info: ModInfo {
+            hash: hash.to_string(),
+            mod_id,
+            name,
+            version,
+            description,
+            authors,
+            loader,
+            mc_version,
+            license,
+            homepage,
+            sources,
+            file_size,
+            default_file_name: file_name.to_string(),
+            has_icon: icon_bytes.is_some(),
+            dependencies,
+            imported_at: Utc::now().to_rfc3339(),
+            preset_count: 0,
+            preset_names: Vec::new(),
+        },
+        icon_bytes,
+    })
+}
+
+fn parse_legacy_mcmod<R: Read + std::io::Seek>(
+    raw: &str,
+    archive: &mut ZipArchive<R>,
+    hash: &str,
+    file_size: u64,
+    file_name: &str,
+) -> Option<ParsedMod> {
+    let v: JsonValue = serde_json::from_str(raw).ok()?;
+    let first = match &v {
+        JsonValue::Array(arr) => arr.first()?,
+        JsonValue::Object(map) => map.get("modList")?.as_array()?.first()?,
+        _ => return None,
+    };
+
+    let mod_id = first.get("modid")?.as_str()?.trim().to_string();
+    if mod_id.is_empty() {
+        return None;
+    }
+    let name = first
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mod_id.clone());
+    let version = first
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .trim()
+        .to_string();
+    let description = first
+        .get("description")
+        .and_then(|x| x.as_str())
+        .map(clean_mc_text)
+        .unwrap_or_default();
+    let mc_version = first
+        .get("mcversion")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let authors = first
+        .get("authorList")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let homepage = first
+        .get("url")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let dependencies = first
+        .get("dependencies")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|dep| ModDependency {
+                    mod_id: dep.trim().to_string(),
+                    version_range: "*".to_string(),
+                    mandatory: true,
+                    kind: "depends".to_string(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let icon_bytes = first
+        .get("logoFile")
+        .and_then(|x| x.as_str())
+        .and_then(|p| read_zip_bytes(archive, p));
+
+    Some(ParsedMod {
+        info: ModInfo {
+            hash: hash.to_string(),
+            mod_id,
+            name,
+            version,
+            description,
+            authors,
+            loader: ModLoader::ForgeLegacy,
+            mc_version,
+            license: None,
+            homepage,
+            sources: None,
+            file_size,
+            default_file_name: file_name.to_string(),
+            has_icon: icon_bytes.is_some(),
+            dependencies,
+            imported_at: Utc::now().to_rfc3339(),
+            preset_count: 0,
+            preset_names: Vec::new(),
+        },
+        icon_bytes,
+    })
+}
+
+fn fallback_parsed_mod(
+    hash: String,
+    file_size: u64,
+    file_name: String,
+    manifest: Option<&HashMap<String, String>>,
+) -> ParsedMod {
+    let stem = file_name.strip_suffix(".jar").unwrap_or(&file_name);
+    let manifest_title = manifest
+        .and_then(|m| {
+            m.get("implementation-title")
+                .or_else(|| m.get("specification-title"))
+        })
+        .cloned();
+    let manifest_ver = manifest
+        .and_then(|m| {
+            m.get("implementation-version")
+                .or_else(|| m.get("specification-version"))
+        })
+        .cloned();
+
+    let name = manifest_title.unwrap_or_else(|| stem.to_string());
+    let mod_id = stem
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>();
+
+    ParsedMod {
+        info: ModInfo {
+            hash,
+            mod_id,
+            name,
+            version: manifest_ver.unwrap_or_else(|| "unknown".to_string()),
+            description: "未能从压缩包中读取标准模组清单，按文件名自动识别。".to_string(),
+            authors: Vec::new(),
+            loader: ModLoader::Unknown,
+            mc_version: None,
+            license: None,
+            homepage: None,
+            sources: None,
+            file_size,
+            default_file_name: file_name,
+            has_icon: false,
+            dependencies: Vec::new(),
+            imported_at: Utc::now().to_rfc3339(),
+            preset_count: 0,
+            preset_names: Vec::new(),
+        },
+        icon_bytes: None,
+    }
+}

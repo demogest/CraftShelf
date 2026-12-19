@@ -1,0 +1,163 @@
+pub mod commands;
+pub mod core;
+pub mod db;
+pub mod error;
+pub mod models;
+
+#[cfg(test)]
+mod tests;
+
+use crate::core::game_launcher::RunningGameRegistry;
+use crate::core::storage::{resolve_effective_data_dir, CasStorage};
+use crate::db::Database;
+use std::sync::{Arc, Mutex, RwLock};
+use tauri::Manager;
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub storage: Arc<CasStorage>,
+    pub running_games: Arc<RunningGameRegistry>,
+    pub sync_lock: Arc<Mutex<()>>,
+    pub cas_lock: Arc<RwLock<()>>,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let default_app_data = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+            let preferred_dir = resolve_effective_data_dir(&default_app_data);
+
+            let (storage, db) = match CasStorage::new(&preferred_dir)
+                .and_then(|s| Database::open(&s.db_path()).map(|d| (s, d)))
+            {
+                Ok(pair) => pair,
+                Err(err) if preferred_dir != default_app_data => {
+                    eprintln!(
+                        "[CraftShelf] 无法初始化自定义数据目录 ({}): {err}，已回退至默认数据目录 ({})",
+                        preferred_dir.display(),
+                        default_app_data.display()
+                    );
+                    let fallback_storage = CasStorage::new(&default_app_data)?;
+                    let fallback_db = Database::open(&fallback_storage.db_path())?;
+                    (fallback_storage, fallback_db)
+                }
+                Err(err) => return Err(Box::new(err)),
+            };
+
+            let db_arc = Arc::new(db);
+            let storage_arc = Arc::new(storage);
+            let sync_lock = Arc::new(Mutex::new(()));
+            let cas_lock = Arc::new(RwLock::new(()));
+
+            // Run metadata cache upgrade off the main UI startup thread
+            {
+                let db_bg = db_arc.clone();
+                let storage_bg = storage_arc.clone();
+                let cas_bg = cas_lock.clone();
+                std::thread::spawn(move || {
+                    if let Ok(_guard) = cas_bg.read() {
+                        crate::core::mod_parser::upgrade_cached_mods_metadata(&db_bg, &storage_bg);
+                    }
+                });
+            }
+
+            app.manage(AppState {
+                db: db_arc,
+                storage: storage_arc,
+                running_games: Arc::new(RunningGameRegistry::default()),
+                sync_lock,
+                cas_lock,
+            });
+            Ok(())
+        })
+        .register_uri_scheme_protocol("modicon", |ctx, req| {
+            let state = ctx.app_handle().state::<AppState>();
+            let raw = req.uri().path().trim_start_matches('/');
+            let hash = raw.strip_suffix(".png").unwrap_or(raw);
+            match state.storage.read_icon(hash) {
+                Ok(Some(bytes)) => tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "image/png")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                    .body(bytes)
+                    .unwrap_or_default(),
+                _ => tauri::http::Response::builder()
+                    .status(404)
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Vec::new())
+                    .unwrap_or_default(),
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::config::get_config,
+            commands::config::set_game_mods_dir,
+            commands::config::set_disabled_mode,
+            commands::config::set_theme,
+            commands::config::detect_minecraft_dirs,
+            commands::config::open_local_path,
+            commands::config::get_exe_dir,
+            commands::config::migrate_data_dir,
+            commands::config::restart_app,
+            commands::launch::get_launch_profile,
+            commands::launch::save_launch_profile,
+            commands::launch::launch_game,
+            commands::launch::list_running_games,
+            commands::launch::stop_running_game,
+            commands::mods::list_library_mods,
+            commands::mods::import_jar_files,
+            commands::mods::delete_library_mods,
+            commands::mods::gc_orphan_mods,
+            commands::presets::list_presets,
+            commands::presets::get_preset_detail,
+            commands::presets::create_preset,
+            commands::presets::update_preset,
+            commands::presets::delete_preset,
+            commands::presets::clone_preset,
+            commands::presets::add_library_mods_to_preset,
+            commands::presets::set_preset_mods_enabled,
+            commands::presets::remove_mods_from_preset,
+            commands::presets::scan_game_dir,
+            commands::presets::preview_switch_preset,
+            commands::presets::apply_preset,
+            commands::share::export_preset_zip,
+            commands::share::preview_import_zip,
+            commands::share::confirm_import_zip,
+            commands::share::export_preset_text,
+            commands::env::get_system_env,
+            commands::env::scan_java_runtimes,
+            commands::env::add_custom_java,
+            commands::env::remove_custom_java,
+            commands::env::set_default_java,
+            commands::env::set_download_mirror,
+            commands::env::scan_game_roots,
+            commands::env::add_game_root,
+            commands::env::remove_game_root,
+            commands::env::set_active_game_root,
+            commands::versions::list_installed_versions,
+            commands::versions::rename_game_version,
+            commands::versions::delete_game_version,
+            commands::versions::fetch_remote_mc_versions,
+            commands::versions::fetch_remote_addons,
+            commands::versions::install_game_version,
+            commands::versions::attach_version_addon,
+            commands::versions::remove_version_addon,
+            commands::market::set_curseforge_api_key,
+            commands::market::search_market,
+            commands::market::get_market_project_versions,
+            commands::market::install_market_item,
+            commands::market::check_preset_updates,
+            commands::market::apply_preset_updates,
+            commands::market::resolve_market_dependencies,
+            commands::market::resolve_missing_preset_dependencies,
+            commands::market::install_resolved_dependencies,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running CraftShelf application");
+}

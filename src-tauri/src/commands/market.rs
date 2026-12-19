@@ -1,0 +1,232 @@
+use crate::core::{dep_resolver, marketplace};
+use crate::error::AppResult;
+use crate::models::{
+    AppConfig, ApplyUpdateItem, ApplyUpdatesResult, DependencyPlan, InstallMarketItemRequest,
+    InstallMarketItemResult, MarketSearchRequest, MarketSearchResult, MarketVersionFile,
+    ModUpdateItem, ResolveDependenciesRequest, ResolvedDependencyItem,
+};
+use crate::AppState;
+use tauri::{AppHandle, Emitter, State};
+
+#[tauri::command]
+pub async fn set_curseforge_api_key(
+    state: State<'_, AppState>,
+    api_key: Option<String>,
+) -> AppResult<AppConfig> {
+    let cleaned = api_key.map(|s| marketplace::sanitize_curseforge_key(&s));
+
+    if let Some(ref key) = cleaned {
+        // Real-time validate format & live CurseForge API before saving!
+        marketplace::verify_curseforge_api_key(key).await?;
+    }
+
+    state
+        .db
+        .set_setting("curseforge_api_key", cleaned.as_deref())?;
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
+pub async fn search_market(
+    state: State<'_, AppState>,
+    req: MarketSearchRequest,
+) -> AppResult<MarketSearchResult> {
+    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    marketplace::search_market(&req, cf_key.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_market_project_versions(
+    state: State<'_, AppState>,
+    source: String,
+    project_id: String,
+    mc_version: Option<String>,
+    loader: Option<String>,
+    target_preset_id: Option<String>,
+) -> AppResult<Vec<MarketVersionFile>> {
+    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    marketplace::get_project_versions(
+        &state.db,
+        &source,
+        &project_id,
+        mc_version.as_deref(),
+        loader.as_deref(),
+        target_preset_id.as_deref(),
+        cf_key.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn install_market_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: InstallMarketItemRequest,
+) -> AppResult<InstallMarketItemResult> {
+    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    marketplace::install_market_item(&state.db, &state.storage, &req, cf_key.as_deref(), |evt| {
+        let _ = app.emit("task-progress", evt);
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn check_preset_updates(
+    state: State<'_, AppState>,
+    preset_id: String,
+) -> AppResult<Vec<ModUpdateItem>> {
+    marketplace::check_preset_updates(&state.db, &state.storage, &preset_id).await
+}
+
+#[tauri::command]
+pub async fn apply_preset_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preset_id: String,
+    items: Vec<ApplyUpdateItem>,
+) -> AppResult<ApplyUpdatesResult> {
+    marketplace::apply_preset_updates(&state.db, &state.storage, &preset_id, &items, |evt| {
+        let _ = app.emit("task-progress", evt);
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_market_dependencies(
+    state: State<'_, AppState>,
+    req: ResolveDependenciesRequest,
+) -> AppResult<DependencyPlan> {
+    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    marketplace::validate_target(
+        &req.target_kind,
+        req.target_preset_id.as_deref(),
+        req.target_mods_dir.as_deref(),
+    )?;
+    dep_resolver::resolve_market_dependencies(&state.db, &req, cf_key.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn resolve_missing_preset_dependencies(
+    state: State<'_, AppState>,
+    preset_id: String,
+) -> AppResult<DependencyPlan> {
+    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    dep_resolver::resolve_missing_preset_dependencies(&state.db, &preset_id, cf_key.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn install_resolved_dependencies(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preset_id: String,
+    items: Vec<ResolvedDependencyItem>,
+) -> AppResult<InstallMarketItemResult> {
+    let cf_key = state.db.get_setting("curseforge_api_key")?;
+    let summary = state.db.get_preset_summary(&preset_id)?;
+    let mut installed_files = Vec::new();
+    let mut deps_installed = 0usize;
+    let mut skipped_existing = 0;
+    let mut reused = 0usize;
+    let mut unresolved = Vec::new();
+    let start = std::time::Instant::now();
+
+    for dep in items {
+        if dep.status == "installed" {
+            skipped_existing += 1;
+            continue;
+        }
+        // Missing-preset plans retain the requested manifest ID in slug, even
+        // when the search result has a different marketplace slug.
+        let requested = dep.slug.as_str();
+        if dep.status == "in_library" {
+            let hash = dep
+                .local_mod_hash
+                .as_deref()
+                .ok_or_else(|| crate::error::AppError::InvalidInput("缺少仓库哈希".into()))?;
+            let info = dep_resolver::reuse_checked(
+                &state.db,
+                &state.storage,
+                hash,
+                "preset",
+                Some(&preset_id),
+                None,
+                Some(requested),
+                Some(&summary.loader),
+            )?;
+            reused += 1;
+            deps_installed += 1;
+            installed_files.push(info.default_file_name);
+            continue;
+        }
+        if let (Some(fname), Some(url), Some(vid)) = (
+            dep.matched_file_name.clone(),
+            dep.matched_download_url.clone(),
+            dep.matched_version_id.clone(),
+        ) {
+            let sub_req = InstallMarketItemRequest {
+                source: dep.source.clone(),
+                project_id: dep.project_id.clone(),
+                project_type: "mod".to_string(),
+                version_id: vid,
+                file_name: fname,
+                download_url: url,
+                target_kind: "preset".to_string(),
+                target_preset_id: Some(preset_id.clone()),
+                target_version_dir: None,
+                target_mods_dir: None,
+                auto_sync_preset: false,
+                install_dependencies: false,
+                selected_dependencies: None,
+                mc_version: if summary.mc_version.is_empty() {
+                    None
+                } else {
+                    Some(summary.mc_version.clone())
+                },
+                loader: Some(summary.loader.clone()),
+            };
+            marketplace::validate_install(&sub_req)?;
+            match marketplace::install_single(
+                &state.db,
+                &state.storage,
+                &sub_req,
+                cf_key.as_deref(),
+                Some(requested),
+                1,
+                1,
+                &|evt| {
+                    let _ = app.emit("task-progress", evt);
+                },
+            )
+            .await
+            {
+                Ok(Some(info)) => {
+                    deps_installed += 1;
+                    installed_files.push(info.default_file_name);
+                }
+                Ok(None) => unresolved.push(requested.to_owned()),
+                Err(crate::error::AppError::InvalidInput(msg)) => {
+                    unresolved.push(format!("{requested} ({msg})"))
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            unresolved.push(requested.to_owned());
+        }
+    }
+
+    let synced_to_game =
+        deps_installed > 0 && marketplace::sync_active(&state.db, &state.storage, &preset_id)?;
+
+    Ok(InstallMarketItemResult {
+        installed_files,
+        dependencies_installed: deps_installed,
+        reused_from_library: reused,
+        skipped_existing,
+        auto_discovered_from_jar: Vec::new(),
+        unresolved_dependencies: unresolved,
+        synced_to_game,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}

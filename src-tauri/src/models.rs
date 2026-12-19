@@ -1,0 +1,702 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModLoader {
+    Fabric,
+    Neoforge,
+    Forge,
+    Quilt,
+    ForgeLegacy,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ModLoader {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModLoader::Fabric => "fabric",
+            ModLoader::Neoforge => "neoforge",
+            ModLoader::Forge => "forge",
+            ModLoader::Quilt => "quilt",
+            ModLoader::ForgeLegacy => "forge-legacy",
+            ModLoader::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "fabric" => ModLoader::Fabric,
+            "neoforge" => ModLoader::Neoforge,
+            "forge" => ModLoader::Forge,
+            "quilt" => ModLoader::Quilt,
+            "forge-legacy" => ModLoader::ForgeLegacy,
+            _ => ModLoader::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModDependency {
+    pub mod_id: String,
+    pub version_range: String,
+    pub mandatory: bool,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModInfo {
+    pub hash: String,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub authors: Vec<String>,
+    pub loader: ModLoader,
+    pub mc_version: Option<String>,
+    pub license: Option<String>,
+    pub homepage: Option<String>,
+    pub sources: Option<String>,
+    pub file_size: u64,
+    pub default_file_name: String,
+    pub has_icon: bool,
+    pub dependencies: Vec<ModDependency>,
+    pub imported_at: String,
+    pub preset_count: usize,
+    pub preset_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetModItem {
+    pub preset_id: String,
+    pub mod_hash: String,
+    pub file_name: String,
+    pub enabled: bool,
+    pub added_at: String,
+    pub mod_info: ModInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub accent_color: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub total_mods: usize,
+    pub enabled_mods: usize,
+    pub total_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetIssue {
+    pub severity: String,
+    pub kind: String,
+    pub message: String,
+    pub mod_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetDetail {
+    pub preset: PresetSummary,
+    pub mods: Vec<PresetModItem>,
+    pub issues: Vec<PresetIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub game_mods_dir: Option<String>,
+    pub active_preset_id: Option<String>,
+    pub disabled_mode: String,
+    pub theme: String,
+    pub data_dir: String,
+    pub active_game_root_id: Option<String>,
+    pub default_java_path: Option<String>,
+    pub download_mirror: String,
+    pub curseforge_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePresetInput {
+    pub name: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub accent_color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePresetInput {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub accent_color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFileItem {
+    pub file_name: String,
+    pub mod_name: String,
+    pub mod_hash: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPreview {
+    pub preset_id: String,
+    pub preset_name: String,
+    pub game_mods_dir: String,
+    pub to_add: Vec<SyncFileItem>,
+    pub to_remove: Vec<String>,
+    pub to_keep: Vec<String>,
+    pub untracked_files: Vec<String>,
+    pub is_in_sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    pub preset_id: String,
+    pub added: usize,
+    pub removed: usize,
+    pub kept: usize,
+    pub protected_untracked: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanDirResult {
+    pub preset_id: Option<String>,
+    pub imported_new: usize,
+    pub reused_existing: usize,
+    pub total_found: usize,
+    pub failed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchImportResult {
+    pub imported_new: usize,
+    pub reused_existing: usize,
+    pub added_to_preset: usize,
+    pub failed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareManifestMod {
+    pub hash: String,
+    pub file_name: String,
+    pub enabled: bool,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub loader: ModLoader,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareManifest {
+    pub schema_version: u32,
+    pub app_name: String,
+    pub exported_at: String,
+    pub name: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub accent_color: String,
+    pub include_disabled: bool,
+    pub mods: Vec<ShareManifestMod>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreview {
+    pub zip_path: String,
+    pub name: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub accent_color: String,
+    pub exported_at: String,
+    pub total_mods: usize,
+    pub enabled_mods: usize,
+    pub new_to_library: usize,
+    pub already_in_library: usize,
+    pub total_size: u64,
+    pub mods: Vec<ShareManifestMod>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub preset: PresetSummary,
+    pub imported_new: usize,
+    pub reused_existing: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub output_path: String,
+    pub mod_count: usize,
+    pub total_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedMcDir {
+    pub label: String,
+    pub path: String,
+    pub jar_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcResult {
+    pub removed_mods: usize,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressEvent {
+    pub task: String,
+    pub current: usize,
+    pub total: usize,
+    pub label: String,
+}
+
+// ============================================================
+// Environment & Game Version Management Models
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaRuntime {
+    pub path: String,
+    pub major_version: u32,
+    pub full_version: String,
+    pub vendor: String,
+    pub arch: String,
+    pub is_jdk: bool,
+    pub source: String,
+    pub valid: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemEnvSummary {
+    pub total_memory_mb: u64,
+    pub available_memory_mb: u64,
+    pub recommended_min_mb: u64,
+    pub recommended_max_mb: u64,
+    pub cpu_cores: usize,
+    pub os_arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaCompatCheck {
+    pub required_major: u32,
+    pub recommended_major: u32,
+    pub status: String, // "ok" | "warning" | "missing"
+    pub matched_java_path: Option<String>,
+    pub matched_java_version: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameRoot {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub launcher_type: String, // "pcl2" | "hmcl" | "official" | "prism" | "modrinth" | "custom"
+    pub version_count: usize,
+    pub auto_detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionAddon {
+    pub kind: String, // "forge" | "neoforge" | "fabric" | "quilt" | "optifine" | "liteloader"
+    pub version: String,
+    pub install_mode: String, // "version_json" | "mod_jar"
+    pub file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledVersion {
+    pub id: String,
+    pub root_path: String,
+    pub version_dir: String,
+    pub mods_dir: String,
+    pub is_isolated: bool,
+    pub mc_version: String,
+    pub version_type: String,
+    pub main_class: Option<String>,
+    pub addons: Vec<VersionAddon>,
+    pub mod_count: usize,
+    pub shader_count: usize,
+    pub resourcepack_count: usize,
+    pub save_count: usize,
+    pub total_size: u64,
+    pub last_modified: Option<String>,
+    pub java_compat: JavaCompatCheck,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteMcVersion {
+    pub id: String,
+    pub version_type: String, // "release" | "snapshot" | "old_beta" | "old_alpha"
+    pub release_time: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAddonOption {
+    pub kind: String,
+    pub version: String,
+    pub mc_version: String,
+    pub raw_id: String,
+    pub download_url: Option<String>,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAddonsBundle {
+    pub mc_version: String,
+    pub fabric: Vec<RemoteAddonOption>,
+    pub neoforge: Vec<RemoteAddonOption>,
+    pub forge: Vec<RemoteAddonOption>,
+    pub quilt: Vec<RemoteAddonOption>,
+    pub optifine: Vec<RemoteAddonOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallVersionRequest {
+    pub root_path: String,
+    pub version_name: String,
+    pub mc_version: String,
+    pub loader_kind: Option<String>, // "fabric" | "neoforge" | "forge" | "quilt"
+    pub loader_version: Option<String>,
+    pub optifine_version: Option<String>,
+    pub isolated: bool,
+    pub create_preset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallVersionResult {
+    pub version_id: String,
+    pub version_dir: String,
+    pub mods_dir: String,
+    pub created_preset_id: Option<String>,
+    pub notes: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachAddonRequest {
+    pub root_path: String,
+    pub version_id: String,
+    pub addon_kind: String, // "fabric" | "quilt" | "forge" | "neoforge" | "optifine"
+    pub addon_version: Option<String>,
+    pub install_mode: Option<String>, // "auto" | "version_json" | "mod_jar"
+    pub local_installer_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonOpResult {
+    pub version_id: String,
+    pub addon_kind: String,
+    pub message: String,
+}
+
+// ============================================================
+// Marketplace (Modrinth + CurseForge) & Update Models
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSearchRequest {
+    pub query: String,
+    pub source: String,       // "all" | "modrinth" | "curseforge"
+    pub project_type: String, // "mod" | "shader" | "resourcepack"
+    pub mc_version: Option<String>,
+    pub loader: Option<String>,
+    pub sort_by: String,      // "relevance" | "downloads" | "updated" | "follows"
+    pub page: usize,
+    pub page_size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketProject {
+    pub source: String, // "modrinth" | "curseforge"
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub summary: String,
+    pub author: String,
+    pub icon_url: Option<String>,
+    pub downloads: u64,
+    pub follows: u64,
+    pub updated_at: String,
+    pub categories: Vec<String>,
+    pub loaders: Vec<String>,
+    pub game_versions: Vec<String>,
+    pub project_type: String,
+    pub page_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSearchResult {
+    pub items: Vec<MarketProject>,
+    pub total_hits: usize,
+    pub expanded_query: Option<String>,
+    pub curseforge_enabled: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketDependency {
+    pub source: String,
+    pub project_id: String,
+    pub version_id: Option<String>,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub dependency_type: String, // "required" | "optional" | "incompatible"
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketVersionFile {
+    pub source: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub name: String,
+    pub version_number: String,
+    pub release_type: String, // "release" | "beta" | "alpha"
+    pub file_name: String,
+    pub download_url: Option<String>,
+    pub file_size: u64,
+    pub sha512: Option<String>,
+    pub date_published: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub dependencies: Vec<MarketDependency>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedDependencyItem {
+    pub source: String, // "modrinth" | "curseforge" | "library"
+    pub project_id: String,
+    pub slug: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub dependency_type: String, // "required" | "optional"
+    pub status: String,          // "installed" | "in_library" | "missing" | "unavailable"
+    pub depth: u32,
+    pub required_by: String,
+    pub matched_version_id: Option<String>,
+    pub matched_version_number: Option<String>,
+    pub matched_file_name: Option<String>,
+    pub matched_download_url: Option<String>,
+    pub matched_file_size: u64,
+    pub local_mod_hash: Option<String>,
+    pub page_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveDependenciesRequest {
+    pub source: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub version_id: String,
+    pub mc_version: Option<String>,
+    pub loader: Option<String>,
+    pub target_kind: String,
+    pub target_preset_id: Option<String>,
+    pub target_mods_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyPlan {
+    pub items: Vec<ResolvedDependencyItem>,
+    pub total_required: usize,
+    pub already_installed: usize,
+    pub reusable_from_library: usize,
+    pub to_download: usize,
+    pub unavailable: usize,
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallMarketItemRequest {
+    pub source: String,
+    pub project_id: String,
+    pub project_type: String, // "mod" | "shader" | "resourcepack"
+    pub version_id: String,
+    pub file_name: String,
+    pub download_url: String,
+    pub target_kind: String, // "preset" | "version" | "library"
+    pub target_preset_id: Option<String>,
+    pub target_version_dir: Option<String>,
+    pub target_mods_dir: Option<String>,
+    pub auto_sync_preset: bool,
+    pub install_dependencies: bool,
+    pub selected_dependencies: Option<Vec<ResolvedDependencyItem>>,
+    pub mc_version: Option<String>,
+    pub loader: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallMarketItemResult {
+    pub installed_files: Vec<String>,
+    pub dependencies_installed: usize,
+    pub reused_from_library: usize,
+    pub skipped_existing: usize,
+    pub auto_discovered_from_jar: Vec<String>,
+    pub unresolved_dependencies: Vec<String>,
+    pub synced_to_game: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModUpdateItem {
+    pub mod_hash: String,
+    pub mod_name: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_version_id: String,
+    pub latest_file_name: String,
+    pub download_url: String,
+    pub file_size: u64,
+    pub project_id: String,
+    pub changelog_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyUpdateItem {
+    pub old_mod_hash: String,
+    pub file_name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyUpdatesResult {
+    pub updated_count: usize,
+    pub failed_items: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+// ============================================================
+// Portable / Custom Data Dir & Game Launcher Models
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateDataDirResult {
+    pub old_data_dir: String,
+    pub new_data_dir: String,
+    pub copied_files: usize,
+    pub is_portable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchProfileConfig {
+    pub player_name: String,
+    pub max_memory_mb: u32,
+    pub min_memory_mb: u32,
+    pub java_path: Option<String>,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub extra_jvm_args: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchGameRequest {
+    pub root_path: String,
+    pub version_id: String,
+    pub player_name: Option<String>,
+    pub max_memory_mb: Option<u32>,
+    pub java_path: Option<String>,
+    pub window_width: Option<u32>,
+    pub window_height: Option<u32>,
+    pub extra_jvm_args: Option<String>,
+    pub sync_preset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningGameInfo {
+    pub instance_id: String,
+    pub version_id: String,
+    pub root_path: String,
+    pub pid: u32,
+    pub player_name: String,
+    pub java_path: String,
+    pub game_dir: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameLogEvent {
+    pub instance_id: String,
+    pub version_id: String,
+    pub stream: String, // "stdout" | "stderr" | "system"
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameExitEvent {
+    pub instance_id: String,
+    pub version_id: String,
+    pub exit_code: Option<i32>,
+    pub crashed: bool,
+    pub message: String,
+}

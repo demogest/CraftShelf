@@ -1,0 +1,373 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Box, FolderUp, Gamepad2, Plus, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { api } from "./api/tauri";
+import { DiscoverView } from "./components/DiscoverView";
+import { DropOverlay } from "./components/DropOverlay";
+import { EnvironmentView } from "./components/EnvironmentView";
+import { GameConsoleDrawer } from "./components/GameConsoleDrawer";
+import { LibraryView } from "./components/LibraryView";
+import { ModDetailDrawer } from "./components/ModDetailDrawer";
+import { ModList } from "./components/ModList";
+import { PresetHeader } from "./components/PresetHeader";
+import { ProgressToast } from "./components/ProgressToast";
+import { Sidebar } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
+import { VersionsView } from "./components/VersionsView";
+import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
+import { ExportModal } from "./components/modals/ExportModal";
+import { ImportModal } from "./components/modals/ImportModal";
+import { MissingDepsModal } from "./components/modals/MissingDepsModal";
+import { PresetFormModal } from "./components/modals/PresetFormModal";
+import { SettingsModal } from "./components/modals/SettingsModal";
+import { SwitchConfirmModal } from "./components/modals/SwitchConfirmModal";
+import { UpdateModsModal } from "./components/modals/UpdateModsModal";
+import { useAppStore } from "./store/useAppStore";
+import type { GameLogEvent, PresetSummary } from "./types";
+
+export default function App() {
+  const init = useAppStore((s) => s.init);
+  const initialized = useAppStore((s) => s.initialized);
+  const activeView = useAppStore((s) => s.activeView);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const currentDetail = useAppStore((s) => s.currentDetail);
+  const selectedPresetId = useAppStore((s) => s.selectedPresetId);
+  const pendingImportPreview = useAppStore((s) => s.pendingImportPreview);
+  const setProgress = useAppStore((s) => s.setProgress);
+  const createPreset = useAppStore((s) => s.createPreset);
+  const updatePreset = useAppStore((s) => s.updatePreset);
+  const importJars = useAppStore((s) => s.importJars);
+  const openImportPreview = useAppStore((s) => s.openImportPreview);
+  const clearImportPreview = useAppStore((s) => s.clearImportPreview);
+  const appendGameLogs = useAppStore((s) => s.appendGameLogs);
+  const handleGameExit = useAppStore((s) => s.handleGameExit);
+
+  const [dragging, setDragging] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingPreset, setEditingPreset] = useState<PresetSummary | null>(null);
+  const [exportingPreset, setExportingPreset] = useState<PresetSummary | null>(null);
+  const [showSwitchModal, setShowSwitchModal] = useState(false);
+  const [showAddFromLib, setShowAddFromLib] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [showMissingDepsModal, setShowMissingDepsModal] = useState(false);
+
+  useEffect(() => {
+    void init();
+  }, [init]);
+
+  // Listen to backend progress events
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .onProgress((evt) => {
+        if (!disposed) setProgress(evt);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [setProgress]);
+
+  // Listen to Minecraft stdout/stderr logs (batched via rAF) and exit events
+  useEffect(() => {
+    let disposed = false;
+    let unLog: (() => void) | undefined;
+    let unExit: (() => void) | undefined;
+    let pendingLogs: GameLogEvent[] = [];
+    let rafId: number | null = null;
+
+    const flushLogs = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingLogs.length > 0) {
+        const batch = pendingLogs;
+        pendingLogs = [];
+        appendGameLogs(batch);
+      }
+    };
+
+    api
+      .onGameLog((evt) => {
+        if (disposed) return;
+        pendingLogs.push(evt);
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flushLogs);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unLog = fn;
+      })
+      .catch(() => {});
+
+    api
+      .onGameExit((evt) => {
+        if (disposed) return;
+        flushLogs();
+        handleGameExit(evt);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unExit = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingLogs = [];
+      unLog?.();
+      unExit?.();
+    };
+  }, [appendGameLogs, handleGameExit]);
+
+  // Listen to native OS file drag-and-drop events (zero-copy local paths)
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    getCurrentWindow()
+      .onDragDropEvent((event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (payload.type === "over" || payload.type === "enter") {
+          setDragging(true);
+        } else if (payload.type === "leave") {
+          setDragging(false);
+        } else if (payload.type === "drop") {
+          setDragging(false);
+          const paths = payload.paths ?? [];
+          const zipFile = paths.find((p) => p.toLowerCase().endsWith(".zip"));
+          const jarFiles = paths.filter((p) => {
+            const lower = p.toLowerCase();
+            return lower.endsWith(".jar") || lower.endsWith(".jar.disabled");
+          });
+          if (zipFile) {
+            void openImportPreview(zipFile);
+          } else if (jarFiles.length > 0) {
+            const state = useAppStore.getState();
+            const targetId = state.activeView === "preset" ? state.selectedPresetId : null;
+            void importJars(jarFiles, targetId);
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [importJars, openImportPreview]);
+
+  const handleImportPresetClick = async () => {
+    const zipPath = await api.pickImportZip();
+    if (zipPath) {
+      await openImportPreview(zipPath);
+    }
+  };
+
+  const existingHashesInPreset = useMemo(
+    () => new Set(currentDetail?.mods.map((m) => m.modHash) ?? []),
+    [currentDetail],
+  );
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
+      <TitleBar onOpenSettings={() => setShowSettings(true)} />
+
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <Sidebar
+          onCreatePreset={() => setShowCreateModal(true)}
+          onExportPreset={(preset) => setExportingPreset(preset)}
+          onImportPresetClick={() => void handleImportPresetClick()}
+        />
+
+        {/* Main Stage */}
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+          {!initialized ? (
+            <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-muted)]">
+              正在加载 CraftShelf...
+            </div>
+          ) : activeView === "discover" ? (
+            <DiscoverView />
+          ) : activeView === "versions" ? (
+            <VersionsView />
+          ) : activeView === "environment" ? (
+            <EnvironmentView />
+          ) : activeView === "library" ? (
+            <LibraryView />
+          ) : currentDetail ? (
+            <>
+              <PresetHeader
+                key={currentDetail.preset.id}
+                detail={currentDetail}
+                onEditPreset={() => setEditingPreset(currentDetail.preset)}
+                onOpenSwitchModal={() => setShowSwitchModal(true)}
+                onOpenExportModal={() => setExportingPreset(currentDetail.preset)}
+                onOpenAddFromLibrary={() => setShowAddFromLib(true)}
+                onOpenSettings={() => setShowSettings(true)}
+                onOpenUpdateModal={() => setShowUpdateModal(true)}
+                onOpenMissingDepsModal={() => setShowMissingDepsModal(true)}
+              />
+              <ModList key={currentDetail.preset.id} detail={currentDetail} />
+            </>
+          ) : (
+            /* Welcome Onboarding View */
+            <div className="flex-1 flex items-center justify-center p-8">
+              <div className="max-w-lg w-full text-center space-y-6 animate-fade-in">
+                <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center mx-auto shadow-xl shadow-emerald-500/25">
+                  <Box className="w-8 h-8 text-white" />
+                </div>
+                <div className="space-y-2">
+                  <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
+                    欢迎使用 CraftShelf
+                  </h1>
+                  <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                    极速、安全的 Minecraft 本地 Mod 管理器。按整合包构建多套预设，一键无损切换游戏目录，并可打包分享完整预设给好友。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveView("versions")}
+                    className="p-4 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-emerald-500/40 transition-all text-left space-y-2"
+                  >
+                    <Gamepad2 className="w-5 h-5 text-emerald-500" />
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      1. 管理游戏版本
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      自动识别已有版本，或安装 Forge / Fabric / OptiFine
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateModal(true)}
+                    className="p-4 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-emerald-500/40 transition-all text-left space-y-2"
+                  >
+                    <Plus className="w-5 h-5 text-sky-500" />
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      2. 新建空白预设
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      按游戏版本与加载器自由搭配模组
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleImportPresetClick()}
+                    className="p-4 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-emerald-500/40 transition-all text-left space-y-2"
+                  >
+                    <FolderUp className="w-5 h-5 text-violet-400" />
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      3. 导入分享包
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      选择或直接拖入 .mcpreset.zip 还原
+                    </p>
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] bg-[var(--bg-surface)] px-3 py-1.5 rounded-full border border-[var(--border-subtle)]">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
+                  提示：随时可以将 .jar 或 .mcpreset.zip 直接拖入窗口导入
+                </div>
+              </div>
+            </div>
+          )}
+          <GameConsoleDrawer />
+        </main>
+
+        <ModDetailDrawer />
+      </div>
+
+      {/* Overlays & Modals */}
+      <DropOverlay
+        visible={dragging}
+        targetPresetName={activeView === "preset" ? (currentDetail?.preset.name ?? null) : null}
+      />
+
+      <ProgressToast />
+
+      {showCreateModal && (
+        <PresetFormModal
+          onClose={() => setShowCreateModal(false)}
+          onSubmit={async (data) => {
+            const created = await createPreset(data);
+            return created !== null;
+          }}
+        />
+      )}
+
+      {editingPreset && (
+        <PresetFormModal
+          initial={editingPreset}
+          onClose={() => setEditingPreset(null)}
+          onSubmit={async (data) => {
+            return updatePreset({ ...data, id: editingPreset.id });
+          }}
+        />
+      )}
+
+      {showSwitchModal && selectedPresetId && (
+        <SwitchConfirmModal
+          presetId={selectedPresetId}
+          onClose={() => setShowSwitchModal(false)}
+        />
+      )}
+
+      {exportingPreset && (
+        <ExportModal preset={exportingPreset} onClose={() => setExportingPreset(null)} />
+      )}
+
+      {pendingImportPreview && (
+        <ImportModal
+          key={pendingImportPreview.zipPath}
+          preview={pendingImportPreview}
+          onClose={clearImportPreview}
+        />
+      )}
+
+      {showAddFromLib && selectedPresetId && (
+        <AddFromLibraryModal
+          presetId={selectedPresetId}
+          existingHashes={existingHashesInPreset}
+          onClose={() => setShowAddFromLib(false)}
+        />
+      )}
+
+      {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+
+      {showUpdateModal && currentDetail && (
+        <UpdateModsModal
+          preset={currentDetail.preset}
+          onClose={() => setShowUpdateModal(false)}
+        />
+      )}
+
+      {showMissingDepsModal && currentDetail && (
+        <MissingDepsModal
+          preset={currentDetail.preset}
+          onClose={() => setShowMissingDepsModal(false)}
+        />
+      )}
+    </div>
+  );
+}

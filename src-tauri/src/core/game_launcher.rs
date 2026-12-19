@@ -1,0 +1,1952 @@
+use crate::core::env_detector;
+use crate::core::marketplace::detect_windows_system_proxy;
+use crate::core::version_installer::{
+    self as installer, download, urls_for, verified, verified_cached, StagingDir, TempFile,
+};
+use crate::core::version_scanner;
+use crate::core::version_scanner::{safe_join_under, validate_version_id, version_dir};
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::JavaRuntime;
+use crate::models::{
+    GameExitEvent, GameLogEvent, LaunchGameRequest, LaunchProfileConfig, ProgressEvent,
+    RunningGameInfo,
+};
+use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
+use rayon::prelude::*;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
+use zip::ZipArchive;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
+
+pub struct RunningGameEntry {
+    pub info: RunningGameInfo,
+    pub child: Arc<Mutex<Child>>,
+}
+
+#[derive(Default)]
+pub struct RunningGameRegistry {
+    entries: Mutex<HashMap<String, RunningGameEntry>>,
+}
+
+impl RunningGameRegistry {
+    pub fn list(&self) -> Vec<RunningGameInfo> {
+        self.entries
+            .lock()
+            .map(|m| m.values().map(|e| e.info.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn insert(&self, info: RunningGameInfo, child: Arc<Mutex<Child>>) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(info.instance_id.clone(), RunningGameEntry { info, child });
+        }
+    }
+
+    pub fn remove(&self, instance_id: &str) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.remove(instance_id);
+        }
+    }
+
+    pub fn stop(&self, instance_id: &str) -> AppResult<()> {
+        let child_arc = self
+            .entries
+            .lock()
+            .map_err(|_| AppError::Other("进程注册表锁异常".into()))?
+            .get(instance_id)
+            .map(|e| e.child.clone());
+        let Some(child) = child_arc else {
+            return Err(AppError::NotFound("该游戏实例未在运行或已退出".into()));
+        };
+        child
+            .lock()
+            .map_err(|_| AppError::Other("游戏进程锁异常".into()))?
+            .kill()?;
+        Ok(())
+    }
+}
+
+/// Pure-Rust RFC 1321 MD5 implementation for standard Minecraft OfflinePlayer v3 UUIDs.
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut msg = input.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = if i < 16 {
+                ((b & c) | ((!b) & d), i)
+            } else if i < 32 {
+                ((d & b) | ((!d) & c), (5 * i + 1) % 16)
+            } else if i < 48 {
+                (b ^ c ^ d, (3 * i + 5) % 16)
+            } else {
+                (c ^ (b | (!d)), (7 * i) % 16)
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// Deterministic Minecraft OfflinePlayer v3 UUID (matches Java `UUID.nameUUIDFromBytes("OfflinePlayer:" + name)`).
+pub fn offline_player_uuid(player_name: &str) -> String {
+    let mut hash = md5_digest(format!("OfflinePlayer:{player_name}").as_bytes());
+    hash[6] = (hash[6] & 0x0f) | 0x30; // version 3
+    hash[8] = (hash[8] & 0x3f) | 0x80; // RFC 4122 variant
+    let h = hex::encode(hash);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+pub fn load_launch_profile(db: &Database) -> LaunchProfileConfig {
+    let sys = env_detector::get_system_env_summary();
+    let default_max = (sys.recommended_max_mb as u32).clamp(2048, 8192);
+    let player_name = db
+        .get_setting("launch_player_name")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Player".to_string());
+    let max_memory_mb = db
+        .get_setting("launch_max_memory_mb")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(default_max);
+    let min_memory_mb = db
+        .get_setting("launch_min_memory_mb")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(512);
+    let java_path = db
+        .get_setting("launch_java_path")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let window_width = db
+        .get_setting("launch_window_width")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1280);
+    let window_height = db
+        .get_setting("launch_window_height")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(720);
+    let extra_jvm_args = db
+        .get_setting("launch_extra_jvm_args")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    LaunchProfileConfig {
+        player_name,
+        max_memory_mb,
+        min_memory_mb,
+        java_path,
+        window_width,
+        window_height,
+        extra_jvm_args,
+    }
+}
+
+pub fn save_launch_profile(
+    db: &Database,
+    cfg: &LaunchProfileConfig,
+) -> AppResult<LaunchProfileConfig> {
+    let clean_name = cfg.player_name.trim();
+    if clean_name.is_empty() {
+        return Err(AppError::InvalidInput("玩家名称不能为空".into()));
+    }
+    let max_mem = cfg.max_memory_mb.clamp(512, 65536);
+    let min_mem = cfg.min_memory_mb.clamp(256, max_mem);
+    let w = cfg.window_width.clamp(640, 7680);
+    let h = cfg.window_height.clamp(480, 4320);
+
+    db.set_setting("launch_player_name", Some(clean_name))?;
+    db.set_setting("launch_max_memory_mb", Some(&max_mem.to_string()))?;
+    db.set_setting("launch_min_memory_mb", Some(&min_mem.to_string()))?;
+    db.set_setting(
+        "launch_java_path",
+        cfg.java_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )?;
+    db.set_setting("launch_window_width", Some(&w.to_string()))?;
+    db.set_setting("launch_window_height", Some(&h.to_string()))?;
+    db.set_setting("launch_extra_jvm_args", Some(cfg.extra_jvm_args.trim()))?;
+
+    Ok(load_launch_profile(db))
+}
+
+fn build_client() -> AppResult<Client> {
+    let mut builder = Client::builder()
+        .user_agent("CraftShelf/0.3.0 (Minecraft Launcher)")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120));
+    if let Some(proxy_url) = detect_windows_system_proxy() {
+        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::Other(format!("初始化 HTTP 客户端失败: {e}")))
+}
+
+pub fn current_os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
+}
+
+/// Evaluate Mojang `rules` array for the current OS and feature flags.
+pub fn rules_allow_current_os(rules: Option<&[Value]>, has_custom_resolution: bool) -> bool {
+    rules_for_arch(rules, has_custom_resolution, std::env::consts::ARCH)
+}
+
+fn rules_for_arch(rules: Option<&[Value]>, has_custom_resolution: bool, arch: &str) -> bool {
+    let Some(rules) = rules else {
+        return true;
+    };
+    if rules.is_empty() {
+        return true;
+    }
+    let os_name = current_os_name();
+
+    let mut allowed = false;
+
+    for rule in rules {
+        let action = rule
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("allow");
+
+        let mut matches = true;
+        if let Some(os) = rule.get("os").and_then(|v| v.as_object()) {
+            if let Some(req_os) = os.get("name").and_then(|v| v.as_str()) {
+                if req_os != os_name {
+                    matches = false;
+                }
+            }
+            if let Some(req_arch) = os.get("arch").and_then(|v| v.as_str()) {
+                if env_detector::normalize_arch(req_arch) != env_detector::normalize_arch(arch) {
+                    matches = false;
+                }
+            }
+        }
+        if let Some(features) = rule.get("features").and_then(|v| v.as_object()) {
+            for (k, v) in features {
+                let want = v.as_bool().unwrap_or(false);
+                let actual = match k.as_str() {
+                    "has_custom_resolution" => has_custom_resolution,
+                    _ => false,
+                };
+                if want != actual {
+                    matches = false;
+                }
+            }
+        }
+        if matches {
+            allowed = action == "allow";
+        }
+    }
+    allowed
+}
+
+/// Convert Maven coordinate `group:artifact:version[:classifier][@ext]` to relative path under `libraries/`.
+pub fn maven_name_to_rel_path(name: &str) -> Option<(String, String)> {
+    let (coord, ext) = match name.split_once('@') {
+        Some((c, e)) => (c, e),
+        None => (name, "jar"),
+    };
+    let parts: Vec<&str> = coord.split(':').collect();
+    if !(3..=4).contains(&parts.len())
+        || parts.iter().any(|s| validate_version_id(s).is_err())
+        || parts[0].split('.').any(|s| s.is_empty())
+        || validate_version_id(ext).is_err()
+    {
+        return None;
+    }
+    let group_path = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = parts.get(3).copied().unwrap_or("");
+
+    let file_name = if classifier.is_empty() {
+        format!("{artifact}-{version}.{ext}")
+    } else {
+        format!("{artifact}-{version}-{classifier}.{ext}")
+    };
+    let rel_path = format!("{group_path}/{artifact}/{version}/{file_name}");
+    let dedup_key = format!("{}:{}:{}", parts[0], artifact, classifier);
+    Some((rel_path, dedup_key))
+}
+
+/// Merge a child version JSON (e.g. Fabric/Forge/NeoForge with `inheritsFrom`) over its parent vanilla JSON.
+pub fn merge_version_docs(parent: &Value, child: &Value) -> Value {
+    merge_for_arch(parent, child, std::env::consts::ARCH)
+}
+
+fn merge_for_arch(parent: &Value, child: &Value, arch: &str) -> Value {
+    let mut inherited = None;
+    for patch in child["patches"].as_array().into_iter().flatten() {
+        if let Some(kind @ ("forge" | "neoforge" | "fabric" | "quilt")) = patch["id"].as_str() {
+            if installer::has_loader(parent, kind) {
+                installer::remove_addon_from_version_doc(
+                    inherited.get_or_insert_with(|| parent.clone()),
+                    kind,
+                );
+            }
+        }
+    }
+    let parent = inherited.as_ref().unwrap_or(parent);
+    let mut merged = parent.clone();
+    let Some(obj) = merged.as_object_mut() else {
+        return child.clone();
+    };
+
+    // Scalar overrides from child
+    for key in [
+        "id",
+        "mainClass",
+        "minecraftArguments",
+        "type",
+        "assets",
+        "assetIndex",
+        "downloads",
+        "javaVersion",
+        "jar",
+    ] {
+        if key == "downloads" && child["downloads"]["client"].is_null() {
+            continue;
+        }
+        if let Some(v) = child.get(key) {
+            obj.insert(key.to_string(), v.clone());
+        }
+    }
+
+    if let Some(patches) = child["patches"].as_array() {
+        let mut all = patches.clone();
+        all.extend(
+            parent["patches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| !patches.iter().any(|v| v["id"] == p["id"]))
+                .cloned(),
+        );
+        obj.insert("patches".into(), Value::Array(all));
+    }
+    if !obj.contains_key("jar") {
+        if let Some(id) = parent["id"]
+            .as_str()
+            .or_else(|| child["inheritsFrom"].as_str())
+        {
+            obj.insert("jar".into(), json!(id));
+        }
+    }
+    // Merge libraries: child first so newer library versions override parent
+    let mut libs = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for src in [child, parent] {
+        if let Some(arr) = src.get("libraries").and_then(|v| v.as_array()) {
+            for lib in arr {
+                if !rules_for_arch(lib["rules"].as_array().map(Vec::as_slice), false, arch) {
+                    continue;
+                }
+                let key = lib
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .and_then(|n| maven_name_to_rel_path(n).map(|(_, k)| k));
+                if let Some(k) = key {
+                    let has_natives = lib.get("natives").is_some();
+                    let full_key = if has_natives {
+                        format!("{k}::natives")
+                    } else {
+                        k
+                    };
+                    if seen_keys.insert(full_key) {
+                        libs.push(lib.clone());
+                    }
+                } else {
+                    libs.push(lib.clone());
+                }
+            }
+        }
+    }
+    obj.insert("libraries".to_string(), Value::Array(libs));
+
+    // Merge arguments.jvm and arguments.game (parent + child)
+    if parent.get("arguments").is_some() || child.get("arguments").is_some() {
+        let mut jvm = Vec::new();
+        let mut game = Vec::new();
+        for src in [parent, child] {
+            if let Some(arr) = src
+                .get("arguments")
+                .and_then(|a| a.get("jvm"))
+                .and_then(|v| v.as_array())
+            {
+                jvm.extend(arr.iter().cloned());
+            }
+            if let Some(arr) = src
+                .get("arguments")
+                .and_then(|a| a.get("game"))
+                .and_then(|v| v.as_array())
+            {
+                game.extend(arr.iter().cloned());
+            }
+        }
+        obj.insert("arguments".to_string(), json!({ "jvm": jvm, "game": game }));
+    }
+
+    merged
+}
+
+async fn ensure_download(
+    client: &Client,
+    mirror: &str,
+    dest: &Path,
+    meta: &Value,
+) -> AppResult<()> {
+    if verified_cached(dest, meta)? {
+        return Ok(());
+    }
+    let url = meta["url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::NotFound(format!("缺少有效文件和下载地址：{}", dest.display())))?;
+    download(client, &urls_for(url, mirror), dest, meta, "", "", &|_| {}).await
+}
+
+fn candidate_library_urls(lib: &Value, rel_path: &str, mirror: &str) -> Vec<String> {
+    let mut raw_urls = Vec::new();
+    if let Some(u) = lib
+        .get("downloads")
+        .and_then(|d| d.get("artifact"))
+        .and_then(|a| a.get("url"))
+        .and_then(|u| u.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        raw_urls.push(u.to_string());
+    }
+    if let Some(base) = lib
+        .get("url")
+        .and_then(|u| u.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let base_clean = base.trim_end_matches('/');
+        raw_urls.push(format!("{base_clean}/{rel_path}"));
+    }
+    // Standard Maven repositories by group prefix
+    let name = lib.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name.starts_with("net.fabricmc:") {
+        raw_urls.push(format!("https://maven.fabricmc.net/{rel_path}"));
+    } else if name.starts_with("org.quiltmc:") {
+        raw_urls.push(format!(
+            "https://maven.quiltmc.org/repository/release/{rel_path}"
+        ));
+    } else if name.starts_with("net.neoforged") {
+        raw_urls.push(format!("https://maven.neoforged.net/releases/{rel_path}"));
+    } else if name.starts_with("net.minecraftforge") {
+        raw_urls.push(format!("https://maven.minecraftforge.net/{rel_path}"));
+    }
+    raw_urls.push(format!("https://libraries.minecraft.net/{rel_path}"));
+    raw_urls.push(format!("https://repo1.maven.org/maven2/{rel_path}"));
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for u in raw_urls {
+        for url in urls_for(&u, mirror) {
+            if seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+fn extract_natives_jar(jar_path: &Path, natives_dir: &Path) -> AppResult<()> {
+    let file = File::open(jar_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    fs::create_dir_all(natives_dir)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        if name.starts_with("META-INF/") || name.contains("..") {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        let is_native = lower.ends_with(".dll")
+            || lower.ends_with(".so")
+            || lower.ends_with(".dylib")
+            || lower.ends_with(".jnilib");
+        if !is_native {
+            continue;
+        }
+        let fname = Path::new(&name)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or(name);
+        let dest = safe_join_under(natives_dir, &fname)?;
+        if dest.exists() {
+            continue;
+        }
+        let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
+        std::io::copy(&mut entry, &mut File::create_new(&tmp.0)?)?;
+        fs::rename(&tmp.0, dest)?;
+    }
+    Ok(())
+}
+
+/// Detect whether this Forge/NeoForge version needs its official installer processors run
+/// (e.g. missing patched Minecraft client jar / srg jar in `libraries/`).
+pub(crate) fn detect_missing_forge_processor(
+    doc: &Value,
+    root: &Path,
+) -> AppResult<Option<(String, String, String)>> {
+    let libs_dir = safe_join_under(root, "libraries")?;
+    let libs = doc["libraries"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let mut loader_kind: Option<String> = None;
+    let mut loader_ver: Option<String> = None;
+    let mut mc_ver: Option<String> = None;
+
+    if let Some(patches) = doc.get("patches").and_then(|p| p.as_array()) {
+        for p in patches {
+            let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let pv = p.get("version").and_then(|v| v.as_str()).unwrap_or("");
+            match pid {
+                "game" if !pv.is_empty() => mc_ver = Some(pv.to_string()),
+                "neoforge" | "forge" if !pv.is_empty() && pv != "local" => {
+                    loader_kind = Some(pid.to_string());
+                    loader_ver = Some(pv.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if loader_kind.is_none() {
+        for lib in libs {
+            let name = lib.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let parts: Vec<&str> = name.split(':').collect();
+            if parts.len() >= 3 {
+                if parts[0] == "net.neoforged" && parts[1] == "neoforge" {
+                    loader_kind = Some("neoforge".to_string());
+                    loader_ver = Some(parts[2].to_string());
+                } else if parts[0] == "net.minecraftforge"
+                    && matches!(parts[1], "forge" | "fmlloader")
+                {
+                    loader_kind = Some("forge".to_string());
+                    let v = parts[2];
+                    if let Some((mc, fv)) = v.split_once('-') {
+                        mc_ver.get_or_insert_with(|| mc.to_string());
+                        loader_ver = Some(fv.to_string());
+                    } else {
+                        loader_ver = Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let (Some(lk), Some(lv)) = (loader_kind, loader_ver) else {
+        return Ok(None);
+    };
+    validate_version_id(&lv)?;
+    let mc = mc_ver
+        .or_else(|| doc["inheritsFrom"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let patch = doc["patches"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["id"] == lk))
+        .unwrap_or(&Value::Null);
+    let mut outputs = Vec::new();
+    for output in patch["processorOutputs"].as_array().into_iter().flatten() {
+        let rel = output
+            .as_str()
+            .ok_or_else(|| AppError::InvalidInput("无效的补丁输出路径".into()))?;
+        outputs.push(rel.to_owned());
+    }
+    let mut patched = patch["hasPatchedOutput"] == true
+        || outputs
+            .iter()
+            .any(|p| p.ends_with("-client.jar") || p.contains("minecraft-client-patched"));
+    for lib in libs {
+        let name = lib["name"].as_str().unwrap_or("");
+        let artifact = &lib["downloads"]["artifact"];
+        let client_jar = name.starts_with("net.neoforged:minecraft-client-patched:")
+            || ((name.starts_with("net.neoforged:neoforge:")
+                || name.starts_with("net.minecraftforge:forge:"))
+                && name.ends_with(":client"));
+        patched |= client_jar;
+        if client_jar || name.starts_with("net.minecraft:client:") || artifact["url"] == "" {
+            let rel = artifact["path"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| maven_name_to_rel_path(name).map(|m| m.0))
+                .ok_or_else(|| AppError::InvalidInput(format!("非法补丁库：{name}")))?;
+            if !verified(&safe_join_under(&libs_dir, &rel)?, artifact)? {
+                return Ok(Some((lk, lv, mc)));
+            }
+        }
+    }
+    // Profiles predating processor metadata often list only the universal jar.
+    if !patched && lk == "neoforge" {
+        outputs.push(format!(
+            "net/neoforged/neoforge/{lv}/neoforge-{lv}-client.jar"
+        ));
+    } else if !patched
+        && lk == "forge"
+        && (patch["processors"] == true
+            || lv
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|major| major >= 26))
+    {
+        let mc = if mc.is_empty() {
+            version_scanner::infer_mc_version(doc, "")
+        } else {
+            mc.clone()
+        };
+        validate_version_id(&mc)?;
+        outputs.push(format!(
+            "net/minecraftforge/forge/{mc}-{lv}/forge-{mc}-{lv}-client.jar"
+        ));
+    }
+    for rel in outputs {
+        let path = safe_join_under(&libs_dir, &rel)?;
+        if !verified(&path, &Value::Null)? {
+            return Ok(Some((lk, lv, mc)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn run_forge_installer_headless(
+    client: &Client,
+    java_exe: &str,
+    root: &Path,
+    loader_kind: &str,
+    loader_ver: &str,
+    mc_ver: &str,
+    mirror: &str,
+    _keep_version_id: Option<&str>,
+) -> AppResult<()> {
+    validate_version_id(loader_ver)?;
+    validate_version_id(mc_ver)?;
+    if !matches!(loader_kind, "forge" | "neoforge") {
+        return Err(AppError::InvalidInput("不支持的加载器".into()));
+    }
+    let libs = safe_join_under(root, "libraries")?;
+    // The official installer may overwrite an existing version of the same name.
+    // Give it an isolated game root and import only regular library files.
+    let stage = StagingDir::create(root)?;
+    let work = std::path::absolute(&stage.0)?;
+    fs::write(work.join("launcher_profiles.json"), r#"{"profiles":{}}"#)?;
+    let jar = work.join("installer.jar");
+    download(
+        client,
+        &installer::installer_urls(loader_kind, mc_ver, loader_ver, mirror),
+        &jar,
+        &json!({"installer":true}),
+        "",
+        "",
+        &|_| {},
+    )
+    .await?;
+    let (ip, profile) = installer::installer_metadata(&jar)?;
+    if !ip.get("processors").is_some_and(Value::is_array)
+        || installer::loader_version(&ip, &profile, loader_kind, mc_ver)? != loader_ver
+    {
+        return Err(AppError::InvalidInput(
+            "加载器安装包的版本或处理器配置不符".into(),
+        ));
+    }
+    validate_metadata_paths(root, &profile)?;
+    validate_metadata_paths(root, &ip)?;
+    installer::bundled_artifacts(&ZipArchive::new(File::open(&jar)?)?, &libs, &ip)?;
+    let outputs = installer::processor_outputs(&ip)?;
+    let java = java_exe.to_owned();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {
+        let _stage = stage;
+        let log = work.join("install.log");
+        let file = File::create_new(&log)?;
+        let mut cmd = Command::new(java);
+        cmd.current_dir(&work)
+            .arg("-jar")
+            .arg(&jar)
+            .arg("--installClient")
+            .arg(&work)
+            .stdin(Stdio::null())
+            .stdout(file.try_clone()?)
+            .stderr(file);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn()?;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if start.elapsed() > Duration::from_secs(600) {
+                child.kill()?;
+                child.wait()?;
+                return Err(AppError::Other("加载器安装超时（10 分钟）".into()));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        drop(cmd);
+        if !status.success() {
+            let bytes = fs::read(log)?;
+            let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(1200)..]);
+            return Err(AppError::Other(format!(
+                "加载器补丁安装失败（{status}）：{tail}"
+            )));
+        }
+        let source = safe_join_under(&work, "libraries")?;
+        for rel in outputs {
+            if !verified(&safe_join_under(&source, &rel)?, &Value::Null)? {
+                return Err(AppError::Other(format!("安装器未生成 {rel}")));
+            }
+        }
+        for entry in walkdir::WalkDir::new(&source).follow_links(false) {
+            let entry = entry.map_err(|e| AppError::Other(e.to_string()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&source)
+                .map_err(|e| AppError::Other(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = safe_join_under(&source, &rel)?;
+            let dest = safe_join_under(&libs, &rel)?;
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
+            fs::rename(src, &tmp.0)?;
+            fs::rename(&tmp.0, dest)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("安装器线程异常：{e}")))?
+}
+
+pub(crate) fn pick_best_java(
+    db: &Database,
+    mc_version: &str,
+    explicit_java: Option<&str>,
+    doc: &Value,
+) -> AppResult<JavaRuntime> {
+    if let Some(path) = explicit_java.map(str::trim).filter(|p| !p.is_empty()) {
+        return env_detector::probe_java_executable(Path::new(path), "用户指定")
+            .ok_or_else(|| AppError::InvalidInput(format!("指定的 Java 无效或无法识别：{path}")));
+    }
+    let default = db.get_setting("default_java_path")?;
+    let major = doc["javaVersion"]["majorVersion"]
+        .as_u64()
+        .and_then(|m| u32::try_from(m).ok());
+    // Fast path: if default Java is configured and satisfies this MC version, skip full disk/registry scan
+    if let Some(def_path) = default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rt) = env_detector::probe_java_executable(Path::new(def_path), "默认 Java") {
+            let quick = env_detector::check_java_requirement(
+                mc_version,
+                std::slice::from_ref(&rt),
+                Some(def_path),
+                major,
+            );
+            if quick.status == "ok" {
+                return Ok(rt);
+            }
+        }
+    }
+    let runtimes = env_detector::detect_java_runtimes(&db.list_custom_javas()?);
+    let compat =
+        env_detector::check_java_requirement(mc_version, &runtimes, default.as_deref(), major);
+    runtimes
+        .into_iter()
+        .find(|r| Some(&r.path) == compat.matched_java_path.as_ref())
+        .ok_or(AppError::InvalidInput(compat.message))
+}
+
+fn is_jpms_module_spec(arg: &str) -> bool {
+    if arg.is_empty() || arg.starts_with('-') {
+        return false;
+    }
+    let Some((lhs, target)) = arg.split_once('=') else {
+        return false;
+    };
+    let Some((module, pkg)) = lhs.split_once('/') else {
+        return false;
+    };
+    if module.is_empty() || pkg.is_empty() || target.is_empty() {
+        return false;
+    }
+    let valid_ident = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let valid_target = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b','))
+    };
+    valid_ident(module) && valid_ident(pkg) && valid_target(target)
+}
+
+/// Auto-repair orphaned JPMS module flags (`<module>/<pkg>=<target>` missing their preceding
+/// `--add-opens` / `--add-exports` / `--add-reads`) left behind by older buggy version.json merges.
+pub fn repair_orphaned_jpms_args(args: Vec<String>) -> Vec<String> {
+    let mut repaired = Vec::with_capacity(args.len());
+    let mut last_jpms_flag: &str = "--add-opens";
+
+    for arg in args {
+        match arg.as_str() {
+            "--add-opens" => last_jpms_flag = "--add-opens",
+            "--add-exports" => last_jpms_flag = "--add-exports",
+            "--add-reads" => last_jpms_flag = "--add-reads",
+            _ => {
+                if is_jpms_module_spec(&arg) {
+                    let prev_is_jpms_flag = matches!(
+                        repaired.last().map(String::as_str),
+                        Some("--add-opens" | "--add-exports" | "--add-reads")
+                    );
+                    if !prev_is_jpms_flag {
+                        repaired.push(last_jpms_flag.to_string());
+                    }
+                }
+            }
+        }
+        repaired.push(arg);
+    }
+
+    repaired
+}
+
+fn expand_arg_items(
+    items: &[Value],
+    vars: &HashMap<&str, String>,
+    has_custom_resolution: bool,
+    arch: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Value::String(s) => out.push(substitute_vars(s, vars)),
+            Value::Object(map) => {
+                let rules = map
+                    .get("rules")
+                    .and_then(|r| r.as_array())
+                    .map(|v| v.as_slice());
+                if !rules_for_arch(rules, has_custom_resolution, arch) {
+                    continue;
+                }
+                match map.get("value") {
+                    Some(Value::String(s)) => out.push(substitute_vars(s, vars)),
+                    Some(Value::Array(arr)) => {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                out.push(substitute_vars(s, vars));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn substitute_vars(template: &str, vars: &HashMap<&str, String>) -> String {
+    let mut result = template.to_string();
+    for (k, v) in vars {
+        let needle = format!("${{{k}}}");
+        if result.contains(&needle) {
+            result = result.replace(&needle, v);
+        }
+    }
+    result
+}
+
+pub fn build_jvm_and_game_args(
+    doc: &Value,
+    root: &Path,
+    ver_dir: &Path,
+    version_id: &str,
+    game_dir: &Path,
+    natives_dir: &Path,
+    classpath_str: &str,
+    player_name: &str,
+    player_uuid: &str,
+    max_memory_mb: u32,
+    min_memory_mb: u32,
+    window_width: u32,
+    window_height: u32,
+    extra_jvm_args: &str,
+) -> AppResult<(String, Vec<String>)> {
+    build_for_arch(
+        doc,
+        root,
+        ver_dir,
+        version_id,
+        game_dir,
+        natives_dir,
+        classpath_str,
+        player_name,
+        player_uuid,
+        max_memory_mb,
+        min_memory_mb,
+        window_width,
+        window_height,
+        extra_jvm_args,
+        std::env::consts::ARCH,
+    )
+}
+
+fn build_for_arch(
+    doc: &Value,
+    root: &Path,
+    ver_dir: &Path,
+    version_id: &str,
+    game_dir: &Path,
+    natives_dir: &Path,
+    classpath_str: &str,
+    player_name: &str,
+    player_uuid: &str,
+    max_memory_mb: u32,
+    min_memory_mb: u32,
+    window_width: u32,
+    window_height: u32,
+    extra_jvm_args: &str,
+    arch: &str,
+) -> AppResult<(String, Vec<String>)> {
+    let main_class = doc
+        .get("mainClass")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Other("版本 JSON 缺少 mainClass 字段".into()))?
+        .to_string();
+
+    validate_version_id(version_id)?;
+    let assets_dir = safe_join_under(root, "assets")?;
+    let libraries_dir = safe_join_under(root, "libraries")?;
+    let assets_index_name = doc
+        .get("assetIndex")
+        .and_then(|a| a.get("id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| doc.get("assets").and_then(|v| v.as_str()))
+        .unwrap_or("legacy")
+        .to_string();
+    validate_version_id(&assets_index_name)?;
+    let version_type = doc
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("release")
+        .to_string();
+    let cp_sep = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
+
+    let mut vars: HashMap<&str, String> = HashMap::new();
+    vars.insert("auth_player_name", player_name.to_string());
+    vars.insert("arch", arch_bits(arch).into());
+    vars.insert("version_name", version_id.to_string());
+    vars.insert("game_directory", game_dir.to_string_lossy().to_string());
+    vars.insert("assets_root", assets_dir.to_string_lossy().to_string());
+    vars.insert("game_assets", assets_dir.to_string_lossy().to_string());
+    vars.insert("assets_index_name", assets_index_name);
+    vars.insert("auth_uuid", player_uuid.to_string());
+    vars.insert("auth_access_token", "0".to_string());
+    vars.insert("auth_session", "0".to_string());
+    vars.insert("user_type", "legacy".to_string());
+    vars.insert("version_type", version_type);
+    vars.insert("user_properties", "{}".to_string());
+    vars.insert("clientid", "0".to_string());
+    vars.insert("auth_xuid", "0".to_string());
+    vars.insert(
+        "natives_directory",
+        natives_dir.to_string_lossy().to_string(),
+    );
+    vars.insert("launcher_name", "CraftShelf".to_string());
+    vars.insert("launcher_version", "0.3.0".to_string());
+    vars.insert("classpath", classpath_str.to_string());
+    vars.insert(
+        "library_directory",
+        libraries_dir.to_string_lossy().to_string(),
+    );
+    vars.insert("classpath_separator", cp_sep.to_string());
+    vars.insert("resolution_width", window_width.to_string());
+    vars.insert("resolution_height", window_height.to_string());
+
+    let _ = ver_dir;
+    let has_custom_res = window_width > 0 && window_height > 0;
+
+    let mut args: Vec<String> = vec![
+        format!("-Xms{min_memory_mb}M"),
+        format!("-Xmx{max_memory_mb}M"),
+        "-XX:+UseG1GC".to_string(),
+        "-XX:-UseAdaptiveSizePolicy".to_string(),
+        "-XX:-OmitStackTraceInFastThrow".to_string(),
+        "-Dfile.encoding=UTF-8".to_string(),
+        "-Dstdout.encoding=UTF-8".to_string(),
+        "-Dstderr.encoding=UTF-8".to_string(),
+    ];
+
+    args.extend(split_arguments(extra_jvm_args)?);
+
+    // JVM arguments from version.json (or standard fallback for legacy pre-1.13 versions)
+    if let Some(jvm_items) = doc
+        .get("arguments")
+        .and_then(|a| a.get("jvm"))
+        .and_then(|v| v.as_array())
+    {
+        let expanded =
+            repair_orphaned_jpms_args(expand_arg_items(jvm_items, &vars, has_custom_res, arch));
+        let has_cp = expanded.iter().any(|a| a == "-cp" || a == "-classpath");
+        let has_lib_path = expanded
+            .iter()
+            .any(|a| a.starts_with("-Djava.library.path="));
+        if !has_lib_path {
+            args.push(format!(
+                "-Djava.library.path={}",
+                natives_dir.to_string_lossy()
+            ));
+        }
+        args.extend(expanded);
+        if !has_cp {
+            args.push("-cp".to_string());
+            args.push(classpath_str.to_string());
+        }
+    } else {
+        args.push(format!(
+            "-Djava.library.path={}",
+            natives_dir.to_string_lossy()
+        ));
+        args.push("-Dminecraft.launcher.brand=CraftShelf".to_string());
+        args.push("-Dminecraft.launcher.version=0.3.0".to_string());
+        args.push("-cp".to_string());
+        args.push(classpath_str.to_string());
+    }
+
+    args.push(main_class.clone());
+
+    // Game arguments
+    if let Some(game_items) = doc
+        .get("arguments")
+        .and_then(|a| a.get("game"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        args.extend(expand_arg_items(game_items, &vars, has_custom_res, arch));
+    } else if let Some(mc_args) = doc.get("minecraftArguments").and_then(|v| v.as_str()) {
+        for tok in split_arguments(mc_args)? {
+            args.push(substitute_vars(&tok, &vars));
+        }
+        if has_custom_res {
+            args.push("--width".to_string());
+            args.push(window_width.to_string());
+            args.push("--height".to_string());
+            args.push(window_height.to_string());
+        }
+    }
+
+    Ok((main_class, args))
+}
+
+fn arch_bits(arch: &str) -> &'static str {
+    if env_detector::normalize_arch(arch) == "x86" {
+        "32"
+    } else {
+        "64"
+    }
+}
+
+fn split_arguments(raw: &str) -> AppResult<Vec<String>> {
+    let mut chars = raw.chars().peekable();
+    let mut quote = None;
+    let mut started = false;
+    let mut token = String::new();
+    let mut out = Vec::new();
+    while let Some(c) = chars.next() {
+        if quote.is_none() && c.is_whitespace() {
+            if started {
+                out.push(std::mem::take(&mut token));
+                started = false;
+            }
+            continue;
+        }
+        started = true;
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '\\'
+            && quote != Some('\'')
+            && chars
+                .peek()
+                .is_some_and(|&n| n == '"' || (quote.is_none() && (n == '\'' || n.is_whitespace())))
+        {
+            if let Some(n) = chars.next() {
+                token.push(n);
+            }
+        } else {
+            token.push(c);
+        }
+    }
+    if quote.is_some() {
+        return Err(AppError::InvalidInput("启动参数的引号未闭合".into()));
+    }
+    if started {
+        out.push(token);
+    }
+    Ok(out)
+}
+
+fn quote_java_argfile_token(arg: &str) -> String {
+    let escaped = arg
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
+}
+
+fn write_classpath_jar(path: &Path, entries: &[PathBuf]) -> AppResult<()> {
+    let mut urls = Vec::new();
+    for path in entries {
+        let url = reqwest::Url::from_file_path(std::path::absolute(path)?)
+            .map_err(|_| AppError::InvalidInput(format!("无效的类路径：{}", path.display())))?;
+        urls.push(url.to_string());
+    }
+    let mut jar = zip::ZipWriter::new(File::create_new(path)?);
+    jar.start_file(
+        "META-INF/MANIFEST.MF",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    jar.write_all(b"Manifest-Version: 1.0\r\n")?;
+    let header = format!("Class-Path: {}", urls.join(" "));
+    for (idx, chunk) in header.as_bytes().chunks(69).enumerate() {
+        if idx > 0 {
+            jar.write_all(b" ")?;
+        }
+        jar.write_all(chunk)?;
+        jar.write_all(b"\r\n")?;
+    }
+    jar.write_all(b"\r\n")?;
+    jar.finish()?;
+    Ok(())
+}
+
+pub(crate) fn validate_metadata_paths(root: &Path, doc: &Value) -> AppResult<()> {
+    if !doc.is_object() {
+        return Err(AppError::InvalidInput("无效版本配置".into()));
+    }
+    for field in [
+        doc.get("jar"),
+        doc.get("inheritsFrom"),
+        doc["assetIndex"].get("id"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_version_id(field.as_str().unwrap_or(""))?;
+    }
+    let libs = safe_join_under(root, "libraries")?;
+    for lib in doc["libraries"].as_array().into_iter().flatten() {
+        let downloads = &lib["downloads"];
+        for item in downloads.get("artifact").into_iter().chain(
+            downloads["classifiers"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values()),
+        ) {
+            if let Some(path) = item.get("path") {
+                safe_join_under(&libs, path.as_str().unwrap_or(""))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_versions(
+    client: &Client,
+    root: &Path,
+    id: &str,
+    child: Value,
+    mirror: &str,
+) -> AppResult<Vec<Value>> {
+    let mut seen = HashSet::from([id.to_lowercase()]);
+    let mut docs = vec![child];
+    while let Some(parent) = docs
+        .last()
+        .and_then(|doc| doc["inheritsFrom"].as_str())
+        .map(str::to_owned)
+    {
+        if !seen.insert(parent.to_lowercase()) {
+            return Err(AppError::InvalidInput(format!(
+                "检测到版本循环继承：{parent}"
+            )));
+        }
+        if docs.len() > 5 {
+            return Err(AppError::InvalidInput("版本继承超过 5 层".into()));
+        }
+        let path = safe_join_under(&version_dir(root, &parent)?, &format!("{parent}.json"))?;
+        let mut doc: Value = if path.is_file() {
+            serde_json::from_slice(&fs::read(path)?)?
+        } else {
+            let entry = installer::fetch_remote_mc_versions(mirror)
+                .await?
+                .into_iter()
+                .find(|v| v.id == parent)
+                .ok_or_else(|| AppError::NotFound(format!("缺少父版本配置：{parent}")))?;
+            installer::fetch_json(client, &urls_for(&entry.url, mirror)).await?
+        };
+        if !doc.is_object() {
+            return Err(AppError::InvalidInput(format!("无效父版本：{parent}")));
+        }
+        doc["id"] = json!(parent);
+        docs.push(doc);
+    }
+    for doc in &docs {
+        validate_metadata_paths(root, doc)?;
+    }
+    docs.reverse();
+    Ok(docs)
+}
+
+pub async fn launch_game(
+    app: AppHandle,
+    db: &Database,
+    storage: &crate::core::storage::CasStorage,
+    registry: Arc<RunningGameRegistry>,
+    req: LaunchGameRequest,
+) -> AppResult<RunningGameInfo> {
+    if req.root_path.trim().is_empty() {
+        return Err(AppError::InvalidInput("游戏根目录不能为空".into()));
+    }
+    let root = std::path::absolute(req.root_path.trim())?;
+    let ver_id = req.version_id.trim().to_string();
+    let ver_dir = version_dir(&root, &ver_id)?;
+    let json_path = safe_join_under(&ver_dir, &format!("{ver_id}.json"))?;
+    if !json_path.is_file() {
+        return Err(AppError::NotFound(format!(
+            "未找到版本配置文件：{}",
+            json_path.display()
+        )));
+    }
+
+    let emit_prog = |current: usize, total: usize, label: String| {
+        let _ = app.emit(
+            "task-progress",
+            ProgressEvent {
+                task: "launch-game".to_string(),
+                current,
+                total,
+                label,
+            },
+        );
+    };
+
+    emit_prog(1, 5, format!("正在准备启动 {ver_id}..."));
+
+    // 1. Resolve version isolation
+    let isolated_mods = ver_dir.join("mods");
+    let is_isolated = isolated_mods.is_dir()
+        || ver_dir.join("saves").is_dir()
+        || ver_dir.join("PCL").join("Setup.ini").is_file();
+    let game_dir = if is_isolated {
+        ver_dir.clone()
+    } else {
+        root.clone()
+    };
+    // 2. Load & merge version JSON (resolving inheritsFrom if needed)
+    let raw_child = fs::read_to_string(&json_path)?;
+    let child_doc: Value = serde_json::from_str(&raw_child)?;
+    let mirror = db
+        .get_setting("download_mirror")?
+        .unwrap_or_else(|| "bmclapi".to_string());
+    let client = build_client()?;
+
+    let docs = resolve_versions(&client, &root, &ver_id, child_doc, &mirror).await?;
+
+    // 3. Pick best compatible Java & launch profile settings
+    let saved_profile = load_launch_profile(db);
+    let player_name = req
+        .player_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&saved_profile.player_name)
+        .to_string();
+    let max_memory_mb = req
+        .max_memory_mb
+        .unwrap_or(saved_profile.max_memory_mb)
+        .clamp(512, 65536);
+    let min_memory_mb = saved_profile.min_memory_mb.clamp(256, max_memory_mb);
+    let window_width = req.window_width.unwrap_or(saved_profile.window_width);
+    let window_height = req.window_height.unwrap_or(saved_profile.window_height);
+    let extra_jvm_args = req
+        .extra_jvm_args
+        .unwrap_or_else(|| saved_profile.extra_jvm_args.clone());
+
+    let base = docs
+        .first()
+        .ok_or_else(|| AppError::Other("缺少版本配置".into()))?;
+    let mc_ver = version_scanner::infer_mc_version(base, &ver_id);
+    let explicit_java = req
+        .java_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .or(saved_profile.java_path.as_deref());
+    let requirement = docs
+        .iter()
+        .rev()
+        .find(|d| d["javaVersion"]["majorVersion"].is_u64())
+        .unwrap_or(base);
+    let java = pick_best_java(db, &mc_ver, explicit_java, requirement)?;
+    let java_exe = java.path;
+    let arch = &java.arch;
+    if arch_bits(arch) == "32" && max_memory_mb > 1536 {
+        return Err(AppError::InvalidInput(
+            "32 位 Java 请将内存上限设为 1536 MB 或更低，或选择 64 位 Java".into(),
+        ));
+    }
+    let mut doc = base.clone();
+    for child in docs.iter().skip(1) {
+        doc = merge_for_arch(&doc, child, arch);
+    }
+    if let Some(libs) = doc.get_mut("libraries").and_then(Value::as_array_mut) {
+        libs.retain(|lib| rules_for_arch(lib["rules"].as_array().map(Vec::as_slice), false, arch));
+    }
+
+    // 4. Auto-complete Forge/NeoForge installer processors if patched jars are not generated yet
+    if let Some((lk, lv, detected_mc)) = detect_missing_forge_processor(&doc, &root)? {
+        let effective_mc = if detected_mc.is_empty() {
+            mc_ver.clone()
+        } else {
+            detected_mc
+        };
+        emit_prog(
+            2,
+            5,
+            format!("首次初始化 {lk} {lv} (适配 MC {effective_mc}) 补丁库..."),
+        );
+        run_forge_installer_headless(
+            &client,
+            &java_exe,
+            &root,
+            &lk,
+            &lv,
+            &effective_mc,
+            &mirror,
+            Some(&ver_id),
+        )
+        .await?;
+        if detect_missing_forge_processor(&doc, &root)?.is_some() {
+            return Err(AppError::Other(format!("{lk} 安装器未生成所需客户端补丁")));
+        }
+    }
+
+    // Use the most specific explicit jar, falling back to the parent on inherited versions.
+    let jar_id = doc["jar"].as_str().unwrap_or(&ver_id);
+    let client_jar = safe_join_under(&version_dir(&root, jar_id)?, &format!("{jar_id}.jar"))?;
+    ensure_download(&client, &mirror, &client_jar, &doc["downloads"]["client"]).await?;
+
+    let libs_dir = safe_join_under(&root, "libraries")?;
+    let native_base = safe_join_under(&ver_dir, &format!("natives/{arch}"))?;
+    fs::create_dir_all(&native_base)?;
+    let native_stage = StagingDir::create(&native_base)?;
+    let natives_dir = native_stage.0.clone();
+    let mut classpath_entries: Vec<PathBuf> = Vec::new();
+    let mut seen_cp: HashSet<String> = HashSet::new();
+    let mut missing_downloads = Vec::new();
+    let mut native_jars_to_extract = Vec::new();
+    let mut seen_natives = HashSet::new();
+    let os = current_os_name();
+    for lib in doc["libraries"].as_array().into_iter().flatten() {
+        let name = lib["name"].as_str().unwrap_or("");
+        let artifact = &lib["downloads"]["artifact"];
+        if let Some(cls) = name.split(':').nth(3).filter(|s| s.starts_with("natives-")) {
+            let required = if cls.ends_with("-arm64") || cls.ends_with("-aarch64") {
+                Some("arm64")
+            } else if cls.ends_with("-x86") {
+                Some("x86")
+            } else if matches!(cls, "natives-windows" | "natives-macos" | "natives-linux")
+                && name.starts_with("org.lwjgl:")
+            {
+                Some("x64")
+            } else {
+                None
+            };
+            if required.is_some_and(|a| a != arch) {
+                continue;
+            }
+        }
+        if lib.get("natives").is_none() || !artifact.is_null() {
+            let coord = maven_name_to_rel_path(name);
+            let rel = artifact["path"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| coord.as_ref().map(|m| m.0.clone()))
+                .ok_or_else(|| AppError::InvalidInput(format!("无效的依赖坐标：{name}")))?;
+            let path = safe_join_under(&libs_dir, &rel)?;
+            let key = coord.map(|m| m.1).unwrap_or_else(|| rel.clone());
+            if seen_cp.insert(key) {
+                if !verified_cached(&path, artifact)? {
+                    missing_downloads.push((
+                        path.clone(),
+                        candidate_library_urls(lib, &rel, &mirror),
+                        artifact.clone(),
+                    ));
+                }
+                if name.contains(&format!("natives-{os}"))
+                    || (os == "osx" && name.contains("natives-macos"))
+                {
+                    native_jars_to_extract.push(path.clone());
+                }
+                classpath_entries.push(path);
+            }
+        }
+        if let Some(raw) = lib["natives"][os].as_str() {
+            let cls = raw.replace("${arch}", arch_bits(arch));
+            let meta = &lib["downloads"]["classifiers"][&cls];
+            let coord = maven_name_to_rel_path(&format!("{name}:{cls}"));
+            let rel = meta["path"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| coord.as_ref().map(|m| m.0.clone()))
+                .ok_or_else(|| AppError::InvalidInput(format!("无效的原生库：{name} {cls}")))?;
+            let dest = safe_join_under(&libs_dir, &rel)?;
+            if seen_natives.insert(coord.map(|m| m.1).unwrap_or_else(|| rel.clone())) {
+                if !verified_cached(&dest, meta)? {
+                    let urls = if let Some(url) = meta["url"].as_str().filter(|s| !s.is_empty()) {
+                        urls_for(url, &mirror)
+                    } else {
+                        let mut classifier = lib.clone();
+                        if let Some(obj) = classifier.as_object_mut() {
+                            obj.remove("downloads");
+                        }
+                        candidate_library_urls(&classifier, &rel, &mirror)
+                    };
+                    missing_downloads.push((dest.clone(), urls, meta.clone()));
+                }
+                native_jars_to_extract.push(dest);
+            }
+        }
+    }
+
+    if !missing_downloads.is_empty() {
+        let total = missing_downloads.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        emit_prog(0, total, format!("正在补全运行库 (0 / {total})..."));
+        let client_ref = &client;
+        let app_ref = &app;
+        let results: Vec<AppResult<()>> =
+            stream::iter(missing_downloads.into_iter().map(|(dest, urls, meta)| {
+                let done_c = done.clone();
+                async move {
+                    let r = download(client_ref, &urls, &dest, &meta, "", "", &|_| {}).await;
+                    let cur = done_c.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cur == total || cur % 3 == 0 {
+                        let _ = app_ref.emit(
+                            "task-progress",
+                            ProgressEvent {
+                                task: "launch-game".to_string(),
+                                current: cur,
+                                total,
+                                label: format!("正在补全运行库 ({cur} / {total})..."),
+                            },
+                        );
+                    }
+                    r
+                }
+            }))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        let failed_libs: Vec<String> = results
+            .into_iter()
+            .filter_map(|r| r.err().map(|e| e.to_string()))
+            .collect();
+        if !failed_libs.is_empty() {
+            // Only abort if critical libraries failed AND aren't present on disk
+            let preview = failed_libs
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("；");
+            return Err(AppError::Other(format!(
+                "有 {} 个运行库补全失败：{preview}",
+                failed_libs.len()
+            )));
+        }
+    }
+
+    for njar in native_jars_to_extract {
+        extract_natives_jar(&njar, &natives_dir)?;
+    }
+
+    if let Some(index) = doc.get("assetIndex") {
+        let id = index["id"].as_str().unwrap_or("legacy");
+        validate_version_id(id)?;
+        let path = safe_join_under(&root, &format!("assets/indexes/{id}.json"))?;
+        ensure_download(&client, &mirror, &path, index).await?;
+        let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let objects = data["objects"]
+            .as_object()
+            .ok_or_else(|| AppError::Other("资源索引无效".into()))?;
+        let mut unique_objects: Vec<(&str, &Value)> = Vec::with_capacity(objects.len());
+        let mut hashes = HashSet::with_capacity(objects.len());
+        let base = safe_join_under(&root, "assets/objects")?;
+        for obj in objects.values() {
+            let hash = obj["hash"]
+                .as_str()
+                .filter(|s| installer::valid_hash(s))
+                .ok_or_else(|| AppError::InvalidInput("资源索引包含非法 SHA-1".into()))?;
+            if hashes.insert(hash) {
+                unique_objects.push((hash, obj));
+            }
+        }
+        let mirror_ref = &mirror;
+        let pending: Vec<(PathBuf, Vec<String>, Value)> = unique_objects
+            .into_par_iter()
+            .filter_map(|(hash, obj)| {
+                let prefix = &hash[..2];
+                let rel = format!("{prefix}/{hash}");
+                let dest = match safe_join_under(&base, &rel) {
+                    Ok(d) => d,
+                    Err(e) => return Some(Err(e)),
+                };
+                match verified_cached(&dest, obj) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        let urls = installer::ordered_urls(
+                            format!("https://resources.download.minecraft.net/{rel}"),
+                            format!("{BMCLAPI_BASE}/assets/{rel}"),
+                            mirror_ref,
+                        );
+                        Some(Ok((dest, urls, obj.clone())))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        let total = pending.len();
+        let client_ref = &client;
+        let mut work = stream::iter(pending.into_iter().map(|(path, urls, meta)| async move {
+            download(client_ref, &urls, &path, &meta, "", "", &|_| {}).await
+        }))
+        .buffer_unordered(16);
+        let mut done = 0;
+        let mut failed = vec![];
+        let mut last = Instant::now();
+        while let Some(result) = work.next().await {
+            if let Err(e) = result {
+                failed.push(e.to_string());
+            }
+            done += 1;
+            if done == total || last.elapsed() >= Duration::from_millis(250) {
+                emit_prog(
+                    done,
+                    total,
+                    format!("正在补全游戏资源文件 ({done} / {total})"),
+                );
+                last = Instant::now();
+            }
+        }
+        if let Some(first) = failed.first() {
+            return Err(AppError::Other(format!(
+                "{} 个游戏资源下载失败，首个错误：{first}",
+                failed.len()
+            )));
+        }
+    }
+
+    // 8. Assemble Classpath + Arguments
+    let main_class_preview = doc.get("mainClass").and_then(|v| v.as_str()).unwrap_or("");
+    let is_bootstrap_launcher = main_class_preview.contains("bootstraplauncher");
+    if client_jar.is_file() && !is_bootstrap_launcher {
+        classpath_entries.push(client_jar.clone());
+    }
+    let cp_sep = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
+    if let Some(missing) = classpath_entries.iter().find(|p| !p.is_file()) {
+        return Err(AppError::NotFound(format!(
+            "运行库文件缺失：{}",
+            missing.display()
+        )));
+    }
+    let classpath_str = classpath_entries
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join(cp_sep);
+
+    let player_uuid = offline_player_uuid(&player_name);
+    let (main_class, mut args) = build_for_arch(
+        &doc,
+        &root,
+        &ver_dir,
+        &ver_id,
+        &game_dir,
+        &natives_dir,
+        &classpath_str,
+        &player_name,
+        &player_uuid,
+        max_memory_mb,
+        min_memory_mb,
+        window_width,
+        window_height,
+        &extra_jvm_args,
+        arch,
+    )?;
+
+    emit_prog(5, 5, format!("正在拉起 Minecraft {ver_id}..."));
+
+    let instance_id = Uuid::new_v4().to_string();
+    let mut cmd = Command::new(&java_exe);
+    cmd.current_dir(&game_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut launch_file = None;
+    let total: usize = args.iter().map(|a| a.encode_utf16().count() + 3).sum();
+    if cfg!(windows) && total > 20_000 {
+        if java.major_version >= 9 {
+            let temp = TempFile(safe_join_under(
+                &ver_dir,
+                &format!(".craftshelf-{instance_id}.args"),
+            )?);
+            let content = args
+                .iter()
+                .map(|s| quote_java_argfile_token(s))
+                .collect::<Vec<_>>()
+                .join("\n");
+            File::create_new(&temp.0)?.write_all(content.as_bytes())?;
+            cmd.arg(format!("@{}", temp.0.display()));
+            launch_file = Some(temp);
+        } else {
+            let temp = TempFile(safe_join_under(
+                &ver_dir,
+                &format!(".craftshelf-{instance_id}.jar"),
+            )?);
+            write_classpath_jar(&temp.0, &classpath_entries)?;
+            for i in 1..args.len() {
+                if matches!(args[i - 1].as_str(), "-cp" | "-classpath") && args[i] == classpath_str
+                {
+                    args[i] = temp.0.to_string_lossy().into_owned();
+                }
+            }
+            cmd.args(&args);
+            launch_file = Some(temp);
+        }
+    } else {
+        cmd.args(&args);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    // Apply the preset only after all launch inputs and downloads are ready.
+    let mods_dir = safe_join_under(&game_dir, "mods")?;
+    fs::create_dir_all(&mods_dir)?;
+    if let Some(pid) = req.sync_preset_id.as_deref() {
+        let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
+        crate::core::sync_engine::apply_preset(db, storage, pid, &mods_dir, &cfg.disabled_mode)?;
+        db.set_setting("game_mods_dir", Some(&mods_dir.to_string_lossy()))?;
+        db.set_setting("active_preset_id", Some(pid))?;
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Other(format!("拉起 Java 进程失败 ({java_exe}): {e}")))?;
+
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let info = RunningGameInfo {
+        instance_id: instance_id.clone(),
+        version_id: ver_id.clone(),
+        root_path: root.to_string_lossy().to_string(),
+        pid,
+        player_name: player_name.clone(),
+        java_path: java_exe.clone(),
+        game_dir: game_dir.to_string_lossy().to_string(),
+        started_at: Utc::now().to_rfc3339(),
+    };
+
+    let child_arc = Arc::new(Mutex::new(child));
+    registry.insert(info.clone(), child_arc.clone());
+
+    let _ = app.emit(
+        "game-log",
+        GameLogEvent {
+            instance_id: instance_id.clone(),
+            version_id: ver_id.clone(),
+            stream: "system".to_string(),
+            line: format!(
+                "[CraftShelf] 启动 {ver_id} (PID {pid}) · 玩家: {player_name} · 内存: {max_memory_mb}MB · 主类: {main_class} · 目录: {}",
+                game_dir.display()
+            ),
+        },
+    );
+
+    // Stream stdout
+    if let Some(out) = stdout {
+        let app_c = app.clone();
+        let iid = instance_id.clone();
+        let vid = ver_id.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(out);
+            for bytes in reader.split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&bytes)
+                    .trim_end_matches('\r')
+                    .to_owned();
+                let _ = app_c.emit(
+                    "game-log",
+                    GameLogEvent {
+                        instance_id: iid.clone(),
+                        version_id: vid.clone(),
+                        stream: "stdout".to_string(),
+                        line,
+                    },
+                );
+            }
+        });
+    }
+
+    // Stream stderr
+    if let Some(err) = stderr {
+        let app_c = app.clone();
+        let iid = instance_id.clone();
+        let vid = ver_id.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(err);
+            for bytes in reader.split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&bytes)
+                    .trim_end_matches('\r')
+                    .to_owned();
+                let _ = app_c.emit(
+                    "game-log",
+                    GameLogEvent {
+                        instance_id: iid.clone(),
+                        version_id: vid.clone(),
+                        stream: "stderr".to_string(),
+                        line,
+                    },
+                );
+            }
+        });
+    }
+
+    // Monitor process exit
+    {
+        let app_c = app.clone();
+        let reg_c = registry.clone();
+        let iid = instance_id.clone();
+        let vid = ver_id.clone();
+        std::thread::spawn(move || {
+            let result = loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let status = child_arc
+                    .lock()
+                    .map_err(|_| "游戏进程锁异常".to_string())
+                    .and_then(|mut c| c.try_wait().map_err(|e| e.to_string()));
+                match status {
+                    Ok(None) => continue,
+                    Ok(Some(st)) => break Ok(st.code()),
+                    Err(e) => break Err(e),
+                }
+            };
+            reg_c.remove(&iid);
+            drop(launch_file);
+            drop(native_stage);
+            let exit_code = result.as_ref().ok().copied().flatten();
+            let crashed = exit_code != Some(0);
+            let msg = match result {
+                Ok(Some(0)) => format!("游戏 {vid} 已正常退出"),
+                Ok(Some(code)) => format!("游戏 {vid} 异常退出（退出码 {code}），请查看日志"),
+                Ok(None) => format!("游戏 {vid} 已被强制终止"),
+                Err(e) => format!("无法获取游戏 {vid} 进程状态：{e}"),
+            };
+            let _ = app_c.emit(
+                "game-exit",
+                GameExitEvent {
+                    instance_id: iid,
+                    version_id: vid,
+                    exit_code,
+                    crashed,
+                    message: msg,
+                },
+            );
+        });
+    }
+
+    Ok(info)
+}
+
+#[cfg(test)]
+mod launcher_regressions {
+    use super::*;
+    #[test]
+    fn windows_arguments_and_manifest() -> AppResult<()> {
+        assert_eq!(
+            split_arguments(r#"-Ddir="C:\Game Files\mods" '-Dlabel=a b' "" "#)?,
+            [r"-Ddir=C:\Game Files\mods", "-Dlabel=a b", ""]
+        );
+        assert!(split_arguments("'unclosed").is_err());
+        assert_eq!(quote_java_argfile_token("a'b\\c\""), "\"a'b\\\\c\\\"\"");
+        let dir = tempfile::tempdir()?;
+        let jar = dir.path().join("classpath.jar");
+        write_classpath_jar(
+            &jar,
+            &[
+                dir.path().join("a b#中文.jar"),
+                dir.path().join("x".repeat(90)),
+            ],
+        )?;
+        let mut archive = ZipArchive::new(File::open(jar)?)?;
+        let mut manifest = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("META-INF/MANIFEST.MF")?,
+            &mut manifest,
+        )?;
+        assert!(manifest.lines().all(|s| s.len() <= 70));
+        assert!(manifest.replace("\r\n ", "").contains("a%20b%23"));
+        assert!(manifest.ends_with("\r\n\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_arch_and_legacy_arguments() -> AppResult<()> {
+        let parent = json!({"id":"base","mainClass":"Main","libraries":[{"name":"a:b:1"}],"minecraftArguments":"--username ${auth_player_name}"});
+        let child = json!({"arguments":{"game":[]},"libraries":[{"name":"a:b:2","rules":[{"action":"allow","os":{"arch":"x86"}}]}]});
+        let doc = merge_for_arch(&parent, &child, "amd64");
+        assert_eq!(doc["libraries"][0]["name"], "a:b:1");
+        assert_eq!(doc["jar"], "base");
+        let dir = tempfile::tempdir()?;
+        let p = dir.path();
+        let (_, args) = build_jvm_and_game_args(
+            &doc, p, p, "child", p, p, "cp", "Steve", "uuid", 2048, 512, 0, 0, "",
+        )?;
+        assert!(args.ends_with(&["--username".into(), "Steve".into()]));
+        Ok(())
+    }
+    #[test]
+    fn universal_is_not_a_patched_client() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("libraries/net/neoforged/neoforge/21.1.72");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("neoforge-21.1.72-universal.jar"), b"universal")?;
+        let doc = json!({"libraries":[{"name":"net.neoforged:neoforge:21.1.72:universal"}]});
+        assert!(detect_missing_forge_processor(&doc, root.path())?.is_some());
+        fs::write(dir.join("neoforge-21.1.72-client.jar"), b"patched")?;
+        assert!(detect_missing_forge_processor(&doc, root.path())?.is_none());
+        Ok(())
+    }
+}

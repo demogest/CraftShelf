@@ -1,0 +1,1308 @@
+use crate::core::analyzer::analyze_preset;
+use crate::core::mod_parser::parse_mod_from_file;
+use crate::core::share_engine::{
+    confirm_import_zip, export_preset_text, export_preset_zip, preview_import_zip,
+};
+use crate::core::storage::CasStorage;
+use crate::core::sync_engine::{apply_preset, import_jar_paths, preview_switch};
+use crate::db::Database;
+use crate::models::{CreatePresetInput, ModLoader};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+fn create_test_jar(dir: &Path, filename: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+    let path = dir.join(filename);
+    let file = File::create(&path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    for (name, data) in entries {
+        zip.start_file(*name, opts).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+    path
+}
+
+const TINY_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+#[test]
+fn test_parse_all_loaders_and_icon_and_manifest_version() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Fabric
+    let fabric_json = r#"{
+        "schemaVersion": 1,
+        "id": "sodium",
+        "version": "0.6.0",
+        "name": "Sodium",
+        "description": "§aModern rendering engine for Minecraft",
+        "authors": ["jellysquid3", {"name": "IMS"}],
+        "license": "LGPL-3.0",
+        "contact": {"homepage": "https://modrinth.com/mod/sodium", "sources": "https://github.com/CaffeineMC/sodium"},
+        "icon": "assets/sodium/icon.png",
+        "depends": {"minecraft": "~1.21.1", "fabricloader": ">=0.16.0", "indigo_core": ">=1.0"}
+    }"#;
+    let fabric_jar = create_test_jar(
+        tmp.path(),
+        "sodium-fabric-0.6.0.jar",
+        &[
+            ("fabric.mod.json", fabric_json.as_bytes()),
+            ("assets/sodium/icon.png", TINY_PNG),
+        ],
+    );
+    let (h1, sz1) = CasStorage::hash_file(&fabric_jar).unwrap();
+    let p1 = parse_mod_from_file(&fabric_jar, h1, sz1);
+    assert_eq!(p1.info.loader, ModLoader::Fabric);
+    assert_eq!(p1.info.mod_id, "sodium");
+    assert_eq!(p1.info.name, "Sodium");
+    assert_eq!(p1.info.description, "Modern rendering engine for Minecraft");
+    assert_eq!(p1.info.authors, vec!["jellysquid3", "IMS"]);
+    assert_eq!(p1.info.mc_version.as_deref(), Some("~1.21.1"));
+    assert!(p1.info.has_icon);
+    assert_eq!(p1.icon_bytes.as_deref(), Some(TINY_PNG));
+
+    // 2. NeoForge with ${file.jarVersion} resolved via MANIFEST.MF
+    let neo_toml = r#"
+license = "MIT"
+[[mods]]
+modId = "jei"
+version = "${file.jarVersion}"
+displayName = "Just Enough Items"
+authors = "mezz, contrib"
+description = "View Items and Recipes"
+logoFile = "logo.png"
+
+[[dependencies.jei]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21.1,)"
+"#;
+    let manifest = "Manifest-Version: 1.0\r\nImplementation-Version: 19.21.0.247\r\n";
+    let neo_jar = create_test_jar(
+        tmp.path(),
+        "jei-neoforge.jar",
+        &[
+            ("META-INF/neoforge.mods.toml", neo_toml.as_bytes()),
+            ("META-INF/MANIFEST.MF", manifest.as_bytes()),
+            ("logo.png", TINY_PNG),
+        ],
+    );
+    let (h2, sz2) = CasStorage::hash_file(&neo_jar).unwrap();
+    let p2 = parse_mod_from_file(&neo_jar, h2, sz2);
+    assert_eq!(p2.info.loader, ModLoader::Neoforge);
+    assert_eq!(p2.info.version, "19.21.0.247");
+    assert_eq!(p2.info.authors, vec!["mezz", "contrib"]);
+    assert!(p2.info.has_icon);
+
+    // 3. Quilt
+    let quilt_json = r#"{
+        "schema_version": 1,
+        "quilt_loader": {
+            "id": "qsl_demo",
+            "version": "1.2.3",
+            "metadata": {
+                "name": "Quilt Demo",
+                "description": "Demo quilt mod",
+                "contributors": {"AuthorA": "Owner"}
+            },
+            "depends": [{"id": "minecraft", "versions": ">=1.20.4"}]
+        }
+    }"#;
+    let quilt_jar = create_test_jar(
+        tmp.path(),
+        "qsl-demo.jar",
+        &[("quilt.mod.json", quilt_json.as_bytes())],
+    );
+    let (h3, sz3) = CasStorage::hash_file(&quilt_jar).unwrap();
+    let p3 = parse_mod_from_file(&quilt_jar, h3, sz3);
+    assert_eq!(p3.info.loader, ModLoader::Quilt);
+    assert_eq!(p3.info.name, "Quilt Demo");
+    assert_eq!(p3.info.mc_version.as_deref(), Some(">=1.20.4"));
+
+    // 4. Legacy Forge mcmod.info
+    let legacy_json = r#"[{
+        "modid": "twilightforest",
+        "name": "The Twilight Forest",
+        "version": "3.11.1021",
+        "mcversion": "1.12.2",
+        "description": "A realm of twilight",
+        "authorList": ["Benimatic"]
+    }]"#;
+    let legacy_jar = create_test_jar(
+        tmp.path(),
+        "twilightforest-1.12.2.jar",
+        &[("mcmod.info", legacy_json.as_bytes())],
+    );
+    let (h4, sz4) = CasStorage::hash_file(&legacy_jar).unwrap();
+    let p4 = parse_mod_from_file(&legacy_jar, h4, sz4);
+    assert_eq!(p4.info.loader, ModLoader::ForgeLegacy);
+    assert_eq!(p4.info.mc_version.as_deref(), Some("1.12.2"));
+}
+
+#[test]
+fn test_dedup_preset_switching_protection_and_analyzer() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mods_src = tmp.path().join("src_jars");
+    let game_mods = tmp.path().join("game_mods");
+    fs::create_dir_all(&mods_src).unwrap();
+    fs::create_dir_all(&game_mods).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    let jar_a = create_test_jar(
+        &mods_src,
+        "alpha-1.0.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"alpha","name":"Alpha","version":"1.0","depends":{"missing_lib":">=1.0"}}"#,
+        )],
+    );
+    let jar_b = create_test_jar(
+        &mods_src,
+        "beta-2.0.jar",
+        &[(
+            "META-INF/neoforge.mods.toml",
+            b"[[mods]]\nmodId=\"beta\"\nversion=\"2.0\"\ndisplayName=\"Beta\"\n",
+        )],
+    );
+    let jar_untracked = create_test_jar(
+        &game_mods,
+        "manual-added.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"manual","name":"Manual Mod","version":"0.1"}"#,
+        )],
+    );
+    assert!(jar_untracked.exists());
+
+    // Create Preset A (Fabric) and import jar_a twice -> verify dedup
+    let preset_a = db
+        .create_preset(&CreatePresetInput {
+            name: "原版优化".into(),
+            description: "Fabric 优化".into(),
+            mc_version: "1.21.1".into(),
+            loader: "fabric".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+
+    let res1 = import_jar_paths(&db, &storage, &[jar_a.clone()], Some(&preset_a.id), |_| {}).unwrap();
+    assert_eq!(res1.imported_new, 1);
+    let res2 = import_jar_paths(&db, &storage, &[jar_a.clone()], Some(&preset_a.id), |_| {}).unwrap();
+    assert_eq!(res2.imported_new, 0);
+    assert_eq!(res2.reused_existing, 1);
+
+    // Create Preset B (NeoForge) with jar_b
+    let preset_b = db
+        .create_preset(&CreatePresetInput {
+            name: "科技整合".into(),
+            description: "NeoForge 整合".into(),
+            mc_version: "1.21.1".into(),
+            loader: "neoforge".into(),
+            accent_color: "#F97316".into(),
+        })
+        .unwrap();
+    import_jar_paths(&db, &storage, &[jar_b.clone()], Some(&preset_b.id), |_| {}).unwrap();
+
+    // Verify analyzer detects missing dependency `missing_lib` on Preset A
+    let mods_a = db.get_preset_mods(&preset_a.id).unwrap();
+    let issues_a = analyze_preset("fabric", &mods_a);
+    assert!(issues_a
+        .iter()
+        .any(|i| i.kind == "missing_dependency" && i.message.contains("missing_lib")));
+
+    // Preview switch to Preset A: detects untracked manual-added.jar!
+    let preview = preview_switch(&db, &preset_a.id, &game_mods, "omit").unwrap();
+    assert_eq!(preview.untracked_files, vec!["manual-added.jar"]);
+    assert_eq!(preview.to_add.len(), 1);
+    assert!(!preview.is_in_sync);
+
+    // Apply Preset A: protects manual-added.jar into library, writes alpha-1.0.jar
+    let apply_a = apply_preset(&db, &storage, &preset_a.id, &game_mods, "omit").unwrap();
+    assert_eq!(apply_a.protected_untracked, 1);
+    assert_eq!(apply_a.added, 1);
+    assert!(game_mods.join("alpha-1.0.jar").exists());
+    assert!(!game_mods.join("manual-added.jar").exists());
+    // Untracked mod was safely preserved in central library!
+    assert_eq!(db.get_all_mods().unwrap().len(), 3);
+
+    // Switch to Preset B: removes alpha-1.0.jar, adds beta-2.0.jar
+    let apply_b = apply_preset(&db, &storage, &preset_b.id, &game_mods, "omit").unwrap();
+    assert_eq!(apply_b.removed, 1);
+    assert_eq!(apply_b.added, 1);
+    assert!(!game_mods.join("alpha-1.0.jar").exists());
+    assert!(game_mods.join("beta-2.0.jar").exists());
+
+    // Now preview Preset B again -> in sync!
+    let preview_b = preview_switch(&db, &preset_b.id, &game_mods, "omit").unwrap();
+    assert!(preview_b.is_in_sync);
+}
+
+#[test]
+fn test_export_and_import_preset_zip_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let src_data = tmp.path().join("data_src");
+    let dst_data = tmp.path().join("data_dst");
+    let jars_dir = tmp.path().join("jars");
+    fs::create_dir_all(&jars_dir).unwrap();
+
+    let storage_src = CasStorage::new(&src_data).unwrap();
+    let db_src = Database::open(&storage_src.db_path()).unwrap();
+
+    let jar1 = create_test_jar(
+        &jars_dir,
+        "iris-1.8.jar",
+        &[
+            (
+                "fabric.mod.json",
+                br#"{"id":"iris","name":"Iris Shaders","version":"1.8.0","icon":"icon.png"}"#,
+            ),
+            ("icon.png", TINY_PNG),
+        ],
+    );
+    let jar2 = create_test_jar(
+        &jars_dir,
+        "lithium-0.14.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"lithium","name":"Lithium","version":"0.14.0"}"#,
+        )],
+    );
+
+    let preset = db_src
+        .create_preset(&CreatePresetInput {
+            name: "光影生存预设".into(),
+            description: "含光影与服务端优化".into(),
+            mc_version: "1.21.1".into(),
+            loader: "fabric".into(),
+            accent_color: "#38BDF8".into(),
+        })
+        .unwrap();
+
+    import_jar_paths(&db_src, &storage_src, &[jar1, jar2], Some(&preset.id), |_| {}).unwrap();
+    let mods = db_src.get_preset_mods(&preset.id).unwrap();
+    let lithium_hash = mods
+        .iter()
+        .find(|m| m.mod_info.mod_id == "lithium")
+        .unwrap()
+        .mod_hash
+        .clone();
+    db_src
+        .set_preset_mods_enabled(&preset.id, &[lithium_hash], false)
+        .unwrap();
+
+    // Export Markdown text check
+    let md = export_preset_text(&db_src, &preset.id, "markdown").unwrap();
+    assert!(md.contains("光影生存预设"));
+    assert!(md.contains("Iris Shaders"));
+    assert!(md.contains("Lithium"));
+
+    // Export complete .mcpreset.zip including disabled mods
+    let zip_out = tmp.path().join("shader-pack.mcpreset.zip");
+    let exp = export_preset_zip(&db_src, &storage_src, &preset.id, &zip_out, true, |_| {}).unwrap();
+    assert_eq!(exp.mod_count, 2);
+    assert!(zip_out.exists());
+
+    // Import into a brand new clean storage + DB
+    let storage_dst = CasStorage::new(&dst_data).unwrap();
+    let db_dst = Database::open(&storage_dst.db_path()).unwrap();
+
+    let preview = preview_import_zip(&db_dst, &zip_out).unwrap();
+    assert_eq!(preview.name, "光影生存预设");
+    assert_eq!(preview.total_mods, 2);
+    assert_eq!(preview.enabled_mods, 1);
+    assert_eq!(preview.new_to_library, 2);
+    assert_eq!(preview.already_in_library, 0);
+
+    let imported = confirm_import_zip(
+        &db_dst,
+        &storage_dst,
+        &zip_out,
+        Some("好友分享的光影包".into()),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(imported.preset.name, "好友分享的光影包");
+    assert_eq!(imported.preset.total_mods, 2);
+    assert_eq!(imported.preset.enabled_mods, 1);
+    assert_eq!(imported.imported_new, 2);
+
+    // Verify icons and blobs exist in destination CAS
+    let dst_mods = db_dst.get_preset_mods(&imported.preset.id).unwrap();
+    let iris = dst_mods.iter().find(|m| m.mod_info.mod_id == "iris").unwrap();
+    assert!(iris.enabled);
+    assert!(storage_dst.blob_path(&iris.mod_hash).unwrap().exists());
+    assert_eq!(
+        storage_dst.read_icon(&iris.mod_hash).unwrap().as_deref(),
+        Some(TINY_PNG)
+    );
+    let lithium = dst_mods
+        .iter()
+        .find(|m| m.mod_info.mod_id == "lithium")
+        .unwrap();
+    assert!(!lithium.enabled);
+}
+
+#[test]
+fn test_java_release_parser_and_compat_matrix() {
+    use crate::core::env_detector::{check_java_compat, parse_java_release_file, required_java_for_mc};
+    use crate::models::JavaRuntime;
+
+    let rel21 = "JAVA_VERSION=\"21.0.5\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nOS_ARCH=\"amd64\"\n";
+    let (maj, full, vendor, arch) = parse_java_release_file(rel21).unwrap();
+    assert_eq!(maj, 21);
+    assert_eq!(full, "21.0.5");
+    assert_eq!(vendor, "Eclipse Adoptium");
+    assert_eq!(arch, "x64");
+
+    let rel8 = "JAVA_VERSION=\"1.8.0_412\"\nIMPLEMENTOR=\"Oracle Corporation\"\nOS_ARCH=\"x86_64\"\n";
+    let (maj8, _, _, _) = parse_java_release_file(rel8).unwrap();
+    assert_eq!(maj8, 8);
+
+    assert_eq!(required_java_for_mc("1.12.2"), (8, 8));
+    assert_eq!(required_java_for_mc("1.16.5"), (8, 8));
+    assert_eq!(required_java_for_mc("1.18.2"), (17, 17));
+    assert_eq!(required_java_for_mc("1.20.1"), (17, 17));
+    assert_eq!(required_java_for_mc("1.20.5"), (21, 21));
+    assert_eq!(required_java_for_mc("1.21.4"), (21, 21));
+
+    let only_j21 = vec![JavaRuntime {
+        path: "C:\\Java\\21\\bin\\java.exe".into(),
+        major_version: 21,
+        full_version: "21.0.5".into(),
+        vendor: "Eclipse Adoptium".into(),
+        arch: "x64".into(),
+        is_jdk: true,
+        source: "test".into(),
+        valid: true,
+    }];
+    assert_eq!(check_java_compat("1.21.1", &only_j21, None).status, "ok");
+    assert_eq!(check_java_compat("1.20.1", &only_j21, None).status, "ok");
+    assert_eq!(check_java_compat("1.12.2", &only_j21, None).status, "warning");
+    assert_eq!(check_java_compat("1.21.1", &[], None).status, "missing");
+}
+
+#[test]
+fn test_pcl2_and_hmcl_config_parsers() {
+    use crate::core::mc_locator::{parse_hmcl_config, parse_pcl2_launch_folders};
+
+    let pcl_raw = "官方目录>C:\\Users\\Demo\\.minecraft\\|整合包>D:\\Games\\MC\\.minecraft";
+    let pcl_dirs = parse_pcl2_launch_folders(pcl_raw);
+    assert_eq!(pcl_dirs.len(), 2);
+    assert_eq!(pcl_dirs[0].0, "PCL2 · 官方目录");
+    assert_eq!(pcl_dirs[0].1, PathBuf::from("C:\\Users\\Demo\\.minecraft"));
+    assert_eq!(pcl_dirs[1].0, "PCL2 · 整合包");
+
+    let hmcl_raw = r#"{"configurations":{"Default":{"gameDir":"E:\\MC\\.minecraft"}}}"#;
+    let hmcl_dirs = parse_hmcl_config(hmcl_raw);
+    assert_eq!(hmcl_dirs.len(), 1);
+    assert_eq!(hmcl_dirs[0].0, "HMCL · Default");
+    assert_eq!(hmcl_dirs[0].1, PathBuf::from("E:\\MC\\.minecraft"));
+}
+
+#[test]
+fn test_version_scanner_patch_rename_and_delete() {
+    use crate::core::version_installer::{
+        merge_loader_profile_into_version, patch_version_doc_optifine,
+        remove_addon_from_version_doc,
+    };
+    use crate::core::version_scanner::{delete_version, rename_version, scan_installed_versions};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join(".minecraft");
+    let v1 = root.join("versions").join("1.20.1-Forge");
+    fs::create_dir_all(v1.join("mods")).unwrap();
+    fs::create_dir_all(v1.join("shaderpacks")).unwrap();
+    fs::write(v1.join("mods").join("OptiFine_1.20.1_HD_U_I6.jar"), b"fake").unwrap();
+    fs::write(v1.join("shaderpacks").join("Complementary.zip"), b"fake").unwrap();
+
+    let v1_json = serde_json::json!({
+        "id": "1.20.1-Forge",
+        "type": "release",
+        "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+        "patches": [
+            {"id": "game", "version": "1.20.1"},
+            {"id": "forge", "version": "47.3.0"}
+        ],
+        "libraries": [
+            {"name": "net.minecraftforge:fmlloader:1.20.1-47.3.0"}
+        ]
+    });
+    fs::write(
+        v1.join("1.20.1-Forge.json"),
+        serde_json::to_string_pretty(&v1_json).unwrap(),
+    )
+    .unwrap();
+
+    let scanned = scan_installed_versions(&root, &[], None).unwrap();
+    assert_eq!(scanned.len(), 1);
+    let item = &scanned[0];
+    assert_eq!(item.mc_version, "1.20.1");
+    assert!(item.is_isolated);
+    assert_eq!(item.mod_count, 1);
+    assert_eq!(item.shader_count, 1);
+    assert!(item.addons.iter().any(|a| a.kind == "forge" && a.version == "47.3.0"));
+    assert!(item
+        .addons
+        .iter()
+        .any(|a| a.kind == "optifine" && a.version == "HD_U_I6" && a.install_mode == "mod_jar"));
+
+    // Patch & remove test on vanilla doc
+    let mut vanilla = serde_json::json!({
+        "id": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [],
+        "arguments": {"game": [], "jvm": []}
+    });
+    let fabric_prof = serde_json::json!({
+        "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+        "libraries": [{"name": "net.fabricmc:fabric-loader:0.16.9"}]
+    });
+    merge_loader_profile_into_version(&mut vanilla, "1.21.1", "fabric", "0.16.9", &fabric_prof);
+    patch_version_doc_optifine(&mut vanilla, "1.21.1", "HD_U_J1");
+    assert!(vanilla["patches"].as_array().unwrap().len() == 3);
+
+    assert!(remove_addon_from_version_doc(&mut vanilla, "optifine"));
+    assert!(remove_addon_from_version_doc(&mut vanilla, "fabric"));
+    assert_eq!(vanilla["mainClass"], "net.minecraft.client.main.Main");
+
+    // Rename & delete
+    rename_version(&root, "1.20.1-Forge", "1.20.1-MyPack").unwrap();
+    assert!(root.join("versions").join("1.20.1-MyPack").join("1.20.1-MyPack.json").is_file());
+    delete_version(&root, "1.20.1-MyPack").unwrap();
+    assert!(!root.join("versions").join("1.20.1-MyPack").exists());
+}
+
+#[test]
+fn test_cn_mod_dict_expansion() {
+    use crate::core::cn_mod_dict::expand_cn_query;
+
+    assert_eq!(expand_cn_query("机械动力").as_deref(), Some("create"));
+    assert_eq!(expand_cn_query("钠").as_deref(), Some("sodium"));
+    assert_eq!(expand_cn_query("玉").as_deref(), Some("jade"));
+    // Single-character entries must only match exact queries, never unrelated substrings
+    assert_eq!(expand_cn_query("玉米"), None);
+    assert_eq!(expand_cn_query("碳酸钠"), None);
+    assert_eq!(expand_cn_query("农夫乐事").as_deref(), Some("farmer's delight"));
+    assert_eq!(expand_cn_query("暮色森林").as_deref(), Some("twilight forest"));
+    // Pure English query should not be expanded
+    assert_eq!(expand_cn_query("sodium"), None);
+    assert_eq!(expand_cn_query("   "), None);
+}
+
+#[test]
+fn test_market_parsers_and_curseforge_cdn_fallback() {
+    use crate::core::marketplace::{
+        curseforge_cdn_fallback, parse_curseforge_mod, parse_modrinth_hit,
+    };
+
+    let mr_hit = serde_json::json!({
+        "project_id": "AANobbMI",
+        "slug": "sodium",
+        "title": "Sodium",
+        "description": "The fastest rendering optimization mod",
+        "author": "jellysquid3",
+        "icon_url": "https://cdn.modrinth.com/data/AANobbMI/icon.png",
+        "downloads": 50000000,
+        "follows": 120000,
+        "date_modified": "2026-10-01T00:00:00Z",
+        "categories": ["fabric", "neoforge", "optimization"],
+        "versions": ["1.21.1", "1.21.4"],
+        "project_type": "mod"
+    });
+    let p1 = parse_modrinth_hit(&mr_hit, "mod").unwrap();
+    assert_eq!(p1.source, "modrinth");
+    assert_eq!(p1.name, "Sodium");
+    assert!(p1.loaders.contains(&"fabric".to_string()));
+    assert_eq!(p1.page_url, "https://modrinth.com/mod/sodium");
+
+    let cf_mod = serde_json::json!({
+        "id": 328085,
+        "slug": "create",
+        "name": "Create",
+        "summary": "Aesthetic Technology",
+        "authors": [{"name": "simibubi"}],
+        "downloadCount": 88000000,
+        "thumbsUpCount": 9000,
+        "dateModified": "2026-09-12T00:00:00Z",
+        "categories": [{"name": "Technology"}],
+        "latestFilesIndexes": [{"gameVersion": "1.20.1", "modLoader": 1}],
+        "links": {"websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/create"}
+    });
+    let p2 = parse_curseforge_mod(&cf_mod, "mod").unwrap();
+    assert_eq!(p2.source, "curseforge");
+    assert_eq!(p2.id, "328085");
+    assert!(p2.loaders.contains(&"forge".to_string()));
+
+    let cdn = curseforge_cdn_fallback(5213456, "create 1.20.1.jar");
+    assert_eq!(cdn, "https://edge.forgecdn.net/files/5213/456/create%201.20.1.jar");
+
+    use crate::core::marketplace::{diagnose_curseforge_key_format, sanitize_curseforge_key};
+    assert_eq!(
+        sanitize_curseforge_key("  \"$2a$10$abc123\u{200B}\"\r\n"),
+        "$2a$10$abc123"
+    );
+    let uuid_diag = diagnose_curseforge_key_format("12345678-1234-1234-1234-123456789abc");
+    assert!(uuid_diag.as_deref().unwrap_or("").contains("UUID"));
+    assert!(diagnose_curseforge_key_format("$2a$10$abcdefghijklmnopqrstuv1234567890").is_none());
+}
+
+#[test]
+fn test_sha512_file_helper() {
+    let tmp = TempDir::new().unwrap();
+    // Known NIST SHA-512 test vectors
+    let empty_f = tmp.path().join("empty.bin");
+    fs::write(&empty_f, b"").unwrap();
+    assert_eq!(
+        CasStorage::sha512_file(&empty_f).unwrap(),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    );
+
+    let abc_f = tmp.path().join("abc.bin");
+    fs::write(&abc_f, b"abc").unwrap();
+    assert_eq!(
+        CasStorage::sha512_file(&abc_f).unwrap(),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+}
+
+#[test]
+fn test_dep_resolver_token_normalization_and_local_index() {
+    use crate::core::dep_resolver::{is_builtin_mod_id, normalized_tokens, LocalInstallIndex};
+
+    // Normalization matches Cloth Config API <-> cloth-config <-> cloth-config2
+    let t1 = normalized_tokens("Cloth Config API");
+    let t2 = normalized_tokens("cloth-config2");
+    assert!(t1.iter().any(|x| t2.contains(x)));
+
+    let t3 = normalized_tokens("Architectury API");
+    let t4 = normalized_tokens("architectury");
+    assert!(t3.iter().any(|x| t4.contains(x)));
+
+    assert!(is_builtin_mod_id("minecraft"));
+    assert!(is_builtin_mod_id("fabricloader"));
+    assert!(!is_builtin_mod_id("fabric-api-base"));
+    assert!(!is_builtin_mod_id("fabric-api"));
+    assert!(!is_builtin_mod_id("cloth-config"));
+
+    // Verify LocalInstallIndex checks BOTH preset, target mods dir, and central library!
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let ver_mods = tmp.path().join("ver_mods");
+    let src_jars = tmp.path().join("src");
+    fs::create_dir_all(&ver_mods).unwrap();
+    fs::create_dir_all(&src_jars).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    // Put Cloth Config into central library ONLY (not in ver_mods)
+    let cloth_jar = create_test_jar(
+        &src_jars,
+        "cloth-config-15.0.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"cloth-config","name":"Cloth Config API","version":"15.0.0"}"#,
+        )],
+    );
+    import_jar_paths(&db, &storage, &[cloth_jar], None, |_| {}).unwrap();
+
+    // Put Fabric API directly in target version mods_dir
+    let _fapi = create_test_jar(
+        &ver_mods,
+        "fabric-api-0.104.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"fabric-api","name":"Fabric API","version":"0.104.0"}"#,
+        )],
+    );
+
+    let index = LocalInstallIndex::build(
+        &db,
+        "version",
+        None,
+        Some(&ver_mods.to_string_lossy()),
+        Some("fabric"),
+    );
+
+    // Fabric API -> installed in ver_mods!
+    assert_eq!(index.check_candidates(&["Fabric API", "fabric-api"]).0, "installed");
+    // Cloth Config -> found in central library for zero-download reuse!
+    let (st_cloth, lib_mod) = index.check_candidates(&["Cloth Config", "cloth-config2"]);
+    assert_eq!(st_cloth, "in_library");
+    assert!(lib_mod.is_some());
+    // GeckoLib -> missing!
+    assert_eq!(index.check_candidates(&["GeckoLib", "geckolib"]).0, "missing");
+
+    // Advanced alias, bracket-stripping & scoring checks:
+    use crate::core::dep_resolver::{expand_equivalence_tokens, score_candidate_match};
+    use crate::models::MarketProject;
+    use std::collections::HashSet;
+
+    // Bracketed Forge/NeoForge titles match plain modId
+    let curios_t = expand_equivalence_tokens("Curios API (Forge/NeoForge)");
+    assert!(curios_t.contains(&"curios".to_string()));
+    let yacl_t = expand_equivalence_tokens("YetAnotherConfigLib (YACL)");
+    assert!(yacl_t.contains(&"yetanotherconfiglibv3".to_string()) || yacl_t.contains(&"yacl".to_string()));
+    let moonlight_t = expand_equivalence_tokens("Moonlight Lib [Forge]");
+    assert!(moonlight_t.contains(&"selene".to_string()));
+
+    // Verify "the-ponderer" beats "ponder" when resolving `ponderer`!
+    let target_ponderer: HashSet<String> = expand_equivalence_tokens("ponderer").into_iter().collect();
+    let proj_ponder = MarketProject {
+        source: "modrinth".into(),
+        id: "1".into(),
+        slug: "ponder".into(),
+        name: "Ponder".into(),
+        summary: String::new(),
+        author: "Create".into(),
+        icon_url: None,
+        downloads: 5_000_000,
+        follows: 0,
+        updated_at: String::new(),
+        categories: Vec::new(),
+        loaders: vec!["neoforge".into()],
+        game_versions: vec!["1.21.1".into()],
+        project_type: "mod".into(),
+        page_url: String::new(),
+    };
+    let proj_the_ponderer = MarketProject {
+        source: "modrinth".into(),
+        id: "2".into(),
+        slug: "the-ponderer".into(),
+        name: "Ponderer".into(),
+        summary: String::new(),
+        author: "Author".into(),
+        icon_url: None,
+        downloads: 50_000,
+        follows: 0,
+        updated_at: String::new(),
+        categories: Vec::new(),
+        loaders: vec!["neoforge".into()],
+        game_versions: vec!["1.21.1".into()],
+        project_type: "mod".into(),
+        page_url: String::new(),
+    };
+    assert!(
+        score_candidate_match(&target_ponderer, &proj_the_ponderer)
+            > score_candidate_match(&target_ponderer, &proj_ponder)
+    );
+    assert_eq!(score_candidate_match(&target_ponderer, &proj_ponder), 0);
+
+    // Verify Jar-in-Jar detection requires an actual embedded nested jar (never trusts metadata.json alone)
+    let jij_meta_unbacked = r#"{"jars":[{"identifier":{"group":"dev.engine-room.flywheel","artifact":"flywheel-neoforge-1.21.1"},"path":"META-INF/jarjar/missing.jar"}]}"#;
+    let create_unbacked = create_test_jar(
+        &src_jars,
+        "create-unbacked-1.21.1.jar",
+        &[
+            ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId=\"create\"\nversion=\"6.0\"\ndisplayName=\"Create\"\n"),
+            ("META-INF/jarjar/metadata.json", jij_meta_unbacked.as_bytes()),
+        ],
+    );
+    let (uh, usz) = CasStorage::hash_file(&create_unbacked).unwrap();
+    let parsed_unbacked = parse_mod_from_file(&create_unbacked, uh, usz);
+    assert!(
+        !parsed_unbacked
+            .info
+            .dependencies
+            .iter()
+            .any(|d| d.kind == "provides" && d.mod_id == "flywheel"),
+        "missing nested jar file must not fabricate a provides entry"
+    );
+
+    let mut nested_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut nested_buf);
+        zw.start_file("META-INF/neoforge.mods.toml", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"[[mods]]\nmodId=\"flywheel\"\nversion=\"1.0.1\"\ndisplayName=\"Flywheel\"\n")
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let jij_meta = r#"{"jars":[{"identifier":{"group":"org.example","artifact":"embedded-0"},"path":"META-INF/jarjar/embedded-0.jar"}]}"#;
+    let create_jar = create_test_jar(
+        &src_jars,
+        "create-1.21.1.jar",
+        &[
+            ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId=\"create\"\nversion=\"6.0\"\ndisplayName=\"Create\"\n"),
+            ("META-INF/jarjar/metadata.json", jij_meta.as_bytes()),
+            ("META-INF/jarjar/embedded-0.jar", nested_buf.get_ref()),
+        ],
+    );
+    let (ch, csz) = CasStorage::hash_file(&create_jar).unwrap();
+    let parsed_create = parse_mod_from_file(&create_jar, ch, csz);
+    assert!(parsed_create
+        .info
+        .dependencies
+        .iter()
+        .any(|d| d.kind == "provides" && d.mod_id == "flywheel"));
+}
+
+#[test]
+fn test_create_nested_jij_flywheel_and_db_metadata_upgrade() {
+    use crate::core::analyzer::analyze_preset;
+    use crate::core::mod_parser::{upgrade_cached_mods_metadata, MOD_PARSER_VERSION};
+    use crate::models::{CreatePresetInput, ModDependency};
+    use std::io::Cursor;
+
+    fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    // Innermost (depth 2): Flywheel 1.0.1 jar
+    let flywheel_bytes = build_zip_bytes(&[(
+        "META-INF/neoforge.mods.toml",
+        b"[[mods]]\nmodId=\"flywheel\"\nversion=\"1.0.1\"\ndisplayName=\"Flywheel\"\n",
+    )]);
+
+    // Middle (depth 1): Ponder 1.0.0 jar bundling Flywheel under an anonymous nested jar filename
+    let ponder_jij = r#"{"jars":[{"identifier":{"group":"org.example","artifact":"nested-lib-b"},"path":"META-INF/jarjar/nested-b.jar"}]}"#;
+    let ponder_bytes = build_zip_bytes(&[
+        (
+            "META-INF/neoforge.mods.toml",
+            b"[[mods]]\nmodId=\"ponder\"\nversion=\"1.0.0\"\ndisplayName=\"Ponder\"\n",
+        ),
+        ("META-INF/jarjar/metadata.json", ponder_jij.as_bytes()),
+        ("META-INF/jarjar/nested-b.jar", &flywheel_bytes),
+    ]);
+
+    // Outer (depth 0): Create 6.0.0 jar requiring flywheel [1.0.0,2.0) & ponder [1.0.0,), bundling Ponder anonymously!
+    let create_toml = r#"
+[[mods]]
+modId="create"
+version="6.0.0"
+displayName="Create"
+
+[[dependencies.create]]
+modId="flywheel"
+type="required"
+versionRange="[1.0.0,2.0)"
+
+[[dependencies.create]]
+modId="ponder"
+type="required"
+versionRange="[1.0.0,)"
+"#;
+    let create_jij = r#"{"jars":[{"identifier":{"group":"org.example","artifact":"nested-lib-a"},"path":"META-INF/jarjar/nested-a.jar"}]}"#;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let create_jar = create_test_jar(
+        &src_dir,
+        "create-1.21.1-6.0.0.jar",
+        &[
+            ("META-INF/neoforge.mods.toml", create_toml.as_bytes()),
+            ("META-INF/jarjar/metadata.json", create_jij.as_bytes()),
+            ("META-INF/jarjar/nested-a.jar", &ponder_bytes),
+        ],
+    );
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+    let preset = db
+        .create_preset(&CreatePresetInput {
+            name: "Create 6 Pack".into(),
+            description: String::new(),
+            mc_version: "1.21.1".into(),
+            loader: "neoforge".into(),
+            accent_color: "#10b981".into(),
+        })
+        .unwrap();
+
+    // 1. Fresh import resolves depth-2 nested flywheel & ponder -> 0 missing dependencies!
+    import_jar_paths(&db, &storage, &[create_jar], Some(&preset.id), |_| {}).unwrap();
+    let mods = db.get_preset_mods(&preset.id).unwrap();
+    assert_eq!(mods.len(), 1);
+    assert!(mods[0]
+        .mod_info
+        .dependencies
+        .iter()
+        .any(|d| d.kind == "provides" && d.mod_id == "flywheel"));
+    assert!(mods[0]
+        .mod_info
+        .dependencies
+        .iter()
+        .any(|d| d.kind == "provides" && d.mod_id == "ponder"));
+    let issues = analyze_preset("neoforge", &mods);
+    assert!(
+        issues.iter().all(|i| i.kind != "missing_dependency"),
+        "expected no missing deps for Create 6 with bundled Ponder+Flywheel, got: {issues:?}"
+    );
+
+    // 2. Simulate an OLD DB row (imported before JiJ support) with an older range and no `provides`
+    let mut stale_info = mods[0].mod_info.clone();
+    stale_info.dependencies = vec![ModDependency {
+        mod_id: "flywheel".into(),
+        version_range: "[0.6.8,0.6.9)".into(),
+        mandatory: true,
+        kind: "depends".into(),
+    }];
+    db.upsert_mod(&stale_info).unwrap();
+    db.set_setting("mod_parser_version", None).unwrap();
+
+    let stale_mods = db.get_preset_mods(&preset.id).unwrap();
+    assert!(analyze_preset("neoforge", &stale_mods)
+        .iter()
+        .any(|i| i.kind == "missing_dependency" && i.message.contains("flywheel")));
+
+    // 3. Startup auto-upgrade re-parses CAS blob and eliminates the false missing_dependency!
+    upgrade_cached_mods_metadata(&db, &storage);
+    assert_eq!(
+        db.get_setting("mod_parser_version").unwrap().as_deref(),
+        Some(MOD_PARSER_VERSION)
+    );
+    let refreshed_mods = db.get_preset_mods(&preset.id).unwrap();
+    assert!(analyze_preset("neoforge", &refreshed_mods)
+        .iter()
+        .all(|i| i.kind != "missing_dependency"));
+}
+
+#[test]
+fn test_game_launcher_helpers_and_data_dir_migration() {
+    use crate::core::game_launcher::{
+        build_jvm_and_game_args, maven_name_to_rel_path, merge_version_docs, offline_player_uuid,
+        rules_allow_current_os,
+    };
+    use crate::core::storage::migrate_data_directory;
+
+    // 1. Standard Minecraft OfflinePlayer v3 UUID format & determinism
+    let u1 = offline_player_uuid("Steve");
+    let u2 = offline_player_uuid("Steve");
+    assert_eq!(u1, u2);
+    assert_eq!(u1.len(), 36);
+    assert_eq!(u1.chars().nth(14), Some('3')); // UUID v3
+    assert!(matches!(u1.chars().nth(19), Some('8' | '9' | 'a' | 'b'))); // RFC 4122 variant
+
+    // 2. Maven coordinate resolution
+    let (rel, key) = maven_name_to_rel_path("net.neoforged:neoforge:21.1.72:universal").unwrap();
+    assert_eq!(
+        rel,
+        "net/neoforged/neoforge/21.1.72/neoforge-21.1.72-universal.jar"
+    );
+    assert_eq!(key, "net.neoforged:neoforge:universal");
+
+    // 3. OS rules evaluation
+    let win_only = vec![serde_json::json!({"action": "allow", "os": {"name": "windows"}})];
+    let osx_only = vec![serde_json::json!({"action": "allow", "os": {"name": "osx"}})];
+    if cfg!(target_os = "windows") {
+        assert!(rules_allow_current_os(Some(&win_only), false));
+        assert!(!rules_allow_current_os(Some(&osx_only), false));
+    }
+
+    // 4. Child inheritsFrom merging + NeoForge arg substitution
+    let parent = serde_json::json!({
+        "id": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "assetIndex": {"id": "17"},
+        "libraries": [
+            {"name": "org.ow2.asm:asm:9.5"},
+            {"name": "com.mojang:brigadier:1.2.9"}
+        ],
+        "arguments": {
+            "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"],
+            "game": ["--username", "${auth_player_name}", "--gameDir", "${game_directory}"]
+        }
+    });
+    let child = serde_json::json!({
+        "id": "1.21.1-NeoForge",
+        "inheritsFrom": "1.21.1",
+        "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+        "libraries": [
+            {"name": "org.ow2.asm:asm:9.7"}
+        ],
+        "arguments": {
+            "jvm": ["-p", "${library_directory}/asm-9.7.jar${classpath_separator}${library_directory}/b.jar"],
+            "game": ["--launchTarget", "forgeclient"]
+        }
+    });
+    let merged = merge_version_docs(&parent, &child);
+    let lib_names: Vec<&str> = merged["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["name"].as_str())
+        .collect();
+    assert!(lib_names.contains(&"org.ow2.asm:asm:9.7"));
+    assert!(!lib_names.contains(&"org.ow2.asm:asm:9.5"));
+    assert!(lib_names.contains(&"com.mojang:brigadier:1.2.9"));
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("mc");
+    let ver_dir = root.join("versions").join("1.21.1-NeoForge");
+    let natives_dir = ver_dir.join("natives");
+    let (mc, args) = build_jvm_and_game_args(
+        &merged,
+        &root,
+        &ver_dir,
+        "1.21.1-NeoForge",
+        &ver_dir,
+        &natives_dir,
+        "a.jar;b.jar",
+        "Steve",
+        &u1,
+        4096,
+        512,
+        1280,
+        720,
+        "",
+    )
+    .unwrap();
+    assert_eq!(mc, "cpw.mods.bootstraplauncher.BootstrapLauncher");
+    assert!(args.iter().any(|a| a == "-Xmx4096M"));
+    assert!(args.iter().any(|a| a == "Steve"));
+    assert!(args.iter().any(|a| a == "forgeclient"));
+    assert!(args.iter().all(|a| !a.contains("${library_directory}")));
+
+    // 5. Data directory migration copies DB & vault and writes pointer file
+    let old_data = tmp.path().join("old_app_data");
+    let new_data = tmp.path().join("d_drive_data");
+    let storage = CasStorage::new(&old_data).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+    let _ = storage.store_blob_from_bytes(b"sample-jar-bytes").unwrap();
+    db.checkpoint_wal().unwrap();
+
+    let copied = migrate_data_directory(&old_data, &old_data, &new_data, false).unwrap();
+    assert!(copied >= 2);
+    assert!(new_data.join("craftshelf.db").is_file());
+    assert!(old_data.join("data_dir.txt").is_file());
+}
+
+#[test]
+fn test_p0_1_fs_safety_and_share_zip_slip_rejection() {
+    use crate::core::fs_safety::{safe_join, sanitize_single_filename};
+
+    // Valid filenames pass
+    assert_eq!(
+        sanitize_single_filename("sodium-fabric-0.6.0.jar").unwrap(),
+        "sodium-fabric-0.6.0.jar"
+    );
+    // Traversal, absolute paths, separators, reserved device names, trailing dots/spaces rejected
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../evil.jar",
+        r"..\evil.jar",
+        "sub/evil.jar",
+        r"C:\evil.jar",
+        "CON.jar",
+        "nul.jar.disabled",
+        "COM1.jar",
+        "LPT9.jar",
+        "bad.jar.",
+        "bad.jar ",
+        "bad\0.jar",
+    ] {
+        assert!(
+            sanitize_single_filename(bad).is_err(),
+            "expected sanitize_single_filename to reject {bad:?}"
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().join("mods");
+    fs::create_dir_all(&base).unwrap();
+    assert_eq!(safe_join(&base, "ok.jar").unwrap(), base.join("ok.jar"));
+    for bad_rel in ["../evil.jar", r"C:\evil.jar", "/evil.jar", "a/../../evil.jar", "CON.jar"] {
+        assert!(
+            safe_join(&base, bad_rel).is_err(),
+            "expected safe_join to reject {bad_rel:?}"
+        );
+    }
+
+    // Share engine must reject malicious file_name in manifest.json during both preview & confirm
+    let data_dir = tmp.path().join("data");
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+    let valid_hash = CasStorage::hash_bytes(b"fake-jar");
+
+    for evil_name in ["../evil.jar", r"C:\evil.jar", "CON.jar"] {
+        let evil_zip = tmp
+            .path()
+            .join(format!("evil-{}.mcpreset.zip", evil_name.len()));
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "appName": "CraftShelf",
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "name": "Evil Pack",
+            "description": "",
+            "mcVersion": "1.21.1",
+            "loader": "fabric",
+            "accentColor": "#10B981",
+            "includeDisabled": true,
+            "mods": [{
+                "hash": valid_hash,
+                "fileName": evil_name,
+                "enabled": true,
+                "modId": "evil",
+                "name": "Evil",
+                "version": "1.0",
+                "loader": "fabric",
+                "fileSize": 8
+            }]
+        });
+        let f = File::create(&evil_zip).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("manifest.json", opts).unwrap();
+        zw.write_all(manifest.to_string().as_bytes()).unwrap();
+        zw.finish().unwrap();
+
+        assert!(preview_import_zip(&db, &evil_zip).is_err());
+        assert!(confirm_import_zip(&db, &storage, &evil_zip, None, |_| {}).is_err());
+    }
+    assert!(db.list_presets().unwrap().is_empty());
+}
+
+#[test]
+fn test_p0_2_migrate_data_dir_rejects_recursion_and_cleans_wal() {
+    use crate::core::storage::{migrate_data_directory, migrate_data_directory_with_db};
+
+    let tmp = TempDir::new().unwrap();
+    let cur = tmp.path().join("cur_data");
+    let child = cur.join("nested_target");
+    let parent = tmp.path();
+    let valid_dst = tmp.path().join("clean_target");
+
+    let storage = CasStorage::new(&cur).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+    db.create_preset(&CreatePresetInput {
+        name: "Migrated Pack".into(),
+        description: String::new(),
+        mc_version: "1.21.1".into(),
+        loader: "neoforge".into(),
+        accent_color: "#10B981".into(),
+    })
+    .unwrap();
+    let _ = storage.store_blob_from_bytes(b"blob-data").unwrap();
+
+    // Reject same directory, descendant directory, and ancestor directory
+    assert!(migrate_data_directory(&cur, &cur, &cur, false).is_err());
+    assert!(migrate_data_directory(&cur, &cur, &child, false).is_err());
+    assert!(migrate_data_directory(&cur, &cur, parent, false).is_err());
+
+    // Pre-plant stale -wal/-shm files in destination and verify atomic backup removes them
+    fs::create_dir_all(&valid_dst).unwrap();
+    fs::write(valid_dst.join("craftshelf.db-wal"), b"stale-wal-garbage").unwrap();
+    fs::write(valid_dst.join("craftshelf.db-shm"), b"stale-shm-garbage").unwrap();
+
+    let copied = migrate_data_directory_with_db(Some(&db), &cur, &cur, &valid_dst, false).unwrap();
+    assert!(copied >= 2);
+    assert!(valid_dst.join("craftshelf.db").is_file());
+    assert!(!valid_dst.join("craftshelf.db-wal").exists());
+    assert!(!valid_dst.join("craftshelf.db-shm").exists());
+
+    // Verify backed-up DB opens cleanly and contains the preset
+    let migrated_db = Database::open(&valid_dst.join("craftshelf.db")).unwrap();
+    let presets = migrated_db.list_presets().unwrap();
+    assert_eq!(presets.len(), 1);
+    assert_eq!(presets[0].name, "Migrated Pack");
+}
+
+#[test]
+fn test_p1_l1_merge_and_auto_repair_orphaned_jpms_args() {
+    use crate::core::game_launcher::{build_jvm_and_game_args, repair_orphaned_jpms_args};
+    use crate::core::version_installer::merge_loader_profile_into_version;
+
+    // 1. Fresh merge_loader_profile_into_version must keep repeated --add-opens / --add-exports pairs
+    let mut vanilla = serde_json::json!({
+        "id": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [],
+        "arguments": { "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"], "game": [] }
+    });
+    let neoforge_prof = serde_json::json!({
+        "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+        "libraries": [{"name": "net.neoforged:neoforge:21.1.72:universal"}],
+        "arguments": {
+            "jvm": [
+                "--add-opens", "java.base/java.util.jar=cpw.mods.securejarhandler",
+                "--add-opens", "java.base/java.lang.invoke=cpw.mods.securejarhandler",
+                "--add-exports", "java.base/sun.security.util=cpw.mods.securejarhandler",
+                "--add-exports", "jdk.naming.dns/com.sun.jndi.dns=java.naming"
+            ],
+            "game": ["--launchTarget", "forgeclient"]
+        }
+    });
+    merge_loader_profile_into_version(&mut vanilla, "1.21.1", "neoforge", "21.1.72", &neoforge_prof);
+    let jvm_arr: Vec<&str> = vanilla["arguments"]["jvm"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        jvm_arr.iter().filter(|&&a| a == "--add-opens").count(),
+        2,
+        "expected both --add-opens flags preserved, got: {jvm_arr:?}"
+    );
+    assert_eq!(
+        jvm_arr.iter().filter(|&&a| a == "--add-exports").count(),
+        2,
+        "expected both --add-exports flags preserved, got: {jvm_arr:?}"
+    );
+
+    // 2. Direct repair helper restores orphaned JPMS specs cleanly
+    let broken = vec![
+        "--add-modules".to_string(),
+        "ALL-MODULE-PATH".to_string(),
+        "--add-opens".to_string(),
+        "java.base/java.util.jar=cpw.mods.securejarhandler".to_string(),
+        "java.base/java.lang.invoke=cpw.mods.securejarhandler".to_string(),
+        "--add-exports".to_string(),
+        "java.base/sun.security.util=cpw.mods.securejarhandler".to_string(),
+        "jdk.naming.dns/com.sun.jndi.dns=java.naming".to_string(),
+    ];
+    let fixed = repair_orphaned_jpms_args(broken);
+    assert_eq!(
+        fixed,
+        vec![
+            "--add-modules",
+            "ALL-MODULE-PATH",
+            "--add-opens",
+            "java.base/java.util.jar=cpw.mods.securejarhandler",
+            "--add-opens",
+            "java.base/java.lang.invoke=cpw.mods.securejarhandler",
+            "--add-exports",
+            "java.base/sun.security.util=cpw.mods.securejarhandler",
+            "--add-exports",
+            "jdk.naming.dns/com.sun.jndi.dns=java.naming",
+        ]
+    );
+
+    // 3. End-to-end build_jvm_and_game_args auto-repairs an ALREADY-BROKEN version.json
+    let broken_doc = serde_json::json!({
+        "id": "1.21.1-NeoForge",
+        "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+        "assetIndex": {"id": "17"},
+        "arguments": {
+            "jvm": [
+                "--add-opens",
+                "java.base/java.util.jar=cpw.mods.securejarhandler",
+                "java.base/java.lang.invoke=cpw.mods.securejarhandler",
+                "-cp",
+                "${classpath}"
+            ],
+            "game": ["--launchTarget", "forgeclient"]
+        }
+    });
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("mc");
+    let ver_dir = root.join("versions").join("1.21.1-NeoForge");
+    let natives = ver_dir.join("natives");
+    let (mc, launch_args) = build_jvm_and_game_args(
+        &broken_doc,
+        &root,
+        &ver_dir,
+        "1.21.1-NeoForge",
+        &ver_dir,
+        &natives,
+        "a.jar",
+        "Steve",
+        "00000000-0000-3000-8000-000000000000",
+        4096,
+        512,
+        1280,
+        720,
+        "",
+    )
+    .unwrap();
+    assert_eq!(mc, "cpw.mods.bootstraplauncher.BootstrapLauncher");
+    let idx = launch_args
+        .iter()
+        .position(|a| a == "java.base/java.lang.invoke=cpw.mods.securejarhandler")
+        .expect("expected invoke spec in launch args");
+    assert_eq!(
+        launch_args[idx - 1],
+        "--add-opens",
+        "expected --add-opens auto-inserted before orphaned JPMS spec"
+    );
+}
+
+#[test]
+fn test_p1_s1_s2_share_hash_mismatch_and_apply_preset_protection() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let game_mods = tmp.path().join("game_mods");
+    fs::create_dir_all(&game_mods).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    // 1. Share import rejects tampered JAR (hash mismatch) and rolls back created preset
+    let declared_hash = CasStorage::hash_bytes(b"original-content");
+    let tampered_zip = tmp.path().join("tampered.mcpreset.zip");
+    let manifest = serde_json::json!({
+        "schemaVersion": 1,
+        "appName": "CraftShelf",
+        "exportedAt": "2026-01-01T00:00:00Z",
+        "name": "Tampered Pack",
+        "description": "",
+        "mcVersion": "1.21.1",
+        "loader": "fabric",
+        "accentColor": "#10B981",
+        "includeDisabled": true,
+        "mods": [{
+            "hash": declared_hash,
+            "fileName": "tampered.jar",
+            "enabled": true,
+            "modId": "tampered",
+            "name": "Tampered",
+            "version": "1.0",
+            "loader": "fabric",
+            "fileSize": 16
+        }]
+    });
+    {
+        let f = File::create(&tampered_zip).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("manifest.json", opts).unwrap();
+        zw.write_all(manifest.to_string().as_bytes()).unwrap();
+        zw.start_file("mods/tampered.jar", opts).unwrap();
+        zw.write_all(b"TAMPERED-MALICIOUS-BYTES").unwrap();
+        zw.finish().unwrap();
+    }
+    assert!(confirm_import_zip(&db, &storage, &tampered_zip, None, |_| {}).is_err());
+    // Created preset must have been rolled back cleanly!
+    assert!(db.list_presets().unwrap().is_empty());
+
+    // 2. apply_preset refuses invalid preset_id WITHOUT wiping existing files in game_mods
+    let existing_jar = create_test_jar(
+        &game_mods,
+        "precious-player-mod.jar",
+        &[("fabric.mod.json", br#"{"id":"precious","name":"Precious","version":"1.0"}"#)],
+    );
+    assert!(existing_jar.is_file());
+    assert!(apply_preset(&db, &storage, "nonexistent-preset-id", &game_mods, "omit").is_err());
+    assert!(
+        existing_jar.is_file(),
+        "apply_preset must NOT delete existing mods when preset_id is invalid"
+    );
+}

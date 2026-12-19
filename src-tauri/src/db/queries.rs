@@ -1,0 +1,964 @@
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AppConfig, CreatePresetInput, ModDependency, ModInfo, ModLoader, PresetModItem, PresetSummary,
+    UpdatePresetInput,
+};
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+fn normalize_game_root_path(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        s = s.replace('/', "\\");
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+    }
+    s
+}
+
+fn strip_disabled_suffix(file_name: &str) -> String {
+    if file_name.len() >= 9 {
+        let split = file_name.len() - 9;
+        if file_name.is_char_boundary(split)
+            && file_name[split..].eq_ignore_ascii_case(".disabled")
+        {
+            return file_name[..split].to_string();
+        }
+    }
+    file_name.to_string()
+}
+
+impl Database {
+    pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
+        self.with_conn(|conn| {
+            let val = conn
+                .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(val)
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> AppResult<()> {
+        self.with_conn(|conn| {
+            match value {
+                Some(v) => {
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, v],
+                    )?;
+                }
+                None => {
+                    conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn get_config(&self, data_dir: &str) -> AppResult<AppConfig> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM settings WHERE key IN (
+                    'game_mods_dir', 'active_preset_id', 'disabled_mode', 'theme',
+                    'active_game_root_id', 'default_java_path', 'download_mirror',
+                    'curseforge_api_key'
+                )",
+            )?;
+            let mut map: HashMap<String, String> = HashMap::new();
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (k, v) = row?;
+                map.insert(k, v);
+            }
+            Ok(AppConfig {
+                game_mods_dir: map.remove("game_mods_dir"),
+                active_preset_id: map.remove("active_preset_id"),
+                disabled_mode: map
+                    .remove("disabled_mode")
+                    .unwrap_or_else(|| "omit".to_string()),
+                theme: map.remove("theme").unwrap_or_else(|| "dark".to_string()),
+                data_dir: data_dir.to_string(),
+                active_game_root_id: map.remove("active_game_root_id"),
+                default_java_path: map.remove("default_java_path"),
+                download_mirror: map
+                    .remove("download_mirror")
+                    .unwrap_or_else(|| "bmclapi".to_string()),
+                curseforge_api_key: map.remove("curseforge_api_key"),
+            })
+        })
+    }
+
+    pub fn list_saved_game_roots(&self) -> AppResult<Vec<crate::models::GameRoot>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, path, launcher_type, auto_detected
+                 FROM game_roots
+                 ORDER BY auto_detected DESC, created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(crate::models::GameRoot {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                    launcher_type: r.get(3)?,
+                    version_count: 0,
+                    auto_detected: r.get::<_, i64>(4)? != 0,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_game_root(
+        &self,
+        name: &str,
+        path: &str,
+        launcher_type: &str,
+        auto_detected: bool,
+    ) -> AppResult<crate::models::GameRoot> {
+        let norm_path = normalize_game_root_path(path);
+        if norm_path.is_empty() {
+            return Err(AppError::InvalidInput("游戏目录路径不能为空".into()));
+        }
+        let now = Utc::now().to_rfc3339();
+        let new_id = Uuid::new_v4().to_string();
+        let trimmed_name = name.trim();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let existing_id: Option<String> = {
+                #[cfg(target_os = "windows")]
+                {
+                    tx.query_row(
+                        "SELECT id FROM game_roots
+                         WHERE LOWER(RTRIM(REPLACE(path, '/', '\\'), '\\')) = LOWER(RTRIM(?1, '\\'))
+                         LIMIT 1",
+                        params![norm_path],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    tx.query_row(
+                        "SELECT id FROM game_roots WHERE RTRIM(path, '/') = RTRIM(?1, '/') LIMIT 1",
+                        params![norm_path],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                }
+            };
+
+            let final_id = if let Some(eid) = existing_id {
+                tx.execute(
+                    "UPDATE game_roots
+                     SET name = CASE WHEN auto_detected = 1 THEN ?1 ELSE name END,
+                         launcher_type = ?2
+                     WHERE id = ?3",
+                    params![trimmed_name, launcher_type, eid],
+                )?;
+                eid
+            } else {
+                tx.execute(
+                    "INSERT INTO game_roots (id, name, path, launcher_type, auto_detected, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        new_id,
+                        trimmed_name,
+                        norm_path,
+                        launcher_type,
+                        if auto_detected { 1i64 } else { 0i64 },
+                        now
+                    ],
+                )?;
+                new_id
+            };
+
+            let row = tx.query_row(
+                "SELECT id, name, path, launcher_type, auto_detected FROM game_roots WHERE id = ?1",
+                params![final_id],
+                |r| {
+                    Ok(crate::models::GameRoot {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        path: r.get(2)?,
+                        launcher_type: r.get(3)?,
+                        version_count: 0,
+                        auto_detected: r.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+    }
+
+    pub fn delete_game_root(&self, root_id: &str) -> AppResult<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM game_roots WHERE id = ?1", params![root_id])?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = 'active_game_root_id' AND value = ?1",
+                params![root_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_custom_javas(&self) -> AppResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT path FROM custom_javas ORDER BY added_at ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn add_custom_java(&self, path: &str) -> AppResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO custom_javas (path, added_at) VALUES (?1, ?2)",
+                params![path.trim(), now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_custom_java(&self, path: &str) -> AppResult<()> {
+        let trimmed = path.trim();
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM custom_javas WHERE path = ?1", params![trimmed])?;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_mod(&self, info: &ModInfo) -> AppResult<()> {
+        let authors_json = serde_json::to_string(&info.authors)?;
+        let deps_json = serde_json::to_string(&info.dependencies)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mods (
+                    hash, mod_id, name, version, description, authors_json, loader,
+                    mc_version, license, homepage, sources, file_size,
+                    default_file_name, has_icon, dependencies_json, imported_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                ON CONFLICT(hash) DO UPDATE SET
+                    mod_id = excluded.mod_id,
+                    name = excluded.name,
+                    version = excluded.version,
+                    description = excluded.description,
+                    authors_json = excluded.authors_json,
+                    loader = excluded.loader,
+                    mc_version = excluded.mc_version,
+                    license = excluded.license,
+                    homepage = excluded.homepage,
+                    sources = excluded.sources,
+                    has_icon = MAX(mods.has_icon, excluded.has_icon),
+                    dependencies_json = excluded.dependencies_json",
+                params![
+                    info.hash,
+                    info.mod_id,
+                    info.name,
+                    info.version,
+                    info.description,
+                    authors_json,
+                    info.loader.as_str(),
+                    info.mc_version,
+                    info.license,
+                    info.homepage,
+                    info.sources,
+                    info.file_size as i64,
+                    info.default_file_name,
+                    if info.has_icon { 1i64 } else { 0i64 },
+                    deps_json,
+                    info.imported_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn mod_exists(&self, hash: &str) -> AppResult<bool> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(1) FROM mods WHERE hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn get_all_mods(&self) -> AppResult<Vec<ModInfo>> {
+        self.with_conn(|conn| {
+            let mut preset_map: HashMap<String, Vec<String>> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT pm.mod_hash, p.name
+                     FROM preset_mods pm
+                     JOIN presets p ON p.id = pm.preset_id
+                     ORDER BY p.name ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (hash, pname) = row?;
+                    preset_map.entry(hash).or_default().push(pname);
+                }
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT hash, mod_id, name, version, description, authors_json, loader,
+                        mc_version, license, homepage, sources, file_size,
+                        default_file_name, has_icon, dependencies_json, imported_at
+                 FROM mods
+                 ORDER BY LOWER(name) ASC",
+            )?;
+
+            let rows = stmt.query_map([], |r| {
+                let hash: String = r.get(0)?;
+                let authors_str: String = r.get(5)?;
+                let loader_str: String = r.get(6)?;
+                let deps_str: String = r.get(14)?;
+                let authors: Vec<String> = serde_json::from_str(&authors_str).unwrap_or_default();
+                let dependencies: Vec<ModDependency> =
+                    serde_json::from_str(&deps_str).unwrap_or_default();
+                let preset_names = preset_map.get(&hash).cloned().unwrap_or_default();
+                Ok(ModInfo {
+                    preset_count: preset_names.len(),
+                    preset_names,
+                    hash,
+                    mod_id: r.get(1)?,
+                    name: r.get(2)?,
+                    version: r.get(3)?,
+                    description: r.get(4)?,
+                    authors,
+                    loader: ModLoader::from_str_lossy(&loader_str),
+                    mc_version: r.get(7)?,
+                    license: r.get(8)?,
+                    homepage: r.get(9)?,
+                    sources: r.get(10)?,
+                    file_size: r.get::<_, i64>(11)? as u64,
+                    default_file_name: r.get(12)?,
+                    has_icon: r.get::<_, i64>(13)? != 0,
+                    dependencies,
+                    imported_at: r.get(15)?,
+                })
+            })?;
+
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn create_preset(&self, input: &CreatePresetInput) -> AppResult<PresetSummary> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput("预设名称不能为空".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let accent = if input.accent_color.trim().is_empty() {
+            "#10B981".to_string()
+        } else {
+            input.accent_color.trim().to_string()
+        };
+        let loader = if input.loader.trim().is_empty() {
+            "fabric".to_string()
+        } else {
+            input.loader.trim().to_lowercase()
+        };
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO presets (id, name, description, mc_version, loader, accent_color, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    name,
+                    input.description.trim(),
+                    input.mc_version.trim(),
+                    loader,
+                    accent,
+                    now,
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.get_preset_summary(&id)
+    }
+
+    pub fn update_preset(&self, input: &UpdatePresetInput) -> AppResult<PresetSummary> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput("预设名称不能为空".into()));
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let affected = conn.execute(
+                "UPDATE presets SET name = ?1, description = ?2, mc_version = ?3, loader = ?4, accent_color = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    name,
+                    input.description.trim(),
+                    input.mc_version.trim(),
+                    input.loader.trim().to_lowercase(),
+                    input.accent_color.trim(),
+                    now,
+                    input.id
+                ],
+            )?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!("未找到预设: {}", input.id)));
+            }
+            Ok(())
+        })?;
+        self.get_preset_summary(&input.id)
+    }
+
+    pub fn delete_preset(&self, preset_id: &str) -> AppResult<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let affected = tx.execute("DELETE FROM presets WHERE id = ?1", params![preset_id])?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!("未找到预设: {preset_id}")));
+            }
+            tx.execute(
+                "DELETE FROM settings WHERE key = 'active_preset_id' AND value = ?1",
+                params![preset_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn clone_preset(&self, source_id: &str, new_name: &str) -> AppResult<PresetSummary> {
+        let source = self.get_preset_summary(source_id)?;
+        let final_name = if new_name.trim().is_empty() {
+            format!("{} (副本)", source.name)
+        } else {
+            new_name.trim().to_string()
+        };
+        let new_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO presets (id, name, description, mc_version, loader, accent_color, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    new_id,
+                    final_name,
+                    source.description,
+                    source.mc_version,
+                    source.loader,
+                    source.accent_color,
+                    now,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO preset_mods (preset_id, mod_hash, file_name, enabled, added_at)
+                 SELECT ?1, mod_hash, file_name, enabled, ?2
+                 FROM preset_mods WHERE preset_id = ?3",
+                params![new_id, now, source_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.get_preset_summary(&new_id)
+    }
+
+    pub fn list_presets(&self) -> AppResult<Vec<PresetSummary>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.name, p.description, p.mc_version, p.loader, p.accent_color,
+                        p.created_at, p.updated_at,
+                        COUNT(pm.mod_hash) AS total_mods,
+                        COALESCE(SUM(CASE WHEN pm.enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_mods,
+                        COALESCE(SUM(m.file_size), 0) AS total_size
+                 FROM presets p
+                 LEFT JOIN preset_mods pm ON pm.preset_id = p.id
+                 LEFT JOIN mods m ON m.hash = pm.mod_hash
+                 GROUP BY p.id
+                 ORDER BY p.created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PresetSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    mc_version: r.get(3)?,
+                    loader: r.get(4)?,
+                    accent_color: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    total_mods: r.get::<_, i64>(8)? as usize,
+                    enabled_mods: r.get::<_, i64>(9)? as usize,
+                    total_size: r.get::<_, i64>(10)? as u64,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_preset_summary(&self, preset_id: &str) -> AppResult<PresetSummary> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT p.id, p.name, p.description, p.mc_version, p.loader, p.accent_color,
+                        p.created_at, p.updated_at,
+                        COUNT(pm.mod_hash) AS total_mods,
+                        COALESCE(SUM(CASE WHEN pm.enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_mods,
+                        COALESCE(SUM(m.file_size), 0) AS total_size
+                 FROM presets p
+                 LEFT JOIN preset_mods pm ON pm.preset_id = p.id
+                 LEFT JOIN mods m ON m.hash = pm.mod_hash
+                 WHERE p.id = ?1
+                 GROUP BY p.id",
+                params![preset_id],
+                |r| {
+                    Ok(PresetSummary {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        mc_version: r.get(3)?,
+                        loader: r.get(4)?,
+                        accent_color: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        total_mods: r.get::<_, i64>(8)? as usize,
+                        enabled_mods: r.get::<_, i64>(9)? as usize,
+                        total_size: r.get::<_, i64>(10)? as u64,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("未找到预设: {preset_id}")))
+        })
+    }
+
+    pub fn get_preset_mods(&self, preset_id: &str) -> AppResult<Vec<PresetModItem>> {
+        self.with_conn(|conn| {
+            let mut preset_map: HashMap<String, Vec<String>> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT pm.mod_hash, p.name
+                     FROM preset_mods pm
+                     JOIN presets p ON p.id = pm.preset_id
+                     ORDER BY p.name ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (hash, pname) = row?;
+                    preset_map.entry(hash).or_default().push(pname);
+                }
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT pm.preset_id, pm.mod_hash, pm.file_name, pm.enabled, pm.added_at,
+                        m.mod_id, m.name, m.version, m.description, m.authors_json, m.loader,
+                        m.mc_version, m.license, m.homepage, m.sources, m.file_size,
+                        m.default_file_name, m.has_icon, m.dependencies_json, m.imported_at
+                 FROM preset_mods pm
+                 JOIN mods m ON m.hash = pm.mod_hash
+                 WHERE pm.preset_id = ?1
+                 ORDER BY LOWER(m.name) ASC",
+            )?;
+
+            let rows = stmt.query_map(params![preset_id], |r| {
+                let hash: String = r.get(1)?;
+                let authors_str: String = r.get(9)?;
+                let loader_str: String = r.get(10)?;
+                let deps_str: String = r.get(18)?;
+                let authors: Vec<String> = serde_json::from_str(&authors_str).unwrap_or_default();
+                let dependencies: Vec<ModDependency> =
+                    serde_json::from_str(&deps_str).unwrap_or_default();
+                let preset_names = preset_map.get(&hash).cloned().unwrap_or_default();
+                Ok(PresetModItem {
+                    preset_id: r.get(0)?,
+                    mod_hash: hash.clone(),
+                    file_name: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    added_at: r.get(4)?,
+                    mod_info: ModInfo {
+                        preset_count: preset_names.len(),
+                        preset_names,
+                        hash,
+                        mod_id: r.get(5)?,
+                        name: r.get(6)?,
+                        version: r.get(7)?,
+                        description: r.get(8)?,
+                        authors,
+                        loader: ModLoader::from_str_lossy(&loader_str),
+                        mc_version: r.get(11)?,
+                        license: r.get(12)?,
+                        homepage: r.get(13)?,
+                        sources: r.get(14)?,
+                        file_size: r.get::<_, i64>(15)? as u64,
+                        default_file_name: r.get(16)?,
+                        has_icon: r.get::<_, i64>(17)? != 0,
+                        dependencies,
+                        imported_at: r.get(19)?,
+                    },
+                })
+            })?;
+
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn add_mod_to_preset(
+        &self,
+        preset_id: &str,
+        mod_hash: &str,
+        file_name: &str,
+        enabled: bool,
+    ) -> AppResult<bool> {
+        let now = Utc::now().to_rfc3339();
+        let clean_name = strip_disabled_suffix(file_name);
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO preset_mods (preset_id, mod_hash, file_name, enabled, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    preset_id,
+                    mod_hash,
+                    clean_name,
+                    if enabled { 1i64 } else { 0i64 },
+                    now
+                ],
+            )?;
+            if changed > 0 {
+                tx.execute(
+                    "UPDATE presets SET updated_at = ?1 WHERE id = ?2",
+                    params![now, preset_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Atomically batch-upsert mods and optionally attach them to a preset inside a single
+    /// transaction, eliminating orphan windows between `upsert_mod` and `add_mod_to_preset`.
+    /// Returns `(imported_new, reused_existing, added_to_preset)`.
+    pub fn import_prepared_mods_batch(
+        &self,
+        items: &[(&ModInfo, &str, bool, bool)],
+        target_preset_id: Option<&str>,
+    ) -> AppResult<(usize, usize, usize)> {
+        if items.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        let now = Utc::now().to_rfc3339();
+        let serialized: Vec<(String, String, String)> = items
+            .iter()
+            .map(|(info, fname, _, _)| {
+                let authors_json = serde_json::to_string(&info.authors)?;
+                let deps_json = serde_json::to_string(&info.dependencies)?;
+                let clean_name = strip_disabled_suffix(fname);
+                Ok((authors_json, deps_json, clean_name))
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut imported_new = 0usize;
+            let mut reused_existing = 0usize;
+            let mut added_to_preset = 0usize;
+
+            {
+                let mut check_stmt = tx.prepare("SELECT 1 FROM mods WHERE hash = ?1 LIMIT 1")?;
+                let mut upsert_stmt = tx.prepare(
+                    "INSERT INTO mods (
+                        hash, mod_id, name, version, description, authors_json, loader,
+                        mc_version, license, homepage, sources, file_size,
+                        default_file_name, has_icon, dependencies_json, imported_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    ON CONFLICT(hash) DO UPDATE SET
+                        mod_id = excluded.mod_id,
+                        name = excluded.name,
+                        version = excluded.version,
+                        description = excluded.description,
+                        authors_json = excluded.authors_json,
+                        loader = excluded.loader,
+                        mc_version = excluded.mc_version,
+                        license = excluded.license,
+                        homepage = excluded.homepage,
+                        sources = excluded.sources,
+                        has_icon = MAX(mods.has_icon, excluded.has_icon),
+                        dependencies_json = excluded.dependencies_json",
+                )?;
+                let mut attach_stmt = tx.prepare(
+                    "INSERT OR IGNORE INTO preset_mods (preset_id, mod_hash, file_name, enabled, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+
+                for ((info, _fname, enabled, newly_stored), (authors_json, deps_json, clean_name)) in
+                    items.iter().zip(serialized.iter())
+                {
+                    let existed_in_db = check_stmt
+                        .query_row(params![info.hash], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+
+                    upsert_stmt.execute(params![
+                        info.hash,
+                        info.mod_id,
+                        info.name,
+                        info.version,
+                        info.description,
+                        authors_json,
+                        info.loader.as_str(),
+                        info.mc_version,
+                        info.license,
+                        info.homepage,
+                        info.sources,
+                        info.file_size as i64,
+                        info.default_file_name,
+                        if info.has_icon { 1i64 } else { 0i64 },
+                        deps_json,
+                        info.imported_at,
+                    ])?;
+
+                    if *newly_stored || !existed_in_db {
+                        imported_new += 1;
+                    } else {
+                        reused_existing += 1;
+                    }
+
+                    if let Some(pid) = target_preset_id {
+                        let changed = attach_stmt.execute(params![
+                            pid,
+                            info.hash,
+                            clean_name,
+                            if *enabled { 1i64 } else { 0i64 },
+                            now
+                        ])?;
+                        if changed > 0 {
+                            added_to_preset += 1;
+                        }
+                    }
+                }
+            }
+
+            if let Some(pid) = target_preset_id {
+                if added_to_preset > 0 {
+                    tx.execute(
+                        "UPDATE presets SET updated_at = ?1 WHERE id = ?2",
+                        params![now, pid],
+                    )?;
+                }
+            }
+
+            tx.commit()?;
+            Ok((imported_new, reused_existing, added_to_preset))
+        })
+    }
+
+    pub fn add_library_mods_to_preset_batch(
+        &self,
+        preset_id: &str,
+        mod_hashes: &[String],
+    ) -> AppResult<usize> {
+        if mod_hashes.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut added = 0usize;
+            {
+                let mut lookup =
+                    tx.prepare("SELECT default_file_name FROM mods WHERE hash = ?1 LIMIT 1")?;
+                let mut insert = tx.prepare(
+                    "INSERT OR IGNORE INTO preset_mods (preset_id, mod_hash, file_name, enabled, added_at)
+                     VALUES (?1, ?2, ?3, 1, ?4)",
+                )?;
+                for h in mod_hashes {
+                    if let Some(default_name) = lookup
+                        .query_row(params![h], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        let clean_name = strip_disabled_suffix(&default_name);
+                        let changed = insert.execute(params![preset_id, h, clean_name, now])?;
+                        if changed > 0 {
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            if added > 0 {
+                tx.execute(
+                    "UPDATE presets SET updated_at = ?1 WHERE id = ?2",
+                    params![now, preset_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(added)
+        })
+    }
+
+    pub fn set_preset_mods_enabled(
+        &self,
+        preset_id: &str,
+        mod_hashes: &[String],
+        enabled: bool,
+    ) -> AppResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE preset_mods SET enabled = ?1 WHERE preset_id = ?2 AND mod_hash = ?3",
+                )?;
+                let flag = if enabled { 1i64 } else { 0i64 };
+                for h in mod_hashes {
+                    stmt.execute(params![flag, preset_id, h])?;
+                }
+            }
+            tx.execute(
+                "UPDATE presets SET updated_at = ?1 WHERE id = ?2",
+                params![now, preset_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_mods_from_preset(
+        &self,
+        preset_id: &str,
+        mod_hashes: &[String],
+    ) -> AppResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt =
+                    tx.prepare("DELETE FROM preset_mods WHERE preset_id = ?1 AND mod_hash = ?2")?;
+                for h in mod_hashes {
+                    stmt.execute(params![preset_id, h])?;
+                }
+            }
+            tx.execute(
+                "UPDATE presets SET updated_at = ?1 WHERE id = ?2",
+                params![now, preset_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn find_orphan_mod_hashes(&self) -> AppResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.hash FROM mods m
+                 LEFT JOIN preset_mods pm ON pm.mod_hash = m.hash
+                 WHERE pm.mod_hash IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn delete_mods_by_hashes(&self, hashes: &[String]) -> AppResult<usize> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut removed = 0usize;
+            {
+                let mut stmt = tx.prepare("DELETE FROM mods WHERE hash = ?1")?;
+                for h in hashes {
+                    removed += stmt.execute(params![h])?;
+                }
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
+    pub fn delete_mods_by_hashes_returning(&self, hashes: &[String]) -> AppResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut removed = Vec::new();
+            {
+                let mut stmt = tx.prepare("DELETE FROM mods WHERE hash = ?1 RETURNING hash")?;
+                for h in hashes {
+                    if let Some(deleted_hash) =
+                        stmt.query_row(params![h], |r| r.get::<_, String>(0)).optional()?
+                    {
+                        removed.push(deleted_hash);
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
+    /// Atomically delete all orphan mods (not referenced by any preset) in a single transaction
+    /// and return their hashes for subsequent CAS blob cleanup.
+    pub fn delete_orphan_mods_atomic(&self) -> AppResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut removed = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "DELETE FROM mods
+                     WHERE hash NOT IN (SELECT mod_hash FROM preset_mods)
+                     RETURNING hash",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    removed.push(row?);
+                }
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+}

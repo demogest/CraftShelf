@@ -1,0 +1,196 @@
+use crate::core::{mc_locator, storage};
+use crate::error::{AppError, AppResult};
+use crate::models::{AppConfig, DetectedMcDir, MigrateDataDirResult};
+use crate::AppState;
+use std::path::{Component, PathBuf, Prefix};
+use tauri::{AppHandle, Manager, State};
+
+#[tauri::command]
+pub fn get_config(state: State<'_, AppState>) -> AppResult<AppConfig> {
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
+pub fn set_game_mods_dir(state: State<'_, AppState>, path: String) -> AppResult<AppConfig> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("目录路径不能为空".into()));
+    }
+    let pb = PathBuf::from(trimmed);
+    if !pb.exists() {
+        std::fs::create_dir_all(&pb)?;
+    }
+    if !pb.is_dir() {
+        return Err(AppError::InvalidInput("所选路径不是有效文件夹".into()));
+    }
+    state.db.set_setting("game_mods_dir", Some(trimmed))?;
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
+pub fn set_disabled_mode(state: State<'_, AppState>, mode: String) -> AppResult<AppConfig> {
+    if mode != "omit" && mode != "rename_disabled" {
+        return Err(AppError::InvalidInput(format!("不支持的禁用策略: {mode}")));
+    }
+    state.db.set_setting("disabled_mode", Some(&mode))?;
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
+pub fn set_theme(state: State<'_, AppState>, theme: String) -> AppResult<AppConfig> {
+    if theme != "dark" && theme != "light" {
+        return Err(AppError::InvalidInput(format!("不支持的主题: {theme}")));
+    }
+    state.db.set_setting("theme", Some(&theme))?;
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
+pub fn detect_minecraft_dirs() -> AppResult<Vec<DetectedMcDir>> {
+    Ok(mc_locator::detect_minecraft_dirs())
+}
+
+fn is_unc_or_device_path(raw: &str, pb: &std::path::Path) -> bool {
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    for comp in pb.components() {
+        if let Component::Prefix(p) = comp {
+            if matches!(
+                p.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub fn open_local_path(path: String) -> AppResult<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("路径不能为空".into()));
+    }
+    let pb = PathBuf::from(trimmed);
+    if is_unc_or_device_path(trimmed, &pb) {
+        return Err(AppError::InvalidInput(
+            "出于安全考虑，不支持打开网络共享 (UNC) 或设备路径".into(),
+        ));
+    }
+
+    if !pb.exists() {
+        let leaf = pb
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let is_mc_subdir = matches!(
+            leaf.as_str(),
+            "mods" | "shaderpacks" | "resourcepacks" | "saves"
+        );
+        if is_mc_subdir && pb.parent().map(|p| p.is_dir()).unwrap_or(false) {
+            std::fs::create_dir_all(&pb)?;
+        } else {
+            return Err(AppError::NotFound(format!("目录不存在: {}", pb.display())));
+        }
+    }
+
+    if !pb.is_dir() {
+        return Err(AppError::InvalidInput(
+            "仅支持打开本地文件夹，禁止直接启动或打开文件".into(),
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&pb)
+            .spawn()
+            .map_err(|e| AppError::Other(format!("启动资源管理器失败: {e}")))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&pb)
+            .spawn()
+            .map_err(|e| AppError::Other(format!("打开访达失败: {e}")))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&pb)
+            .spawn()
+            .map_err(|e| AppError::Other(format!("打开文件管理器失败: {e}")))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_exe_dir() -> AppResult<String> {
+    let dir = storage::current_exe_dir()
+        .ok_or_else(|| AppError::Other("无法获取当前程序所在目录".into()))?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn migrate_data_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_dir: Option<String>,
+    use_portable: bool,
+) -> AppResult<MigrateDataDirResult> {
+    let default_app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("无法获取默认数据目录: {e}")))?;
+    let old_dir = state.storage.data_dir().to_path_buf();
+
+    let dest = if use_portable {
+        let exe_dir = storage::current_exe_dir()
+            .ok_or_else(|| AppError::Other("无法获取程序所在目录".into()))?;
+        exe_dir.join("CraftShelfData")
+    } else {
+        let raw = target_dir.unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("请选择目标数据目录".into()));
+        }
+        PathBuf::from(trimmed)
+    };
+
+    let db = state.db.clone();
+    let cas_lock = state.cas_lock.clone();
+
+    let (copied_files, old_dir, dest) = tauri::async_runtime::spawn_blocking(move || {
+        let _cas_guard = cas_lock
+            .read()
+            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        storage::migrate_data_directory_with_db(
+            Some(&db),
+            &old_dir,
+            &default_app_data,
+            &dest,
+            use_portable,
+        )
+        .map(|copied| (copied, old_dir, dest))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("数据目录迁移任务异常: {e}")))??;
+
+    Ok(MigrateDataDirResult {
+        old_data_dir: old_dir.to_string_lossy().to_string(),
+        new_data_dir: dest.to_string_lossy().to_string(),
+        copied_files,
+        is_portable: use_portable,
+    })
+}
+
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    app.restart();
+}

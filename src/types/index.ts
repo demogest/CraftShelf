@@ -1,0 +1,538 @@
+export type ModLoader =
+  | "fabric"
+  | "neoforge"
+  | "forge"
+  | "quilt"
+  | "forge-legacy"
+  | "unknown";
+
+export interface ModDependency {
+  modId: string;
+  versionRange: string;
+  mandatory: boolean;
+  kind: string;
+}
+
+export interface ModInfo {
+  hash: string;
+  modId: string;
+  name: string;
+  version: string;
+  description: string;
+  authors: string[];
+  loader: ModLoader;
+  mcVersion: string | null;
+  license: string | null;
+  homepage: string | null;
+  sources: string | null;
+  fileSize: number;
+  defaultFileName: string;
+  hasIcon: boolean;
+  dependencies: ModDependency[];
+  importedAt: string;
+  presetCount: number;
+  presetNames: string[];
+}
+
+export interface PresetModItem {
+  presetId: string;
+  modHash: string;
+  fileName: string;
+  enabled: boolean;
+  addedAt: string;
+  modInfo: ModInfo;
+}
+
+export interface PresetSummary {
+  id: string;
+  name: string;
+  description: string;
+  mcVersion: string;
+  loader: string;
+  accentColor: string;
+  createdAt: string;
+  updatedAt: string;
+  totalMods: number;
+  enabledMods: number;
+  totalSize: number;
+}
+
+export interface PresetIssue {
+  severity: "error" | "warning" | string;
+  kind: "duplicate_mod_id" | "loader_mismatch" | "missing_dependency" | string;
+  message: string;
+  modHashes: string[];
+}
+
+export interface PresetDetail {
+  preset: PresetSummary;
+  mods: PresetModItem[];
+  issues: PresetIssue[];
+}
+
+export interface AppConfig {
+  gameModsDir: string | null;
+  activePresetId: string | null;
+  disabledMode: "omit" | "rename_disabled" | string;
+  theme: "dark" | "light" | string;
+  dataDir: string;
+  activeGameRootId: string | null;
+  defaultJavaPath: string | null;
+  downloadMirror: "bmclapi" | "official" | string;
+  curseforgeApiKey: string | null;
+}
+
+export interface CreatePresetInput {
+  name: string;
+  description: string;
+  mcVersion: string;
+  loader: string;
+  accentColor: string;
+}
+
+export interface UpdatePresetInput extends CreatePresetInput {
+  id: string;
+}
+
+export interface SyncFileItem {
+  fileName: string;
+  modName: string;
+  modHash: string;
+  enabled: boolean;
+}
+
+export interface SyncPreview {
+  presetId: string;
+  presetName: string;
+  gameModsDir: string;
+  toAdd: SyncFileItem[];
+  toRemove: string[];
+  toKeep: string[];
+  untrackedFiles: string[];
+  isInSync: boolean;
+}
+
+export interface SyncResult {
+  presetId: string;
+  added: number;
+  removed: number;
+  kept: number;
+  protectedUntracked: number;
+  elapsedMs: number;
+}
+
+export interface ScanDirResult {
+  presetId: string | null;
+  importedNew: number;
+  reusedExisting: number;
+  totalFound: number;
+  failedFiles: string[];
+}
+
+export interface BatchImportResult {
+  importedNew: number;
+  reusedExisting: number;
+  addedToPreset: number;
+  failedFiles: string[];
+}
+
+export interface ShareManifestMod {
+  hash: string;
+  fileName: string;
+  enabled: boolean;
+  modId: string;
+  name: string;
+  version: string;
+  loader: ModLoader;
+  fileSize: number;
+}
+
+export interface ImportPreview {
+  zipPath: string;
+  name: string;
+  description: string;
+  mcVersion: string;
+  loader: string;
+  accentColor: string;
+  exportedAt: string;
+  totalMods: number;
+  enabledMods: number;
+  newToLibrary: number;
+  alreadyInLibrary: number;
+  totalSize: number;
+  mods: ShareManifestMod[];
+}
+
+export interface ImportResult {
+  preset: PresetSummary;
+  importedNew: number;
+  reusedExisting: number;
+  elapsedMs: number;
+}
+
+export interface ExportResult {
+  outputPath: string;
+  modCount: number;
+  totalBytes: number;
+  elapsedMs: number;
+}
+
+export interface DetectedMcDir {
+  label: string;
+  path: string;
+  jarCount: number;
+}
+
+export interface GcResult {
+  removedMods: number;
+  freedBytes: number;
+}
+
+export interface ProgressEvent {
+  task: string;
+  current: number;
+  total: number;
+  label: string;
+}
+
+export interface JavaRuntime {
+  path: string;
+  majorVersion: number;
+  fullVersion: string;
+  vendor: string;
+  arch: string;
+  isJdk: boolean;
+  source: string;
+  valid: boolean;
+}
+
+export interface SystemEnvSummary {
+  totalMemoryMb: number;
+  availableMemoryMb: number;
+  recommendedMinMb: number;
+  recommendedMaxMb: number;
+  cpuCores: number;
+  osArch: string;
+}
+
+export interface JavaCompatCheck {
+  requiredMajor: number;
+  recommendedMajor: number;
+  status: "ok" | "warning" | "missing" | string;
+  matchedJavaPath: string | null;
+  matchedJavaVersion: string | null;
+  message: string;
+}
+
+export interface GameRoot {
+  id: string;
+  name: string;
+  path: string;
+  launcherType: "pcl2" | "hmcl" | "official" | "prism" | "modrinth" | "custom" | string;
+  versionCount: number;
+  autoDetected: boolean;
+}
+
+export interface VersionAddon {
+  kind: "forge" | "neoforge" | "fabric" | "quilt" | "optifine" | "liteloader" | string;
+  version: string;
+  installMode: "version_json" | "mod_jar" | string;
+  fileName: string | null;
+}
+
+export interface InstalledVersion {
+  id: string;
+  rootPath: string;
+  versionDir: string;
+  modsDir: string;
+  isIsolated: boolean;
+  mcVersion: string;
+  versionType: string;
+  mainClass: string | null;
+  addons: VersionAddon[];
+  modCount: number;
+  shaderCount: number;
+  resourcepackCount: number;
+  saveCount: number;
+  totalSize: number;
+  lastModified: string | null;
+  javaCompat: JavaCompatCheck;
+}
+
+export interface RemoteMcVersion {
+  id: string;
+  versionType: string;
+  releaseTime: string;
+  url: string;
+}
+
+export interface RemoteAddonOption {
+  kind: string;
+  version: string;
+  mcVersion: string;
+  rawId: string;
+  downloadUrl: string | null;
+  recommended: boolean;
+}
+
+export interface RemoteAddonsBundle {
+  mcVersion: string;
+  fabric: RemoteAddonOption[];
+  neoforge: RemoteAddonOption[];
+  forge: RemoteAddonOption[];
+  quilt: RemoteAddonOption[];
+  optifine: RemoteAddonOption[];
+}
+
+export interface InstallVersionRequest {
+  rootPath: string;
+  versionName: string;
+  mcVersion: string;
+  loaderKind: string | null;
+  loaderVersion: string | null;
+  optifineVersion: string | null;
+  isolated: boolean;
+  createPreset: boolean;
+}
+
+export interface InstallVersionResult {
+  versionId: string;
+  versionDir: string;
+  modsDir: string;
+  createdPresetId: string | null;
+  notes: string[];
+  elapsedMs: number;
+}
+
+export interface AttachAddonRequest {
+  rootPath: string;
+  versionId: string;
+  addonKind: string;
+  addonVersion: string | null;
+  installMode: string | null;
+  localInstallerPath: string | null;
+}
+
+export interface AddonOpResult {
+  versionId: string;
+  addonKind: string;
+  message: string;
+}
+
+export interface MarketSearchRequest {
+  query: string;
+  source: "all" | "modrinth" | "curseforge";
+  projectType: "mod" | "shader" | "resourcepack";
+  mcVersion: string | null;
+  loader: string | null;
+  sortBy: "relevance" | "downloads" | "updated" | "follows";
+  page: number;
+  pageSize: number;
+}
+
+export interface MarketProject {
+  source: "modrinth" | "curseforge" | string;
+  id: string;
+  slug: string;
+  name: string;
+  summary: string;
+  author: string;
+  iconUrl: string | null;
+  downloads: number;
+  follows: number;
+  updatedAt: string;
+  categories: string[];
+  loaders: string[];
+  gameVersions: string[];
+  projectType: string;
+  pageUrl: string;
+}
+
+export interface MarketSearchResult {
+  items: MarketProject[];
+  totalHits: number;
+  expandedQuery: string | null;
+  curseforgeEnabled: boolean;
+  warnings: string[];
+}
+
+export interface MarketDependency {
+  source: string;
+  projectId: string;
+  versionId: string | null;
+  name: string;
+  iconUrl: string | null;
+  dependencyType: "required" | "optional" | "incompatible" | string;
+  alreadyInstalled: boolean;
+}
+
+export interface MarketVersionFile {
+  source: string;
+  projectId: string;
+  versionId: string;
+  name: string;
+  versionNumber: string;
+  releaseType: "release" | "beta" | "alpha" | string;
+  fileName: string;
+  downloadUrl: string | null;
+  fileSize: number;
+  sha512: string | null;
+  datePublished: string;
+  gameVersions: string[];
+  loaders: string[];
+  dependencies: MarketDependency[];
+}
+
+export interface ResolvedDependencyItem {
+  source: string;
+  projectId: string;
+  slug: string;
+  name: string;
+  iconUrl: string | null;
+  dependencyType: "required" | "optional" | string;
+  status: "installed" | "in_library" | "missing" | "unavailable" | string;
+  depth: number;
+  requiredBy: string;
+  matchedVersionId: string | null;
+  matchedVersionNumber: string | null;
+  matchedFileName: string | null;
+  matchedDownloadUrl: string | null;
+  matchedFileSize: number;
+  localModHash: string | null;
+  pageUrl: string | null;
+}
+
+export interface ResolveDependenciesRequest {
+  source: string;
+  projectId: string;
+  projectName: string;
+  versionId: string;
+  mcVersion: string | null;
+  loader: string | null;
+  targetKind: "preset" | "version" | "library";
+  targetPresetId: string | null;
+  targetModsDir: string | null;
+}
+
+export interface DependencyPlan {
+  items: ResolvedDependencyItem[];
+  totalRequired: number;
+  alreadyInstalled: number;
+  reusableFromLibrary: number;
+  toDownload: number;
+  unavailable: number;
+  downloadBytes: number;
+}
+
+export interface InstallMarketItemRequest {
+  source: string;
+  projectId: string;
+  projectType: string;
+  versionId: string;
+  fileName: string;
+  downloadUrl: string;
+  targetKind: "preset" | "version" | "library";
+  targetPresetId: string | null;
+  targetVersionDir: string | null;
+  targetModsDir: string | null;
+  autoSyncPreset: boolean;
+  installDependencies: boolean;
+  selectedDependencies: ResolvedDependencyItem[] | null;
+  mcVersion: string | null;
+  loader: string | null;
+}
+
+export interface InstallMarketItemResult {
+  installedFiles: string[];
+  dependenciesInstalled: number;
+  reusedFromLibrary: number;
+  skippedExisting: number;
+  autoDiscoveredFromJar: string[];
+  unresolvedDependencies: string[];
+  syncedToGame: boolean;
+  elapsedMs: number;
+}
+
+export interface ModUpdateItem {
+  modHash: string;
+  modName: string;
+  currentVersion: string;
+  latestVersion: string;
+  latestVersionId: string;
+  latestFileName: string;
+  downloadUrl: string;
+  fileSize: number;
+  projectId: string;
+  changelogPreview: string;
+}
+
+export interface ApplyUpdateItem {
+  oldModHash: string;
+  fileName: string;
+  downloadUrl: string;
+}
+
+export interface ApplyUpdatesResult {
+  updatedCount: number;
+  failedItems: string[];
+  elapsedMs: number;
+}
+
+export interface MigrateDataDirResult {
+  oldDataDir: string;
+  newDataDir: string;
+  copiedFiles: number;
+  isPortable: boolean;
+}
+
+export interface LaunchProfileConfig {
+  playerName: string;
+  maxMemoryMb: number;
+  minMemoryMb: number;
+  javaPath: string | null;
+  windowWidth: number;
+  windowHeight: number;
+  extraJvmArgs: string;
+}
+
+export interface LaunchGameRequest {
+  rootPath: string;
+  versionId: string;
+  playerName?: string | null;
+  maxMemoryMb?: number | null;
+  javaPath?: string | null;
+  windowWidth?: number | null;
+  windowHeight?: number | null;
+  extraJvmArgs?: string | null;
+  syncPresetId?: string | null;
+}
+
+export interface RunningGameInfo {
+  instanceId: string;
+  versionId: string;
+  rootPath: string;
+  pid: number;
+  playerName: string;
+  javaPath: string;
+  gameDir: string;
+  startedAt: string;
+}
+
+export interface GameLogEvent {
+  instanceId: string;
+  versionId: string;
+  stream: "stdout" | "stderr" | "system" | string;
+  line: string;
+}
+
+export interface GameLogEntry extends GameLogEvent {
+  seq: number;
+}
+
+export interface GameExitEvent {
+  instanceId: string;
+  versionId: string;
+  exitCode: number | null;
+  crashed: boolean;
+  message: string;
+}

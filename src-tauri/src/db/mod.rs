@@ -1,0 +1,197 @@
+pub mod queries;
+
+use crate::error::AppResult;
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn checkpoint_wal(&self) -> AppResult<()> {
+        self.with_conn(|conn| {
+            let (busy, _log, _checkpointed): (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            if busy != 0 {
+                return Err(crate::error::AppError::Other(
+                    "数据库当前正忙，无法完成 WAL 检查点同步，请稍后重试".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Create an atomic, consistent snapshot of the SQLite database at `dest` while holding
+    /// the database connection lock (uses SQLite `VACUUM INTO` to a unique temp file + swap).
+    pub fn backup_to_file(&self, dest: &Path) -> AppResult<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            "{}.{}.bak.tmp",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("craftshelf.db"),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = dest
+            .parent()
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+        let tmp_str = tmp_path.to_str().ok_or_else(|| {
+            crate::error::AppError::InvalidInput("目标数据库路径包含无效 UTF-8 字符".into())
+        })?;
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let res = self.with_conn(|conn| {
+            conn.execute("VACUUM INTO ?1", rusqlite::params![tmp_str])?;
+            Ok(())
+        });
+
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        // Remove stale WAL/SHM sidecars in destination directory before swapping in the fresh DB
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = dest.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
+
+        if dest.symlink_metadata().is_ok() {
+            let backup_old = tmp_path.with_extension("old");
+            let _ = std::fs::remove_file(&backup_old);
+            if std::fs::rename(dest, &backup_old).is_ok() {
+                match std::fs::rename(&tmp_path, dest) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup_old);
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&backup_old, dest);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                std::fs::remove_file(dest)?;
+                if let Err(e) = std::fs::rename(&tmp_path, dest) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e.into());
+                }
+            }
+        } else if let Err(e) = std::fs::rename(&tmp_path, dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
+        Ok(())
+    }
+
+    pub fn with_conn<F, T>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&mut Connection) -> AppResult<T>,
+    {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| crate::error::AppError::Other("数据库锁异常".into()))?;
+        f(&mut guard)
+    }
+
+    fn migrate(&self) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mods (
+                    hash TEXT PRIMARY KEY,
+                    mod_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    authors_json TEXT NOT NULL,
+                    loader TEXT NOT NULL,
+                    mc_version TEXT,
+                    license TEXT,
+                    homepage TEXT,
+                    sources TEXT,
+                    file_size INTEGER NOT NULL,
+                    default_file_name TEXT NOT NULL,
+                    has_icon INTEGER NOT NULL DEFAULT 0,
+                    dependencies_json TEXT NOT NULL,
+                    imported_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS presets (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    mc_version TEXT NOT NULL DEFAULT '',
+                    loader TEXT NOT NULL DEFAULT 'fabric',
+                    accent_color TEXT NOT NULL DEFAULT '#10B981',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS preset_mods (
+                    preset_id TEXT NOT NULL,
+                    mod_hash TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (preset_id, mod_hash),
+                    FOREIGN KEY (preset_id) REFERENCES presets(id) ON DELETE CASCADE,
+                    FOREIGN KEY (mod_hash) REFERENCES mods(hash) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_preset_mods_preset ON preset_mods(preset_id);
+                CREATE INDEX IF NOT EXISTS idx_preset_mods_hash ON preset_mods(mod_hash);
+                CREATE INDEX IF NOT EXISTS idx_mods_mod_id ON mods(mod_id);
+
+                CREATE TABLE IF NOT EXISTS game_roots (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    launcher_type TEXT NOT NULL DEFAULT 'custom',
+                    auto_detected INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS custom_javas (
+                    path TEXT PRIMARY KEY,
+                    added_at TEXT NOT NULL
+                );
+                ",
+            )?;
+            Ok(())
+        })
+    }
+}

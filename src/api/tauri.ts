@@ -1,0 +1,225 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import type {
+  AddonOpResult,
+  AppConfig,
+  ApplyUpdateItem,
+  ApplyUpdatesResult,
+  AttachAddonRequest,
+  BatchImportResult,
+  CreatePresetInput,
+  DependencyPlan,
+  DetectedMcDir,
+  ExportResult,
+  GameExitEvent,
+  GameLogEvent,
+  GameRoot,
+  GcResult,
+  ImportPreview,
+  ImportResult,
+  InstalledVersion,
+  InstallMarketItemRequest,
+  InstallMarketItemResult,
+  InstallVersionRequest,
+  InstallVersionResult,
+  JavaRuntime,
+  LaunchGameRequest,
+  LaunchProfileConfig,
+  MarketSearchRequest,
+  MarketSearchResult,
+  MarketVersionFile,
+  MigrateDataDirResult,
+  ModInfo,
+  ModUpdateItem,
+  PresetDetail,
+  PresetSummary,
+  ProgressEvent,
+  RemoteAddonsBundle,
+  RemoteMcVersion,
+  ResolveDependenciesRequest,
+  ResolvedDependencyItem,
+  RunningGameInfo,
+  ScanDirResult,
+  SyncPreview,
+  SyncResult,
+  SystemEnvSummary,
+  UpdatePresetInput,
+} from "../types";
+
+export const api = {
+  getConfig: () => invoke<AppConfig>("get_config"),
+  setGameModsDir: (path: string) => invoke<AppConfig>("set_game_mods_dir", { path }),
+  setDisabledMode: (mode: string) => invoke<AppConfig>("set_disabled_mode", { mode }),
+  setTheme: (theme: string) => invoke<AppConfig>("set_theme", { theme }),
+  detectMinecraftDirs: () => invoke<DetectedMcDir[]>("detect_minecraft_dirs"),
+  getExeDir: () => invoke<string>("get_exe_dir"),
+  migrateDataDir: (targetDir: string | null, usePortable: boolean) =>
+    invoke<MigrateDataDirResult>("migrate_data_dir", { targetDir, usePortable }),
+  restartApp: () => invoke<void>("restart_app"),
+
+  // Game Launcher
+  getLaunchProfile: () => invoke<LaunchProfileConfig>("get_launch_profile"),
+  saveLaunchProfile: (profile: LaunchProfileConfig) =>
+    invoke<LaunchProfileConfig>("save_launch_profile", { profile }),
+  launchGame: (req: LaunchGameRequest) => invoke<RunningGameInfo>("launch_game", { req }),
+  listRunningGames: () => invoke<RunningGameInfo[]>("list_running_games"),
+  stopRunningGame: (instanceId: string) => invoke<void>("stop_running_game", { instanceId }),
+
+  listLibraryMods: () => invoke<ModInfo[]>("list_library_mods"),
+  importJarFiles: (paths: string[], presetId: string | null) =>
+    invoke<BatchImportResult>("import_jar_files", { paths, presetId }),
+  deleteLibraryMods: (hashes: string[]) => invoke<GcResult>("delete_library_mods", { hashes }),
+  gcOrphanMods: () => invoke<GcResult>("gc_orphan_mods"),
+
+  listPresets: () => invoke<PresetSummary[]>("list_presets"),
+  getPresetDetail: (presetId: string) => invoke<PresetDetail>("get_preset_detail", { presetId }),
+  createPreset: (input: CreatePresetInput) => invoke<PresetSummary>("create_preset", { input }),
+  updatePreset: (input: UpdatePresetInput) => invoke<PresetSummary>("update_preset", { input }),
+  deletePreset: (presetId: string) => invoke<void>("delete_preset", { presetId }),
+  clonePreset: (sourceId: string, newName: string) =>
+    invoke<PresetSummary>("clone_preset", { sourceId, newName }),
+  addLibraryModsToPreset: (presetId: string, modHashes: string[]) =>
+    invoke<number>("add_library_mods_to_preset", { presetId, modHashes }),
+  setPresetModsEnabled: (presetId: string, modHashes: string[], enabled: boolean) =>
+    invoke<void>("set_preset_mods_enabled", { presetId, modHashes, enabled }),
+  removeModsFromPreset: (presetId: string, modHashes: string[]) =>
+    invoke<void>("remove_mods_from_preset", { presetId, modHashes }),
+
+  scanGameDir: (dirPath: string, createPresetName: string | null) =>
+    invoke<ScanDirResult>("scan_game_dir", { dirPath, createPresetName }),
+  previewSwitchPreset: (presetId: string) =>
+    invoke<SyncPreview>("preview_switch_preset", { presetId }),
+  applyPreset: (presetId: string) => invoke<SyncResult>("apply_preset", { presetId }),
+
+  exportPresetZip: (presetId: string, outputPath: string, includeDisabled: boolean) =>
+    invoke<ExportResult>("export_preset_zip", { presetId, outputPath, includeDisabled }),
+  previewImportZip: (zipPath: string) => invoke<ImportPreview>("preview_import_zip", { zipPath }),
+  confirmImportZip: (zipPath: string, customName: string | null) =>
+    invoke<ImportResult>("confirm_import_zip", { zipPath, customName }),
+  exportPresetText: (presetId: string, format: "markdown" | "text") =>
+    invoke<string>("export_preset_text", { presetId, format }),
+
+  // Environment & Game Discovery
+  getSystemEnv: () => invoke<SystemEnvSummary>("get_system_env"),
+  scanJavaRuntimes: () => invoke<JavaRuntime[]>("scan_java_runtimes"),
+  addCustomJava: (path: string) => invoke<JavaRuntime[]>("add_custom_java", { path }),
+  removeCustomJava: (path: string) => invoke<void>("remove_custom_java", { path }),
+  setDefaultJava: (path: string | null) => invoke<AppConfig>("set_default_java", { path }),
+  setDownloadMirror: (mirror: string) => invoke<AppConfig>("set_download_mirror", { mirror }),
+  scanGameRoots: () => invoke<GameRoot[]>("scan_game_roots"),
+  addGameRoot: (name: string, path: string) => invoke<GameRoot>("add_game_root", { name, path }),
+  removeGameRoot: (rootId: string) => invoke<void>("remove_game_root", { rootId }),
+  setActiveGameRoot: (rootId: string) => invoke<AppConfig>("set_active_game_root", { rootId }),
+
+  // Game Versions & Addons
+  listInstalledVersions: (rootPath: string) =>
+    invoke<InstalledVersion[]>("list_installed_versions", { rootPath }),
+  renameGameVersion: (rootPath: string, oldId: string, newId: string) =>
+    invoke<void>("rename_game_version", { rootPath, oldId, newId }),
+  deleteGameVersion: (rootPath: string, versionId: string) =>
+    invoke<void>("delete_game_version", { rootPath, versionId }),
+  fetchRemoteMcVersions: () => invoke<RemoteMcVersion[]>("fetch_remote_mc_versions"),
+  fetchRemoteAddons: (mcVersion: string) =>
+    invoke<RemoteAddonsBundle>("fetch_remote_addons", { mcVersion }),
+  installGameVersion: (req: InstallVersionRequest) =>
+    invoke<InstallVersionResult>("install_game_version", { req }),
+  attachVersionAddon: (req: AttachAddonRequest) =>
+    invoke<AddonOpResult>("attach_version_addon", { req }),
+  removeVersionAddon: (rootPath: string, versionId: string, addonKind: string) =>
+    invoke<AddonOpResult>("remove_version_addon", { rootPath, versionId, addonKind }),
+
+  // Marketplace (Modrinth + CurseForge) & Updates
+  setCurseforgeApiKey: (apiKey: string | null) =>
+    invoke<AppConfig>("set_curseforge_api_key", { apiKey }),
+  searchMarket: (req: MarketSearchRequest) =>
+    invoke<MarketSearchResult>("search_market", { req }),
+  getMarketProjectVersions: (params: {
+    source: string;
+    projectId: string;
+    mcVersion: string | null;
+    loader: string | null;
+    targetPresetId: string | null;
+  }) => invoke<MarketVersionFile[]>("get_market_project_versions", params),
+  installMarketItem: (req: InstallMarketItemRequest) =>
+    invoke<InstallMarketItemResult>("install_market_item", { req }),
+  checkPresetUpdates: (presetId: string) =>
+    invoke<ModUpdateItem[]>("check_preset_updates", { presetId }),
+  applyPresetUpdates: (presetId: string, items: ApplyUpdateItem[]) =>
+    invoke<ApplyUpdatesResult>("apply_preset_updates", { presetId, items }),
+  resolveMarketDependencies: (req: ResolveDependenciesRequest) =>
+    invoke<DependencyPlan>("resolve_market_dependencies", { req }),
+  resolveMissingPresetDependencies: (presetId: string) =>
+    invoke<DependencyPlan>("resolve_missing_preset_dependencies", { presetId }),
+  installResolvedDependencies: (presetId: string, items: ResolvedDependencyItem[]) =>
+    invoke<InstallMarketItemResult>("install_resolved_dependencies", { presetId, items }),
+
+  // Native dialogs & OS helpers
+  pickFolder: async (title: string): Promise<string | null> => {
+    const res = await open({ directory: true, multiple: false, title });
+    return typeof res === "string" ? res : null;
+  },
+  pickJavaExe: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      title: "选择 Java 可执行文件 (java.exe)",
+      filters: [{ name: "Java 可执行程序", extensions: ["exe"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+  pickLocalAddonJar: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      title: "选择本地 Forge / NeoForge / OptiFine 安装包 (.jar)",
+      filters: [{ name: "Java 归档安装包", extensions: ["jar"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+  pickJarFiles: async (): Promise<string[]> => {
+    const res = await open({
+      multiple: true,
+      title: "选择 Minecraft Mod (.jar) 文件",
+      filters: [{ name: "Minecraft Mod", extensions: ["jar", "disabled"] }],
+    });
+    if (!res) return [];
+    return Array.isArray(res) ? res : [res];
+  },
+  pickImportZip: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      title: "选择 CraftShelf 预设分享包 (.mcpreset.zip)",
+      filters: [{ name: "CraftShelf 预设包", extensions: ["zip"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+  pickExportZipPath: async (defaultName: string): Promise<string | null> => {
+    const safeName = defaultName.replace(/[<>:"/\\|?*]+/g, "_").trim() || "preset";
+    const res = await save({
+      title: "导出完整预设分享包",
+      defaultPath: `${safeName}.mcpreset.zip`,
+      filters: [{ name: "CraftShelf 预设分享包", extensions: ["zip"] }],
+    });
+    return res ?? null;
+  },
+  openFolderInExplorer: (path: string) => invoke<void>("open_local_path", { path }),
+  openExternalUrl: async (url: string): Promise<void> => {
+    const trimmed = url.trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`无效的链接地址：${trimmed || "(空)"}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`出于安全限制，仅允许打开 http:// 或 https:// 协议的链接（检测到 ${parsed.protocol}）`);
+    }
+    await openUrl(parsed.toString());
+  },
+  onProgress: (handler: (evt: ProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<ProgressEvent>("task-progress", (e) => handler(e.payload)),
+  onGameLog: (handler: (evt: GameLogEvent) => void): Promise<UnlistenFn> =>
+    listen<GameLogEvent>("game-log", (e) => handler(e.payload)),
+  onGameExit: (handler: (evt: GameExitEvent) => void): Promise<UnlistenFn> =>
+    listen<GameExitEvent>("game-exit", (e) => handler(e.payload)),
+};

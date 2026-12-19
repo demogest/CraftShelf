@@ -1,0 +1,1884 @@
+use super::game_launcher::maven_name_to_rel_path;
+use super::version_scanner::{safe_join_under, validate_version_id, version_dir};
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AddonOpResult, AttachAddonRequest, CreatePresetInput, InstallVersionRequest,
+    InstallVersionResult, ProgressEvent, RemoteAddonOption, RemoteAddonsBundle, RemoteMcVersion,
+};
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use zip::ZipArchive;
+
+const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
+
+fn build_client() -> AppResult<Client> {
+    let mut builder = Client::builder()
+        .user_agent("CraftShelf/0.2.0 (Minecraft Mod & Version Manager)")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120));
+    if let Some(proxy_url) = crate::core::marketplace::detect_windows_system_proxy() {
+        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::Other(format!("初始化 HTTP 客户端失败: {e}")))
+}
+
+pub fn rewrite_url_for_mirror(url: &str, mirror: &str) -> String {
+    if mirror != "bmclapi" {
+        return url.to_string();
+    }
+    let replacements = [
+        (
+            "https://meta.fabricmc.net",
+            "https://bmclapi2.bangbang93.com/fabric-meta",
+        ),
+        (
+            "https://meta.quiltmc.org",
+            "https://bmclapi2.bangbang93.com/quilt-meta",
+        ),
+        (
+            "https://maven.quiltmc.org/repository/release",
+            "https://bmclapi2.bangbang93.com/maven",
+        ),
+        ("https://piston-meta.mojang.com", BMCLAPI_BASE),
+        ("https://launchermeta.mojang.com", BMCLAPI_BASE),
+        ("https://piston-data.mojang.com", BMCLAPI_BASE),
+        ("https://launcher.mojang.com", BMCLAPI_BASE),
+        (
+            "https://libraries.minecraft.net",
+            "https://bmclapi2.bangbang93.com/maven",
+        ),
+        (
+            "https://maven.fabricmc.net",
+            "https://bmclapi2.bangbang93.com/maven",
+        ),
+        (
+            "https://maven.neoforged.net/releases",
+            "https://bmclapi2.bangbang93.com/maven",
+        ),
+        (
+            "https://maven.minecraftforge.net",
+            "https://bmclapi2.bangbang93.com/maven",
+        ),
+    ];
+    for (from, to) in replacements {
+        if let Some(rest) = url.strip_prefix(from) {
+            return format!("{to}{rest}");
+        }
+    }
+    url.to_string()
+}
+
+pub(crate) struct TempFile(pub PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) struct StagingDir(pub PathBuf);
+impl StagingDir {
+    pub(crate) fn create(parent: &Path) -> AppResult<Self> {
+        let path = safe_join_under(parent, &format!(".craftshelf-{}", Uuid::new_v4()))?;
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// SHA-1 is required for Mojang content addressing. Process fixed-size blocks to
+// avoid loading entire client archives into memory.
+fn file_sha1(path: &Path) -> AppResult<String> {
+    let mut reader = std::io::BufReader::new(File::open(path)?);
+    let mut h = [
+        0x67452301u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
+    let mut count = 0u64;
+    let mut padded = false;
+    loop {
+        let mut block = [0u8; 64];
+        let mut used = 0;
+        if !padded {
+            while used < 64 {
+                let n = reader.read(&mut block[used..])?;
+                if n == 0 {
+                    block[used] = 0x80;
+                    padded = true;
+                    break;
+                }
+                used += n;
+                count += n as u64;
+            }
+        }
+        let last = padded && used < 56;
+        if last {
+            block[56..].copy_from_slice(&count.wrapping_mul(8).to_be_bytes());
+        }
+        let mut w = [0u32; 80];
+        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, word) in w.into_iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        for (state, v) in h.iter_mut().zip([a, b, c, d, e]) {
+            *state = state.wrapping_add(v);
+        }
+        if last {
+            break;
+        }
+    }
+    Ok(h.iter().map(|v| format!("{v:08x}")).collect())
+}
+
+pub(crate) fn valid_hash(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
+    let size = meta
+        .get("size")
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| AppError::InvalidInput("下载大小无效".into()))
+        })
+        .transpose()?;
+    let sha = meta
+        .get("sha1")
+        .or_else(|| meta.get("hash"))
+        .map(|v| {
+            v.as_str()
+                .filter(|s| valid_hash(s))
+                .ok_or_else(|| AppError::InvalidInput("SHA-1 无效".into()))
+        })
+        .transpose()?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let len = fs::metadata(path)?.len();
+    if size.is_some_and(|s| s != len) || (len == 0 && size != Some(0)) {
+        return Ok(false);
+    }
+    if let Some(hash) = sha {
+        if !file_sha1(path)?.eq_ignore_ascii_case(hash) {
+            return Ok(false);
+        }
+    }
+    if meta["installer"] == true {
+        return Ok(installer_metadata(path).is_ok());
+    }
+    Ok(true)
+}
+
+/// Fast cache hit check for already-downloaded libraries/assets during repeat launches:
+/// verifies existence and exact byte length via `stat` without re-hashing hundreds of MB of disk files.
+/// Full SHA-1 + size integrity verification still runs on every fresh download.
+pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
+    let size = meta
+        .get("size")
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| AppError::InvalidInput("下载大小无效".into()))
+        })
+        .transpose()?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let len = fs::metadata(path)?.len();
+    if size.is_some_and(|s| s != len) || (len == 0 && size != Some(0)) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(crate) fn ordered_urls(official: String, bmcl: String, mirror: &str) -> Vec<String> {
+    if official == bmcl {
+        vec![official]
+    } else if mirror == "bmclapi" {
+        vec![bmcl, official]
+    } else {
+        vec![official, bmcl]
+    }
+}
+pub(crate) fn urls_for(url: &str, mirror: &str) -> Vec<String> {
+    ordered_urls(url.into(), rewrite_url_for_mirror(url, "bmclapi"), mirror)
+}
+
+pub(crate) async fn download<F: Fn(ProgressEvent)>(
+    client: &Client,
+    urls: &[String],
+    dest: &Path,
+    meta: &Value,
+    task: &str,
+    label: &str,
+    on_progress: &F,
+) -> AppResult<()> {
+    let mut errors = Vec::new();
+    for url in urls.iter().filter(|u| !u.is_empty()) {
+        match download_file_stream(client, url, dest, meta, task, label, on_progress).await {
+            Ok(()) => return Ok(()),
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+    Err(AppError::Other(format!(
+        "下载失败 {}：{}",
+        dest.display(),
+        errors.join("；")
+    )))
+}
+
+async fn download_file_stream<F>(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    meta: &Value,
+    task: &str,
+    label: &str,
+    on_progress: &F,
+) -> AppResult<()>
+where
+    F: Fn(ProgressEvent),
+{
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| AppError::Other(format!("下载失败 ({url}): {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AppError::Other(format!(
+            "下载响应异常 HTTP {} ({url})",
+            resp.status()
+        )));
+    }
+    let total = resp.content_length().unwrap_or(0) as usize;
+    let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
+    let mut file = File::create_new(&tmp.0)?;
+    let mut downloaded = 0usize;
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| AppError::Other(format!("读取下载流失败: {e}")))?;
+        file.write_all(&bytes)?;
+        downloaded += bytes.len();
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            on_progress(ProgressEvent {
+                task: task.to_string(),
+                current: downloaded / 1024,
+                total: if total > 0 {
+                    total / 1024
+                } else {
+                    (downloaded / 1024).max(1)
+                },
+                label: label.to_string(),
+            });
+            last_emit = Instant::now();
+        }
+    }
+    file.flush()?;
+    drop(file);
+    if !verified(&tmp.0, meta)? {
+        return Err(AppError::Other(format!("下载内容校验失败：{url}")));
+    }
+    fs::rename(&tmp.0, dest)?;
+    Ok(())
+}
+
+pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Value> {
+    let mut errors = vec![];
+    for url in urls {
+        let result = async {
+            client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await
+        }
+        .await;
+        match result {
+            Ok(v) => return Ok(v),
+            Err(e) => errors.push(format!("{url}：{e}")),
+        }
+    }
+    Err(AppError::Other(format!(
+        "接口请求失败：{}",
+        errors.join("；")
+    )))
+}
+
+pub async fn fetch_remote_mc_versions(mirror: &str) -> AppResult<Vec<RemoteMcVersion>> {
+    let client = build_client()?;
+    let doc = fetch_json(
+        &client,
+        &urls_for(
+            "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+            mirror,
+        ),
+    )
+    .await?;
+    if !doc["versions"].is_array() {
+        return Err(AppError::Other("版本清单格式错误".into()));
+    }
+    let mut out = Vec::new();
+    if let Some(arr) = doc.get("versions").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let version_type = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("release")
+                .to_string();
+            let release_time = item
+                .get("releaseTime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let vurl = item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(RemoteMcVersion {
+                id: id.to_string(),
+                version_type,
+                release_time,
+                url: vurl,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub async fn fetch_remote_addons(mirror: &str, mc_version: &str) -> AppResult<RemoteAddonsBundle> {
+    let client = build_client()?;
+    validate_version_id(mc_version)?;
+    let (fabric, quilt, forge, neoforge, optifine) = futures_util::try_join!(
+        fetch_options(&client, mirror, mc_version, "fabric"),
+        fetch_options(&client, mirror, mc_version, "quilt"),
+        fetch_options(&client, mirror, mc_version, "forge"),
+        fetch_options(&client, mirror, mc_version, "neoforge"),
+        fetch_options(&client, mirror, mc_version, "optifine")
+    )?;
+    Ok(RemoteAddonsBundle {
+        mc_version: mc_version.into(),
+        fabric,
+        quilt,
+        forge,
+        neoforge,
+        optifine,
+    })
+}
+
+fn loader_url(kind: &str, mc: &str) -> String {
+    if kind == "fabric" {
+        format!("https://meta.fabricmc.net/v2/versions/loader/{mc}")
+    } else {
+        format!("https://meta.quiltmc.org/v3/versions/loader/{mc}")
+    }
+}
+
+pub(crate) fn installer_urls(kind: &str, mc: &str, v: &str, mirror: &str) -> Vec<String> {
+    if kind == "neoforge" {
+        ordered_urls(format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{v}/neoforge-{v}-installer.jar"),
+            format!("{BMCLAPI_BASE}/neoforge/version/{v}/download/installer.jar"),mirror)
+    } else {
+        ordered_urls(format!("https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{v}/forge-{mc}-{v}-installer.jar"),
+            format!("{BMCLAPI_BASE}/forge/download?mcversion={mc}&version={v}&category=installer&format=jar"),mirror)
+    }
+}
+
+async fn official_loader_list(client: &Client, kind: &str, mc: &str) -> AppResult<Vec<Value>> {
+    let (base, prefix) = if kind == "forge" {
+        (
+            "https://maven.minecraftforge.net/net/minecraftforge/forge",
+            format!("{mc}-"),
+        )
+    } else {
+        let parts: Vec<_> = mc.split('.').collect();
+        if parts.first() != Some(&"1") || parts.len() < 2 || parts[1].parse::<u32>().is_err() {
+            return Ok(vec![]);
+        }
+        (
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge",
+            format!("{}.{}.", parts[1], parts.get(2).unwrap_or(&"0")),
+        )
+    };
+    let xml = async {
+        client
+            .get(format!("{base}/maven-metadata.xml"))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await
+    }
+    .await
+    .map_err(|e| AppError::Other(format!("{kind} Maven 清单请求失败：{e}")))?;
+    if !xml.contains("<versions>") || !xml.contains("</versions>") {
+        return Err(AppError::Other(format!("{kind} Maven 清单无效")));
+    }
+    let mut versions: Vec<_> = xml
+        .split("<version>")
+        .skip(1)
+        .filter_map(|v| v.split_once("</version>").map(|(s, _)| s.trim()))
+        .filter(|v| v.starts_with(&prefix))
+        .map(|v| {
+            if kind == "forge" {
+                &v[prefix.len()..]
+            } else {
+                v
+            }
+        })
+        .collect();
+    versions.sort_by_cached_key(|v| {
+        std::cmp::Reverse(
+            v.split('.')
+                .map(|s| {
+                    s.split('-')
+                        .next()
+                        .unwrap_or("")
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    Ok(versions.into_iter().map(|v| json!({"version":v})).collect())
+}
+
+async fn fetch_options(
+    client: &Client,
+    mirror: &str,
+    mc: &str,
+    kind: &str,
+) -> AppResult<Vec<RemoteAddonOption>> {
+    let bmcl = match kind {
+        "forge" => format!("{BMCLAPI_BASE}/forge/minecraft/{mc}"),
+        "neoforge" => format!("{BMCLAPI_BASE}/neoforge/list/{mc}"),
+        "optifine" => format!("{BMCLAPI_BASE}/optifine/{mc}"),
+        _ => loader_url(kind, mc),
+    };
+    let api = async {
+        let data = fetch_json(client, &urls_for(&bmcl, mirror)).await?;
+        let mut list = data
+            .as_array()
+            .cloned()
+            .ok_or_else(|| AppError::Other(format!("{kind} 接口返回格式错误")))?;
+        if kind == "forge" {
+            list.sort_by_key(|v| std::cmp::Reverse(v["build"].as_u64().unwrap_or_default()))
+        }
+        if matches!(kind, "neoforge" | "optifine") {
+            list.reverse()
+        }
+        Ok::<_, AppError>(list)
+    };
+    let items = if matches!(kind, "forge" | "neoforge") {
+        if mirror == "official" {
+            match official_loader_list(client, kind, mc).await {
+                Ok(v) => v,
+                Err(_) => api.await?,
+            }
+        } else {
+            match api.await {
+                Ok(v) => v,
+                Err(_) => official_loader_list(client, kind, mc).await?,
+            }
+        }
+    } else {
+        api.await?
+    };
+    let mut out = vec![];
+    for item in items.into_iter().take(30) {
+        let invalid = || AppError::Other(format!("{kind} 版本信息不完整"));
+        let (version, raw_id, download_url) = match kind {
+            "optifine" => {
+                let t = item["type"].as_str().ok_or_else(invalid)?;
+                let p = item["patch"].as_str().ok_or_else(invalid)?;
+                (
+                    format!("{t}_{p}"),
+                    format!("{t}/{p}"),
+                    Some(format!("{bmcl}/{t}/{p}")),
+                )
+            }
+            "forge" | "neoforge" => {
+                let v = item["version"]
+                    .as_str()
+                    .or_else(|| item["rawVersion"].as_str())
+                    .ok_or_else(invalid)?;
+                let raw = item["rawVersion"].as_str().unwrap_or(v);
+                let id = item["build"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| raw.to_owned());
+                (
+                    v.to_owned(),
+                    id,
+                    installer_urls(kind, mc, raw, mirror).into_iter().next(),
+                )
+            }
+            _ => {
+                let v = item["loader"]["version"].as_str().ok_or_else(invalid)?;
+                (v.into(), v.into(), None)
+            }
+        };
+        out.push(RemoteAddonOption {
+            kind: kind.into(),
+            version,
+            raw_id,
+            mc_version: mc.into(),
+            download_url,
+            recommended: out.is_empty() && (kind != "fabric" || item["loader"]["stable"] == true),
+        });
+    }
+    Ok(out)
+}
+
+// ============================================================
+// Pure JSON Patching Helpers (used by installer & unit tests)
+// ============================================================
+
+pub fn backup_version_json(json_path: &Path) -> AppResult<()> {
+    if !json_path.is_file() {
+        return Ok(());
+    }
+    let parent = json_path
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("缺少版本目录".into()))?;
+    let stem = json_path.file_stem().unwrap_or_default().to_string_lossy();
+    let original = safe_join_under(parent, &format!("{stem}.orig.json"))?;
+    let dest = if original.exists() {
+        safe_join_under(
+            parent,
+            &format!(
+                "{stem}.{}.{}.json.bak",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+                Uuid::new_v4()
+            ),
+        )?
+    } else {
+        original
+    };
+    let mut out = File::create_new(dest)?;
+    std::io::copy(&mut File::open(json_path)?, &mut out)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn write_version_json(path: &Path, doc: &Value) -> AppResult<()> {
+    let tmp = TempFile(path.with_file_name(format!("{}.json.tmp", Uuid::new_v4())));
+    let mut file = File::create_new(&tmp.0)?;
+    serde_json::to_writer_pretty(&mut file, doc)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp.0, path)?;
+    Ok(())
+}
+
+fn ensure_patches_array(doc: &mut Value, mc_version: &str) {
+    let Some(obj) = doc.as_object_mut() else {
+        return;
+    };
+    if !obj.get("patches").is_some_and(Value::is_array) {
+        obj.insert("patches".into(), json!([]));
+    }
+    let entry = obj
+        .entry("patches".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = entry.as_array_mut() {
+        if !arr
+            .iter()
+            .any(|p| p.get("id").and_then(|v| v.as_str()) == Some("game"))
+        {
+            arr.insert(
+                0,
+                json!({
+                    "id": "game",
+                    "version": mc_version
+                }),
+            );
+        }
+    }
+}
+
+fn upsert_patch_entry(doc: &mut Value, mc_version: &str, id: &str, version: &str) {
+    ensure_patches_array(doc, mc_version);
+    if let Some(arr) = doc.get_mut("patches").and_then(|v| v.as_array_mut()) {
+        if let Some(existing) = arr
+            .iter_mut()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id))
+        {
+            if let Some(m) = existing.as_object_mut() {
+                m.insert("version".to_string(), Value::String(version.to_string()));
+            }
+        } else {
+            arr.push(json!({
+                "id": id,
+                "version": version
+            }));
+        }
+    }
+}
+
+pub(crate) fn has_loader(base_doc: &Value, patch_id: &str) -> bool {
+    base_doc["patches"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|p| p["id"] == patch_id))
+        || base_doc["libraries"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|l| family_library(l["name"].as_str().unwrap_or(""), patch_id))
+        })
+        || (matches!(patch_id, "forge" | "neoforge")
+            && base_doc["arguments"]["game"].as_array().is_some_and(|a| {
+                a.iter().any(|arg| {
+                    arg.as_str()
+                        .is_some_and(|s| s.starts_with("--fml.") || s == "--launchTarget")
+                })
+            }))
+}
+
+pub fn merge_loader_profile_into_version(
+    base_doc: &mut Value,
+    mc_version: &str,
+    patch_id: &str,
+    patch_version: &str,
+    profile_doc: &Value,
+) {
+    if !base_doc.is_object() {
+        return;
+    }
+    if has_loader(base_doc, patch_id) {
+        remove_addon_from_version_doc(base_doc, patch_id);
+    }
+    let mut owned = json!({});
+    if let Some(main) = profile_doc["mainClass"].as_str() {
+        base_doc["mainClass"] = json!(main);
+    }
+    if let Some(new_libs) = profile_doc["libraries"].as_array() {
+        if !base_doc["libraries"].is_array() {
+            base_doc["libraries"] = json!([])
+        }
+        if let Some(libs) = base_doc["libraries"].as_array_mut() {
+            // Put overrides before vanilla entries, retaining rule-specific variants.
+            let mut added = vec![];
+            let mut merged = Vec::new();
+            for lib in new_libs {
+                if let Some(pos) = libs.iter().position(|old| old == lib) {
+                    libs.remove(pos);
+                } else {
+                    added.push(lib["name"].clone());
+                }
+                merged.push(lib.clone());
+            }
+            merged.append(libs);
+            *libs = merged;
+            owned["libraries"] = Value::Array(added);
+        }
+    }
+    for section in ["game", "jvm"] {
+        if let Some(block) = profile_doc["arguments"][section]
+            .as_array()
+            .filter(|b| !b.is_empty())
+        {
+            if !base_doc["arguments"].is_object() {
+                base_doc["arguments"] = json!({})
+            }
+            if !base_doc["arguments"][section].is_array() {
+                base_doc["arguments"][section] = json!([])
+            }
+            if let Some(target) = base_doc["arguments"][section].as_array_mut() {
+                target.extend_from_slice(block);
+                owned[section] = json!(block);
+            }
+        }
+    }
+    if let Some(args) = profile_doc["minecraftArguments"].as_str() {
+        owned["legacy"] = base_doc["minecraftArguments"].clone();
+        owned["replacement"] = json!(args);
+        base_doc["minecraftArguments"] = json!(args);
+    }
+    upsert_patch_entry(base_doc, mc_version, patch_id, patch_version);
+    if let Some(patch) = patch_mut(base_doc, patch_id) {
+        patch["craftShelf"] = owned;
+    }
+}
+
+fn patch_mut<'a>(doc: &'a mut Value, kind: &str) -> Option<&'a mut Value> {
+    doc.get_mut("patches")?
+        .as_array_mut()?
+        .iter_mut()
+        .find(|p| p["id"] == kind)
+}
+
+pub fn patch_version_doc_optifine(base_doc: &mut Value, mc_version: &str, of_version: &str) {
+    let coord = format!("optifine:OptiFine:{mc_version}_{of_version}");
+    if let Some(obj) = base_doc.as_object_mut() {
+        // Ensure libraries contains OptiFine coordinate
+        let libs = obj
+            .entry("libraries".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = libs.as_array_mut() {
+            arr.retain(|l| {
+                !l.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.to_lowercase().starts_with("optifine:optifine:"))
+                    .unwrap_or(false)
+            });
+            arr.push(json!({ "name": coord }));
+            let has_lw = arr.iter().any(|l| {
+                l.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.starts_with("net.minecraft:launchwrapper:"))
+                    .unwrap_or(false)
+            });
+            if !has_lw {
+                arr.push(json!({ "name": "net.minecraft:launchwrapper:1.12" }));
+            }
+        }
+
+        // Add --tweakClass optifine.OptiFineTweaker
+        if obj
+            .get("arguments")
+            .and_then(|a| a["game"].as_array())
+            .is_some_and(|g| !g.is_empty())
+            || !obj.contains_key("minecraftArguments")
+        {
+            if !obj.get("arguments").is_some_and(Value::is_object) {
+                obj.insert("arguments".into(), json!({}));
+            }
+            if let Some(a) = obj.get_mut("arguments") {
+                if !a["game"].is_array() {
+                    a["game"] = json!([]);
+                }
+            }
+            if let Some(game) = obj
+                .get_mut("arguments")
+                .and_then(|a| a.get_mut("game"))
+                .and_then(|g| g.as_array_mut())
+            {
+                let has_tweak = game
+                    .iter()
+                    .any(|v| v.as_str() == Some("optifine.OptiFineTweaker"));
+                if !has_tweak {
+                    game.push(Value::String("--tweakClass".to_string()));
+                    game.push(Value::String("optifine.OptiFineTweaker".to_string()));
+                }
+            }
+        } else if let Some(mc_args) = obj.get("minecraftArguments").and_then(|v| v.as_str()) {
+            if !mc_args.contains("optifine.OptiFineTweaker") {
+                obj.insert(
+                    "minecraftArguments".to_string(),
+                    Value::String(format!("{mc_args} --tweakClass optifine.OptiFineTweaker")),
+                );
+            }
+        }
+
+        // Only override mainClass if vanilla
+        let current_mc = obj.get("mainClass").and_then(|v| v.as_str()).unwrap_or("");
+        if current_mc.is_empty() || current_mc == "net.minecraft.client.main.Main" {
+            obj.insert(
+                "mainClass".to_string(),
+                Value::String("net.minecraft.launchwrapper.Launch".to_string()),
+            );
+        }
+    }
+
+    upsert_patch_entry(base_doc, mc_version, "optifine", of_version);
+}
+
+fn family_library(name: &str, kind: &str) -> bool {
+    match kind {
+        "fabric" => name.starts_with("net.fabricmc:"),
+        "quilt" => name.starts_with("org.quiltmc:"),
+        "forge" | "neoforge" => {
+            name.starts_with(if kind == "forge" {
+                "net.minecraftforge:"
+            } else {
+                "net.neoforged"
+            }) || name.starts_with("cpw.mods:")
+                || name.starts_with("net.minecraft:client:")
+        }
+        "optifine" => name.to_ascii_lowercase().starts_with("optifine:"),
+        "liteloader" => name.starts_with("com.mumfrey:liteloader:"),
+        _ => false,
+    }
+}
+
+fn needs_launchwrapper(doc: &Value) -> bool {
+    doc["patches"].as_array().is_some_and(|a| {
+        a.iter().any(|p| {
+            matches!(
+                p["id"].as_str(),
+                Some("forge" | "neoforge" | "liteloader" | "optifine")
+            ) && p["fileName"].is_null()
+        })
+    }) || doc["libraries"].as_array().is_some_and(|a| {
+        a.iter().any(|l| {
+            ["forge", "neoforge", "liteloader", "optifine"]
+                .iter()
+                .any(|k| family_library(l["name"].as_str().unwrap_or(""), k))
+        })
+    }) || doc["minecraftArguments"]
+        .as_str()
+        .is_some_and(|s| s.contains("--tweakClass"))
+        || doc["arguments"]["game"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "--tweakClass"))
+}
+
+// Compatibility for profiles installed before CraftShelf recorded full blocks.
+fn strip_loader_args(args: &mut Vec<Value>, kind: &str) {
+    let forge = matches!(kind, "forge" | "neoforge");
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str().unwrap_or("");
+        let next = args.get(i + 1).and_then(Value::as_str).unwrap_or("");
+        let tweak = key == "--tweakClass"
+            && match kind {
+                "optifine" => next == "optifine.OptiFineTweaker",
+                "liteloader" => next.ends_with("LiteLoaderTweaker"),
+                "forge" | "neoforge" => next.ends_with("FMLTweaker"),
+                _ => false,
+            };
+        let pair = forge
+            && (key.starts_with("--fml.")
+                || key == "--launchTarget"
+                || (matches!(
+                    key,
+                    "-p" | "--module-path"
+                        | "--add-opens"
+                        | "--add-exports"
+                        | "--add-modules"
+                        | "--add-reads"
+                ) && (next.contains("${library_directory}")
+                    || next.contains("cpw.mods")
+                    || next.contains("forge")
+                    || next.contains("securejarhandler")
+                    || next == "ALL-MODULE-PATH"
+                    || next.ends_with("=ALL-UNNAMED"))));
+        let single = forge
+            && [
+                "--launchTarget=",
+                "-DignoreList=",
+                "-DmergeModules=",
+                "-DlibraryDirectory=",
+                "-DlegacyClassPath=",
+                "-Dfml.",
+                "-Dforge.",
+                "-Dneoforge.",
+                "-Djava.net.preferIPv6Addresses=",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix));
+        let orphan = forge
+            && !key.starts_with('-')
+            && key.contains('/')
+            && (key.ends_with("=cpw.mods.securejarhandler")
+                || key.ends_with("=cpw.mods.bootstraplauncher")
+                || key.ends_with("=net.minecraftforge.securemodules"));
+        if tweak || pair || single || orphan {
+            let count = if tweak
+                || (pair && !key.contains('=') && !next.is_empty() && !next.starts_with('-'))
+            {
+                2
+            } else {
+                1
+            };
+            args.drain(i..i + count);
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn remove_addon_from_version_doc(doc: &mut Value, addon_kind: &str) -> bool {
+    let kind = addon_kind.trim().to_ascii_lowercase();
+    let kind = kind.as_str();
+    if !matches!(
+        kind,
+        "optifine" | "forge" | "neoforge" | "fabric" | "quilt" | "liteloader"
+    ) {
+        return false;
+    }
+    let before = doc.clone();
+    let patch = before["patches"].as_array().and_then(|a| {
+        a.iter().find(|p| {
+            p["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(kind))
+        })
+    });
+    let owned = patch.map(|p| &p["craftShelf"]).unwrap_or(&Value::Null);
+    if let Some(a) = doc.get_mut("patches").and_then(Value::as_array_mut) {
+        a.retain(|p| {
+            !p["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(kind))
+        });
+    }
+    if let Some(libs) = doc.get_mut("libraries").and_then(Value::as_array_mut) {
+        libs.retain(|l| {
+            !family_library(l["name"].as_str().unwrap_or(""), kind)
+                && !owned["libraries"]
+                    .as_array()
+                    .is_some_and(|a| l["name"].is_string() && a.contains(&l["name"]))
+        });
+    }
+    for section in ["jvm", "game"] {
+        if let Some(args) = doc
+            .get_mut("arguments")
+            .and_then(|a| a.get_mut(section))
+            .and_then(Value::as_array_mut)
+        {
+            if let Some(block) = owned[section].as_array().filter(|b| !b.is_empty()) {
+                if let Some(pos) = args
+                    .windows(block.len())
+                    .rposition(|w| w == block.as_slice())
+                {
+                    args.drain(pos..pos + block.len());
+                }
+            }
+            if section == "game" || owned.is_null() {
+                strip_loader_args(args, kind);
+            }
+        }
+    }
+    if owned["replacement"].is_string() && doc["minecraftArguments"] == owned["replacement"] {
+        if owned["legacy"].is_null() {
+            if let Some(m) = doc.as_object_mut() {
+                m.remove("minecraftArguments");
+            }
+        } else {
+            doc["minecraftArguments"] = owned["legacy"].clone();
+        }
+    }
+    if let Some(raw) = doc["minecraftArguments"].as_str() {
+        let mut args: Vec<_> = raw.split_whitespace().map(Value::from).collect();
+        let len = args.len();
+        strip_loader_args(&mut args, kind);
+        if args.len() != len {
+            doc["minecraftArguments"] = json!(args
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "));
+        }
+    }
+    let main = doc["mainClass"].as_str().unwrap_or("");
+    let reset = match kind {
+        "fabric" => main.contains("fabricmc"),
+        "quilt" => main.contains("quiltmc"),
+        "forge" | "neoforge"
+            if main.contains("modlauncher")
+                || main.contains("bootstraplauncher")
+                || main.contains("forge.") =>
+        {
+            true
+        }
+        "forge" | "neoforge" | "optifine" | "liteloader" => {
+            main == "net.minecraft.launchwrapper.Launch" && !needs_launchwrapper(doc)
+        }
+        _ => false,
+    };
+    if reset {
+        doc["mainClass"] = json!("net.minecraft.client.main.Main");
+    }
+    before != *doc
+}
+
+pub(crate) fn installer_metadata(path: &Path) -> AppResult<(Value, Value)> {
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let ip: Value = match zip.by_name("install_profile.json") {
+        Ok(file) => serde_json::from_reader(file)?,
+        Err(zip::result::ZipError::FileNotFound) => json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    let version: Value = if let Some(legacy) = ip.get("versionInfo") {
+        legacy.clone()
+    } else {
+        let file = ip["json"]
+            .as_str()
+            .unwrap_or("version.json")
+            .trim_start_matches('/');
+        serde_json::from_reader(zip.by_name(file)?)?
+    };
+    if !version.is_object() || !ip.is_object() {
+        return Err(AppError::InvalidInput("无效的加载器安装包".into()));
+    }
+    Ok((ip, version))
+}
+
+pub(crate) fn loader_version(
+    ip: &Value,
+    profile: &Value,
+    kind: &str,
+    mc: &str,
+) -> AppResult<String> {
+    let coord = if kind == "forge" {
+        "net.minecraftforge:forge:"
+    } else {
+        "net.neoforged:neoforge:"
+    };
+    let prefix = format!("{mc}-");
+    let from_coord = [ip["install"]["path"].as_str(), ip["path"].as_str()]
+        .into_iter()
+        .flatten()
+        .chain(
+            profile["libraries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["name"].as_str()),
+        )
+        .find_map(|s| s.strip_prefix(coord))
+        .and_then(|s| s.split([':', '@']).next());
+    let flag = if kind == "forge" {
+        "--fml.forgeVersion"
+    } else {
+        "--fml.neoForgeVersion"
+    };
+    let from_args = profile["arguments"]["game"].as_array().and_then(|a| {
+        a.windows(2)
+            .find_map(|w| if w[0] == flag { w[1].as_str() } else { None })
+    });
+    let from_id = [
+        profile["id"].as_str(),
+        ip["version"].as_str(),
+        ip["install"]["version"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|id| {
+        let id = id.strip_prefix(&prefix).unwrap_or(id);
+        id.strip_prefix(kind)
+            .map(|s| s.trim_start_matches('-'))
+            .or_else(|| id.starts_with(|c: char| c.is_ascii_digit()).then_some(id))
+    });
+    let raw = from_coord.or(from_args).or(from_id).unwrap_or("");
+    let v = raw.strip_prefix(&prefix).unwrap_or(raw);
+    if v == mc
+        || !v.starts_with(|c: char| c.is_ascii_digit())
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "无法识别 {kind} 安装包的真实版本号"
+        )));
+    }
+    validate_version_id(v)?;
+    Ok(v.to_owned())
+}
+
+pub(crate) fn processor_outputs(ip: &Value) -> AppResult<Vec<String>> {
+    let mut outputs = vec![];
+    let mut add = |token: &str| -> AppResult<()> {
+        let value = if let Some(key) = token.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            ip["data"][key]["client"].as_str().unwrap_or("")
+        } else {
+            token
+        };
+        if let Some(coord) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let (rel, _) = maven_name_to_rel_path(coord)
+                .ok_or_else(|| AppError::InvalidInput(format!("非法补丁坐标：{coord}")))?;
+            if rel.ends_with(".jar") && !outputs.contains(&rel) {
+                outputs.push(rel);
+            }
+        }
+        Ok(())
+    };
+    for key in ["{PATCHED}", "{MC_SRG}", "{MC_EXTRA}", "{MC_SLIM}"] {
+        add(key)?;
+    }
+    for proc in ip["processors"].as_array().into_iter().flatten() {
+        if proc["sides"]
+            .as_array()
+            .is_some_and(|a| !a.iter().any(|s| s == "client"))
+        {
+            continue;
+        }
+        if let Some(map) = proc["outputs"].as_object() {
+            for key in map.keys() {
+                add(key)?;
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+pub(crate) fn bundled_artifacts(
+    zip: &ZipArchive<File>,
+    libs: &Path,
+    ip: &Value,
+) -> AppResult<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    if let Some(file) = ip["install"]["filePath"].as_str() {
+        let coord = ip["install"]["path"].as_str().unwrap_or("");
+        let (rel, _) = maven_name_to_rel_path(coord)
+            .ok_or_else(|| AppError::InvalidInput("缺少合法的 Forge install.path".into()))?;
+        files.push((file.to_string(), safe_join_under(libs, &rel)?));
+    }
+    for name in zip.file_names() {
+        if let Some(rel) = name
+            .strip_prefix("maven/")
+            .filter(|r| !r.is_empty() && !r.ends_with('/'))
+        {
+            files.push((name.into(), safe_join_under(libs, rel)?));
+        }
+    }
+
+    Ok(files)
+}
+
+fn extract_forge_installer_into_version(
+    path: &Path,
+    root: &Path,
+    doc: &mut Value,
+    mc: &str,
+    kind: &str,
+) -> AppResult<String> {
+    let (ip, profile) = installer_metadata(path)?;
+    if [
+        ip["minecraft"].as_str(),
+        ip["install"]["minecraft"].as_str(),
+        profile["inheritsFrom"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v != mc)
+    {
+        return Err(AppError::InvalidInput(
+            "安装包与当前 Minecraft 版本不匹配".into(),
+        ));
+    }
+    super::game_launcher::validate_metadata_paths(root, &profile)?;
+    super::game_launcher::validate_metadata_paths(root, &ip)?;
+    let version = loader_version(&ip, &profile, kind, mc)?;
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let libs = safe_join_under(root, "libraries")?;
+    let files = bundled_artifacts(&zip, &libs, &ip)?;
+    let outputs = processor_outputs(&ip)?;
+    for rel in &outputs {
+        safe_join_under(&libs, rel)?;
+    }
+    for (entry, dest) in files {
+        let mut source = zip.by_name(&entry)?;
+        if let Some(p) = dest.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
+        std::io::copy(&mut source, &mut File::create_new(&tmp.0)?)?;
+        fs::rename(&tmp.0, &dest)?;
+    }
+    merge_loader_profile_into_version(doc, mc, kind, &version, &profile);
+    if let Some(p) = patch_mut(doc, kind) {
+        p["processorOutputs"] = json!(outputs);
+        p["hasPatchedOutput"] = json!(ip["data"]["PATCHED"]["client"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('[') && s.ends_with(']')));
+        p["processors"] = json!(ip["processors"].as_array().is_some_and(|a| !a.is_empty()));
+    }
+    Ok(version)
+}
+
+async fn add_loader<F: Fn(ProgressEvent)>(
+    client: &Client,
+    root: &Path,
+    doc: &mut Value,
+    mc: &str,
+    kind: &str,
+    version: &str,
+    local: Option<&Path>,
+    mirror: &str,
+    on_progress: &F,
+) -> AppResult<String> {
+    validate_version_id(mc)?;
+    if local.is_none() {
+        validate_version_id(version)?;
+    }
+    match kind {
+        "fabric" | "quilt" if local.is_none() => {
+            let url = format!("{}/{version}/profile/json", loader_url(kind, mc));
+            let profile = fetch_json(client, &urls_for(&url, mirror)).await?;
+            if !profile["mainClass"].is_string() {
+                return Err(AppError::Other(format!("{kind} 配置无效")));
+            }
+            super::game_launcher::validate_metadata_paths(root, &profile)?;
+            merge_loader_profile_into_version(doc, mc, kind, version, &profile);
+            Ok(version.into())
+        }
+        "forge" | "neoforge" => {
+            let tmp = TempFile(safe_join_under(
+                root,
+                &format!("{}.installer.jar", Uuid::new_v4()),
+            )?);
+            let path = if let Some(path) = local {
+                path
+            } else {
+                download(
+                    client,
+                    &installer_urls(kind, mc, version, mirror),
+                    &tmp.0,
+                    &json!({"installer":true}),
+                    "install-version",
+                    &format!("正在下载 {kind} {version} 安装包"),
+                    on_progress,
+                )
+                .await?;
+                &tmp.0
+            };
+            extract_forge_installer_into_version(path, root, doc, mc, kind)
+        }
+        _ => Err(AppError::InvalidInput(format!("不支持此安装方式：{kind}"))),
+    }
+}
+
+pub async fn install_new_version<F>(
+    db: &Database,
+    req: &InstallVersionRequest,
+    mirror: &str,
+    on_progress: F,
+) -> AppResult<InstallVersionResult>
+where
+    F: Fn(ProgressEvent),
+{
+    let start = Instant::now();
+    let vname = req.version_name.trim();
+    validate_version_id(&req.mc_version)?;
+    let root = PathBuf::from(req.root_path.trim());
+    let target = version_dir(&root, vname)?;
+    if target.exists() {
+        return Err(AppError::InvalidInput(format!("版本 {vname} 已存在")));
+    }
+    let kind = req
+        .loader_kind
+        .as_deref()
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    let optifine = req
+        .optifine_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if optifine.is_some() {
+        check_optifine(&kind, false)?;
+    }
+    let versions = safe_join_under(&root, "versions")?;
+    fs::create_dir_all(&versions)?;
+    let stage = StagingDir::create(&versions)?;
+    let ver_dir = &stage.0;
+
+    let client = build_client()?;
+    let mut notes = Vec::new();
+
+    // 1. Fetch manifest and locate target MC version JSON
+    on_progress(ProgressEvent {
+        task: "install-version".to_string(),
+        current: 1,
+        total: 5,
+        label: format!("正在获取 Minecraft {} 元数据...", req.mc_version),
+    });
+
+    let all_mc = fetch_remote_mc_versions(mirror).await?;
+    let mc_entry = all_mc
+        .into_iter()
+        .find(|v| v.id == req.mc_version)
+        .ok_or_else(|| AppError::NotFound(format!("未找到 Minecraft 版本 {}", req.mc_version)))?;
+
+    let mut ver_doc = fetch_json(&client, &urls_for(&mc_entry.url, mirror)).await?;
+    if !ver_doc.is_object() {
+        return Err(AppError::Other("无效的版本配置".into()));
+    }
+    super::game_launcher::validate_metadata_paths(&root, &ver_doc)?;
+    ver_doc["id"] = json!(vname);
+    ensure_patches_array(&mut ver_doc, &req.mc_version);
+    let meta = &ver_doc["downloads"]["client"];
+    let url = meta["url"]
+        .as_str()
+        .ok_or_else(|| AppError::Other("缺少客户端 JAR 下载地址".into()))?;
+    download(
+        &client,
+        &urls_for(url, mirror),
+        &safe_join_under(ver_dir, &format!("{vname}.jar"))?,
+        meta,
+        "install-version",
+        "正在下载 Minecraft 客户端核心",
+        &on_progress,
+    )
+    .await?;
+
+    if !kind.is_empty() && kind != "none" {
+        let version = req.loader_version.as_deref().unwrap_or("").trim();
+        let installed = add_loader(
+            &client,
+            &root,
+            &mut ver_doc,
+            &req.mc_version,
+            &kind,
+            version,
+            None,
+            mirror,
+            &on_progress,
+        )
+        .await?;
+        notes.push(format!("已集成 {kind} {installed}"));
+        if let Some((lk, lv, _)) =
+            super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
+        {
+            match super::game_launcher::pick_best_java(db, &req.mc_version, None, &ver_doc) {
+                Ok(java) => {
+                    on_progress(ProgressEvent {
+                        task: "install-version".into(),
+                        current: 3,
+                        total: 5,
+                        label: format!("正在初始化 {lk} {lv} 补丁运行库"),
+                    });
+                    super::game_launcher::run_forge_installer_headless(
+                        &client,
+                        &java.path,
+                        &root,
+                        &lk,
+                        &lv,
+                        &req.mc_version,
+                        mirror,
+                        Some(vname),
+                    )
+                    .await?;
+                    if super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
+                        .is_some()
+                    {
+                        return Err(AppError::Other(format!("{lk} 安装器未生成所需客户端补丁")));
+                    }
+                    notes.push(format!("已初始化 {lk} 客户端补丁"));
+                }
+                Err(AppError::InvalidInput(reason)) => {
+                    notes.push(format!("警告：{reason}。首次启动时需补齐 {lk} 补丁"))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let mods_dir = safe_join_under(if req.isolated { ver_dir } else { &root }, "mods")?;
+    fs::create_dir_all(&mods_dir)?;
+    let mut pending = None;
+    if let Some(ver) = optifine {
+        pending = install_optifine(
+            &client,
+            &root,
+            &mods_dir,
+            req.isolated,
+            &mut ver_doc,
+            &req.mc_version,
+            ver,
+            None,
+            matches!(kind.as_str(), "forge" | "neoforge"),
+            &on_progress,
+        )
+        .await?;
+        notes.push(format!("已安装 OptiFine {ver}"));
+    }
+    write_version_json(
+        &safe_join_under(ver_dir, &format!("{vname}.json"))?,
+        &ver_doc,
+    )?;
+    if target.exists() {
+        return Err(AppError::InvalidInput(format!("版本 {vname} 已存在")));
+    }
+    fs::rename(ver_dir, &target)?;
+    if let Some(mut guard) = pending {
+        guard.commit();
+    }
+    let ver_dir = target;
+    let mods_dir = if req.isolated {
+        ver_dir.join("mods")
+    } else {
+        mods_dir
+    };
+
+    // 7. Optionally create a linked CraftShelf Mod Preset and bind game_mods_dir
+    let created_preset_id = if req.create_preset {
+        let preset_loader = req
+            .loader_kind
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "none")
+            .unwrap_or("mixed")
+            .to_string();
+        let preset = db.create_preset(&CreatePresetInput {
+            name: vname.to_string(),
+            description: format!("绑定自游戏版本 {vname} (MC {})", req.mc_version),
+            mc_version: req.mc_version.clone(),
+            loader: preset_loader,
+            accent_color: "#10B981".to_string(),
+        });
+        match preset {
+            Ok(preset) => {
+                if let Err(e) = db
+                    .set_setting("game_mods_dir", Some(&mods_dir.to_string_lossy()))
+                    .and_then(|_| db.set_setting("active_preset_id", Some(&preset.id)))
+                {
+                    notes.push(format!("版本已安装，绑定预设失败：{e}"));
+                }
+                Some(preset.id)
+            }
+            Err(e) => {
+                notes.push(format!("版本已安装，创建预设失败：{e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    on_progress(ProgressEvent {
+        task: "install-version".to_string(),
+        current: 5,
+        total: 5,
+        label: format!("版本 {vname} 安装完成"),
+    });
+
+    Ok(InstallVersionResult {
+        version_id: vname.to_string(),
+        version_dir: ver_dir.to_string_lossy().to_string(),
+        mods_dir: mods_dir.to_string_lossy().to_string(),
+        created_preset_id,
+        notes,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+fn check_optifine(loader: &str, as_mod: bool) -> AppResult<()> {
+    if !as_mod && matches!(loader, "fabric" | "quilt") {
+        return Err(AppError::InvalidInput(
+            "Fabric / Quilt 不支持独立 OptiFine 补丁，请使用兼容的渲染模组。".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn split_optifine_version(ver: &str) -> AppResult<(&str, &str)> {
+    let (kind, patch) = ver
+        .split_once('/')
+        .or_else(|| ver.strip_prefix("HD_U_").map(|p| ("HD_U", p)))
+        .or_else(|| ver.split_once('_'))
+        .unwrap_or(("HD_U", ver));
+    validate_version_id(kind)?;
+    validate_version_id(patch)?;
+    Ok((kind, patch))
+}
+
+struct PendingMod(Option<PathBuf>);
+impl PendingMod {
+    fn commit(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for PendingMod {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+async fn install_optifine<F: Fn(ProgressEvent)>(
+    client: &Client,
+    root: &Path,
+    mods: &Path,
+    isolated: bool,
+    doc: &mut Value,
+    mc: &str,
+    ver: &str,
+    local: Option<&Path>,
+    as_mod: bool,
+    on_progress: &F,
+) -> AppResult<Option<PendingMod>> {
+    validate_version_id(mc)?;
+    let (kind, patch) = split_optifine_version(ver)?;
+    let version = format!("{kind}_{patch}");
+    let name = local
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .filter(|n| {
+            n.to_ascii_lowercase().starts_with("optifine")
+                && n.to_ascii_lowercase().ends_with(".jar")
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("OptiFine_{mc}_{version}.jar"));
+    validate_version_id(&name)?;
+    let dest = if as_mod {
+        let path = safe_join_under(mods, &name)?;
+        if path.exists() {
+            return Err(AppError::InvalidInput(format!(
+                "文件 {name} 已存在，无法确认归属，请先移除旧文件"
+            )));
+        }
+        path
+    } else {
+        safe_join_under(
+            root,
+            &format!("libraries/optifine/OptiFine/{mc}_{version}/OptiFine-{mc}_{version}.jar"),
+        )?
+    };
+    if let Some(p) = dest.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
+    if let Some(path) = local {
+        std::io::copy(&mut File::open(path)?, &mut File::create_new(&tmp.0)?)?;
+    } else {
+        download(
+            client,
+            &[format!("{BMCLAPI_BASE}/optifine/{mc}/{kind}/{patch}")],
+            &tmp.0,
+            &Value::Null,
+            "install-version",
+            "正在下载 OptiFine",
+            on_progress,
+        )
+        .await?;
+    }
+    ZipArchive::new(File::open(&tmp.0)?)?;
+    if as_mod {
+        let hash = file_sha1(&tmp.0)?;
+        // create_new prevents concurrent installs from claiming another version's shared file.
+        let mut out = File::create_new(&dest)?;
+        let pending = PendingMod(Some(dest));
+        let copied = std::io::copy(&mut File::open(&tmp.0)?, &mut out);
+        drop(out);
+        copied?;
+        upsert_patch_entry(doc, mc, "optifine", &version);
+        if let Some(p) = patch_mut(doc, "optifine") {
+            p["fileName"] = json!(name);
+            p["isolated"] = json!(isolated);
+            p["fileSha1"] = json!(hash);
+        }
+        Ok(Some(pending))
+    } else {
+        fs::rename(&tmp.0, dest)?;
+        patch_version_doc_optifine(doc, mc, &version);
+        Ok(None)
+    }
+}
+
+pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
+    req: &AttachAddonRequest,
+    mirror: &str,
+    on_progress: F,
+) -> AppResult<AddonOpResult> {
+    let root = PathBuf::from(req.root_path.trim());
+    let dir = version_dir(&root, &req.version_id)?;
+    let path = safe_join_under(&dir, &format!("{}.json", req.version_id))?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    if !doc.is_object() {
+        return Err(AppError::InvalidInput("无效版本配置".into()));
+    }
+    super::game_launcher::validate_metadata_paths(&root, &doc)?;
+    let info = super::version_scanner::scan_installed_versions(&root, &[], None)?
+        .into_iter()
+        .find(|v| v.id == req.version_id)
+        .ok_or_else(|| AppError::NotFound(format!("未能解析版本 {}", req.version_id)))?;
+    let mc = &info.mc_version;
+    let kind = req.addon_kind.trim().to_ascii_lowercase();
+    let local = req.local_installer_path.as_deref().map(Path::new);
+    if local.is_some_and(|p| !p.is_file()) {
+        return Err(AppError::NotFound("本地安装包不存在".into()));
+    }
+    let ver = req
+        .addon_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let client = build_client()?;
+    let mut pending = None;
+    let version = if kind == "optifine" {
+        let mode = req.install_mode.as_deref().unwrap_or("auto");
+        let as_mod = mode == "mod_jar"
+            || (mode == "auto"
+                && info
+                    .addons
+                    .iter()
+                    .any(|a| matches!(a.kind.as_str(), "forge" | "neoforge")));
+        for a in &info.addons {
+            check_optifine(&a.kind, as_mod)?;
+        }
+        if patch_mut(&mut doc, "optifine").is_some_and(|p| p["fileName"].is_string()) {
+            return Err(AppError::InvalidInput(
+                "请先卸载已有的 OptiFine 模组，以免重复加载".into(),
+            ));
+        }
+        let version = ver
+            .or_else(|| {
+                local?
+                    .file_stem()?
+                    .to_str()
+                    .map(|s| s.strip_prefix(&format!("OptiFine_{mc}_")).unwrap_or(s))
+            })
+            .ok_or_else(|| AppError::InvalidInput("请选择 OptiFine 版本".into()))?;
+        let mods = safe_join_under(if info.is_isolated { &dir } else { &root }, "mods")?;
+        if as_mod {
+            remove_addon_from_version_doc(&mut doc, "optifine");
+        }
+        pending = install_optifine(
+            &client,
+            &root,
+            &mods,
+            info.is_isolated,
+            &mut doc,
+            mc,
+            version,
+            local,
+            as_mod,
+            &on_progress,
+        )
+        .await?;
+        version.to_owned()
+    } else {
+        if info
+            .addons
+            .iter()
+            .any(|a| a.kind == "optifine" && a.install_mode == "version_json")
+        {
+            check_optifine(&kind, false)?;
+        }
+        add_loader(
+            &client,
+            &root,
+            &mut doc,
+            mc,
+            &kind,
+            ver.unwrap_or(""),
+            local,
+            mirror,
+            &on_progress,
+        )
+        .await?
+    };
+    backup_version_json(&path)?;
+    write_version_json(&path, &doc)?;
+    if let Some(mut guard) = pending {
+        guard.commit();
+    }
+    Ok(AddonOpResult {
+        version_id: req.version_id.clone(),
+        addon_kind: kind.clone(),
+        message: format!("已安装 {kind} {version}，原配置已备份"),
+    })
+}
+
+pub fn remove_addon_from_version(
+    root_path: &Path,
+    version_id: &str,
+    addon_kind: &str,
+) -> AppResult<AddonOpResult> {
+    let dir = version_dir(root_path, version_id)?;
+    let path = safe_join_under(&dir, &format!("{version_id}.json"))?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let kind = addon_kind.trim().to_ascii_lowercase();
+    let mut owned = None;
+    if kind == "optifine" {
+        if let Some(p) = patch_mut(&mut doc, "optifine") {
+            if let Some(name) = p["fileName"].as_str() {
+                validate_version_id(name)?;
+                let lower = name.to_ascii_lowercase();
+                if !lower.starts_with("optifine") || !lower.ends_with(".jar") {
+                    return Err(AppError::InvalidInput("无效的 OptiFine 文件记录".into()));
+                }
+                let isolated = p["isolated"]
+                    .as_bool()
+                    .unwrap_or_else(|| dir.join("mods").is_dir());
+                let target = safe_join_under(
+                    if isolated { &dir } else { root_path },
+                    &format!("mods/{name}"),
+                )?;
+                if target.is_file() {
+                    if let Some(hash) = p["fileSha1"].as_str() {
+                        if !file_sha1(&target)?.eq_ignore_ascii_case(hash) {
+                            return Err(AppError::InvalidInput(
+                                "OptiFine 文件已被替换，拒绝删除".into(),
+                            ));
+                        }
+                    }
+                    owned = Some(target);
+                }
+            }
+        }
+    }
+    if !remove_addon_from_version_doc(&mut doc, &kind) {
+        return Err(AppError::NotFound(format!(
+            "未找到 {kind} 安装记录，已保留 mods 中的文件"
+        )));
+    }
+    backup_version_json(&path)?;
+    if let Some(file) = owned {
+        let tmp = file.with_file_name(format!("{}.remove.tmp", Uuid::new_v4()));
+        fs::rename(&file, &tmp)?;
+        if let Err(e) = write_version_json(&path, &doc) {
+            fs::rename(tmp, file)?;
+            return Err(e);
+        }
+        fs::remove_file(tmp)?;
+    } else {
+        write_version_json(&path, &doc)?;
+    }
+    Ok(AddonOpResult {
+        version_id: version_id.into(),
+        addon_kind: kind.clone(),
+        message: format!("已从 {version_id} 移除 {kind}，原配置已备份"),
+    })
+}
+
+#[cfg(test)]
+mod installer_regressions {
+    use super::*;
+
+    #[test]
+    fn upgrade_preserves_option_value_pairs() {
+        let mut doc = json!({"arguments":{"game":["--username","Alex"],"jvm":["-Xss1M"]}});
+        for version in ["1", "2", "2"] {
+            let profile = json!({"libraries":[{"name":format!("net.neoforged:neoforge:{version}")},{"name":format!("a:helper:{version}")}],
+                "arguments":{"jvm":["--add-opens","a/b=x","--add-opens","c/d=x","--add-exports","a/b=x"],
+                    "game":["--launchTarget","client","--fml.neoForgeVersion",version]}});
+            merge_loader_profile_into_version(&mut doc, "1.21.1", "neoforge", version, &profile);
+        }
+        assert_eq!(
+            doc["arguments"]["jvm"],
+            json!([
+                "-Xss1M",
+                "--add-opens",
+                "a/b=x",
+                "--add-opens",
+                "c/d=x",
+                "--add-exports",
+                "a/b=x"
+            ])
+        );
+        assert_eq!(
+            doc["libraries"],
+            json!([{"name":"net.neoforged:neoforge:2"},{"name":"a:helper:2"}])
+        );
+        assert!(remove_addon_from_version_doc(&mut doc, "neoforge"));
+        assert_eq!(doc["arguments"]["game"], json!(["--username", "Alex"]));
+        assert_eq!(doc["arguments"]["jvm"], json!(["-Xss1M"]));
+    }
+
+    #[test]
+    fn checks_hash_size_and_utf8() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("asset");
+        fs::write(&path, b"abc")?;
+        let expected = json!({"size":3,"sha1":"a9993e364706816aba3e25717850c26c9cd0d89d"});
+        assert!(verified(&path, &expected)?);
+        fs::write(&path, b"abd")?;
+        assert!(!verified(&path, &expected)?);
+        assert!(!valid_hash(&format!("中{}", "0".repeat(37))));
+        fs::write(
+            &path,
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        )?;
+        assert_eq!(
+            file_sha1(&path)?,
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_forge_extracts_install_path() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("installer.jar");
+        let mut zip = zip::ZipWriter::new(File::create(&path)?);
+        let options = zip::write::SimpleFileOptions::default();
+        let coord = "net.minecraftforge:forge:1.12.2-14.23.5.2860";
+        zip.add_directory("maven/", options)?;
+        zip.start_file("install_profile.json", options)?;
+        serde_json::to_writer(
+            &mut zip,
+            &json!({"install":{"path":coord,"filePath":"universal.jar"},"versionInfo":{"libraries":[{"name":coord}]}}),
+        )?;
+        zip.start_file("universal.jar", options)?;
+        zip.write_all(b"legacy")?;
+        zip.finish()?;
+        let mut doc = json!({});
+        assert_eq!(
+            extract_forge_installer_into_version(&path, dir.path(), &mut doc, "1.12.2", "forge")?,
+            "14.23.5.2860"
+        );
+        assert_eq!(
+            fs::read(
+                dir.path()
+                    .join("libraries")
+                    .join(maven_name_to_rel_path(coord).unwrap().0)
+            )?,
+            b"legacy"
+        );
+        Ok(())
+    }
+    #[test]
+    fn uninstall_preserves_shared_jars_and_forge() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let version = root.path().join("versions/v");
+        let mods = root.path().join("mods");
+        fs::create_dir_all(&version)?;
+        fs::create_dir_all(&mods)?;
+        fs::write(mods.join("OptiFine_owned.jar"), b"mine")?;
+        fs::write(mods.join("OptiFine_other.jar"), b"other")?;
+        let file = version.join("v.json");
+        write_version_json(
+            &file,
+            &json!({"mainClass":"net.minecraft.launchwrapper.Launch","patches":[{"id":"forge"},{"id":"optifine","fileName":"OptiFine_owned.jar","isolated":false}]}),
+        )?;
+        remove_addon_from_version(root.path(), "v", "optifine")?;
+        assert!(!mods.join("OptiFine_owned.jar").exists());
+        assert!(mods.join("OptiFine_other.jar").exists());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(file)?)?["mainClass"],
+            "net.minecraft.launchwrapper.Launch"
+        );
+        Ok(())
+    }
+}
