@@ -462,24 +462,31 @@ pub async fn fetch_remote_java_releases(
     let client = build_metadata_client()?;
     let order = source_order_for_mirror(mirror);
 
-    let results: Vec<(usize, Result<RemoteJavaRelease, String>)> =
-        stream::iter(SUPPORTED_JAVA_SPECS.iter().enumerate())
-            .map(|(idx, spec)| {
-                let client = client.clone();
-                async move {
-                    let mut errs = Vec::new();
-                    for src in order {
-                        match resolve_from_source(&client, src, spec.major, img).await {
-                            Ok(rel) => return (idx, Ok(rel)),
-                            Err(e) => errs.push(e.to_string()),
-                        }
+    let majors: Vec<(usize, u32)> = SUPPORTED_JAVA_SPECS
+        .iter()
+        .enumerate()
+        .map(|(idx, spec)| (idx, spec.major))
+        .collect();
+    let img_owned = img.to_string();
+
+    let results: Vec<(usize, Result<RemoteJavaRelease, String>)> = stream::iter(majors)
+        .map(|(idx, major)| {
+            let client = client.clone();
+            let img_owned = img_owned.clone();
+            async move {
+                let mut errs = Vec::new();
+                for src in order {
+                    match resolve_from_source(&client, src, major, &img_owned).await {
+                        Ok(rel) => return (idx, Ok(rel)),
+                        Err(e) => errs.push(e.to_string()),
                     }
-                    (idx, Err(errs.join("；")))
                 }
-            })
-            .buffer_unordered(SUPPORTED_JAVA_SPECS.len())
-            .collect()
-            .await;
+                (idx, Err(errs.join("；")))
+            }
+        })
+        .buffer_unordered(SUPPORTED_JAVA_SPECS.len())
+        .collect()
+        .await;
 
     let mut indexed_ok: Vec<(usize, RemoteJavaRelease)> = Vec::new();
     let mut errors = Vec::new();

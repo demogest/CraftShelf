@@ -10,6 +10,7 @@ mod tests;
 use crate::core::game_launcher::RunningGameRegistry;
 use crate::core::storage::{resolve_effective_data_dir, CasStorage};
 use crate::db::Database;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::Manager;
 
@@ -19,6 +20,7 @@ pub struct AppState {
     pub running_games: Arc<RunningGameRegistry>,
     pub sync_lock: Arc<Mutex<()>>,
     pub cas_lock: Arc<RwLock<()>>,
+    pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -73,6 +75,7 @@ pub fn run() {
                 running_games: Arc::new(RunningGameRegistry::default()),
                 sync_lock,
                 cas_lock,
+                java_install_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -135,6 +138,11 @@ pub fn run() {
             commands::env::add_custom_java,
             commands::env::remove_custom_java,
             commands::env::set_default_java,
+            commands::env::set_java_install_dir,
+            commands::env::fetch_remote_java_releases,
+            commands::env::install_java_runtime,
+            commands::env::cancel_java_install,
+            commands::env::uninstall_managed_java,
             commands::env::set_download_mirror,
             commands::env::scan_game_roots,
             commands::env::add_game_root,

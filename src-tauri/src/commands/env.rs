@@ -1,9 +1,58 @@
-use crate::core::{env_detector, mc_locator};
+use crate::core::java_config::{
+    IMAGE_TYPE_JRE, MIRROR_BMCLAPI, MIRROR_OFFICIAL, SETTING_DEFAULT_JAVA_PATH,
+    SETTING_DOWNLOAD_MIRROR, SETTING_JAVA_INSTALL_DIR,
+};
+use crate::core::{env_detector, java_installer, mc_locator};
 use crate::error::{AppError, AppResult};
-use crate::models::{AppConfig, GameRoot, JavaRuntime, SystemEnvSummary};
+use crate::models::{
+    AppConfig, GameRoot, InstallJavaRequest, InstallJavaResult, JavaRuntime, RemoteJavaRelease,
+    SystemEnvSummary,
+};
 use crate::AppState;
 use std::path::PathBuf;
-use tauri::State;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
+
+struct JavaInstallSlotGuard {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl Drop for JavaInstallSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn acquire_java_install_slot(
+    slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
+) -> AppResult<(Arc<AtomicBool>, JavaInstallSlotGuard)> {
+    let mut guard = slot
+        .lock()
+        .map_err(|_| AppError::Other("Java 安装状态锁异常".into()))?;
+    if guard.is_some() {
+        return Err(AppError::InvalidInput(
+            "当前已有 Java 安装任务正在进行，请等待完成或先取消".into(),
+        ));
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    *guard = Some(flag.clone());
+    Ok((flag, JavaInstallSlotGuard { slot: slot.clone() }))
+}
+
+fn cancel_java_install_slot(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) -> AppResult<bool> {
+    let guard = slot
+        .lock()
+        .map_err(|_| AppError::Other("Java 安装状态锁异常".into()))?;
+    if let Some(flag) = guard.as_ref() {
+        flag.store(true, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
 
 #[tauri::command]
 pub fn get_system_env() -> AppResult<SystemEnvSummary> {
@@ -13,9 +62,13 @@ pub fn get_system_env() -> AppResult<SystemEnvSummary> {
 #[tauri::command]
 pub async fn scan_java_runtimes(state: State<'_, AppState>) -> AppResult<Vec<JavaRuntime>> {
     let custom = state.db.list_custom_javas()?;
-    tauri::async_runtime::spawn_blocking(move || env_detector::detect_java_runtimes(&custom))
-        .await
-        .map_err(|e| AppError::Other(format!("扫描 Java 异常: {e}")))
+    let managed = state.db.list_managed_javas()?;
+    let data_dir = state.storage.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        env_detector::detect_java_runtimes_with_managed(&custom, &managed, &data_dir)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("扫描 Java 异常: {e}")))
 }
 
 #[tauri::command]
@@ -27,7 +80,12 @@ pub fn add_custom_java(state: State<'_, AppState>, path: String) -> AppResult<Ve
     }
     state.db.add_custom_java(trimmed)?;
     let custom = state.db.list_custom_javas()?;
-    Ok(env_detector::detect_java_runtimes(&custom))
+    let managed = state.db.list_managed_javas()?;
+    Ok(env_detector::detect_java_runtimes_with_managed(
+        &custom,
+        &managed,
+        state.storage.data_dir(),
+    ))
 }
 
 #[tauri::command]
@@ -39,17 +97,117 @@ pub fn remove_custom_java(state: State<'_, AppState>, path: String) -> AppResult
 pub fn set_default_java(state: State<'_, AppState>, path: Option<String>) -> AppResult<AppConfig> {
     state
         .db
-        .set_setting("default_java_path", path.as_deref())?;
+        .set_setting(SETTING_DEFAULT_JAVA_PATH, path.as_deref())?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }
 
 #[tauri::command]
+pub fn set_java_install_dir(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> AppResult<AppConfig> {
+    let cleaned = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match cleaned {
+        Some(custom_path) => {
+            let pb = PathBuf::from(&custom_path);
+            java_installer::ensure_writable_install_root(&pb)?;
+            let default_root = java_installer::default_java_install_root(state.storage.data_dir());
+            if crate::core::storage::paths_equal(&pb, &default_root) {
+                state.db.set_setting(SETTING_JAVA_INSTALL_DIR, None)?;
+            } else {
+                state
+                    .db
+                    .set_setting(SETTING_JAVA_INSTALL_DIR, Some(&custom_path))?;
+            }
+        }
+        None => {
+            state.db.set_setting(SETTING_JAVA_INSTALL_DIR, None)?;
+        }
+    }
+
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
+pub async fn fetch_remote_java_releases(
+    state: State<'_, AppState>,
+    image_type: Option<String>,
+) -> AppResult<Vec<RemoteJavaRelease>> {
+    let mirror = state
+        .db
+        .get_setting(SETTING_DOWNLOAD_MIRROR)?
+        .unwrap_or_else(|| MIRROR_BMCLAPI.to_string());
+    let img = image_type.as_deref().unwrap_or(IMAGE_TYPE_JRE);
+    java_installer::fetch_remote_java_releases(&mirror, img).await
+}
+
+#[tauri::command]
+pub async fn install_java_runtime(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: InstallJavaRequest,
+) -> AppResult<InstallJavaResult> {
+    let (cancel_flag, _slot_guard) = acquire_java_install_slot(&state.java_install_cancel)?;
+    let mirror = state
+        .db
+        .get_setting(SETTING_DOWNLOAD_MIRROR)?
+        .unwrap_or_else(|| MIRROR_BMCLAPI.to_string());
+    java_installer::install_java_runtime(
+        &state.db,
+        state.storage.data_dir(),
+        &state.running_games,
+        &mirror,
+        &req,
+        cancel_flag,
+        |evt| {
+            let _ = app.emit("task-progress", evt);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_java_install(state: State<'_, AppState>) -> AppResult<bool> {
+    cancel_java_install_slot(&state.java_install_cancel)
+}
+
+#[tauri::command]
+pub async fn uninstall_managed_java(
+    state: State<'_, AppState>,
+    managed_id: Option<String>,
+    install_dir: String,
+) -> AppResult<Vec<JavaRuntime>> {
+    let db = state.db.clone();
+    let data_dir = state.storage.data_dir().to_path_buf();
+    let running_games = state.running_games.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        java_installer::uninstall_managed_java(
+            &db,
+            &data_dir,
+            &running_games,
+            managed_id.as_deref(),
+            &install_dir,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("卸载 Java 异常: {e}")))?
+}
+
+#[tauri::command]
 pub fn set_download_mirror(state: State<'_, AppState>, mirror: String) -> AppResult<AppConfig> {
-    if mirror != "bmclapi" && mirror != "official" {
+    if mirror != MIRROR_BMCLAPI && mirror != MIRROR_OFFICIAL {
         return Err(AppError::InvalidInput(format!("不支持的下载源: {mirror}")));
     }
-    state.db.set_setting("download_mirror", Some(&mirror))?;
+    state
+        .db
+        .set_setting(SETTING_DOWNLOAD_MIRROR, Some(&mirror))?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }
@@ -118,4 +276,25 @@ pub fn set_active_game_root(state: State<'_, AppState>, root_id: String) -> AppR
     state.db.set_setting("active_game_root_id", Some(&root_id))?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_install_slot_prevents_concurrency_and_supports_cancel() {
+        let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        assert!(!cancel_java_install_slot(&slot).unwrap());
+
+        let (flag, guard) = acquire_java_install_slot(&slot).unwrap();
+        assert!(acquire_java_install_slot(&slot).is_err());
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(cancel_java_install_slot(&slot).unwrap());
+        assert!(flag.load(Ordering::Relaxed));
+
+        drop(guard);
+        assert!(!cancel_java_install_slot(&slot).unwrap());
+        let (_flag2, _guard2) = acquire_java_install_slot(&slot).unwrap();
+    }
 }
