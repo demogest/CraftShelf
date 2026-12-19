@@ -31,7 +31,7 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 - [Project Structure](#project-structure)
 - [Local Development & Building](#local-development--building)
 - [Version Bumping & CI/CD Releases](#version-bumping--cicd-releases)
-- [Security, Privacy & Code Signing](#security-privacy--code-signing)
+- [Security & Privacy](#security--privacy)
 - [License](#license)
 
 ---
@@ -93,7 +93,7 @@ Download the latest Windows x64 release from [GitHub Releases](https://github.co
 > **System Requirements**: Windows 10 / 11 (x64) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11; available as Evergreen WebView2 Runtime for Windows 10).
 
 ### Windows SmartScreen Notice
-Until SignPath Foundation open-source code signing is formally activated for releases, Windows Defender SmartScreen may display a "Windows protected your PC" prompt on first launch. Click **More info**, verify the file source, and choose **Run anyway**. You can independently verify binary integrity against `SHA256SUMS.txt` on the release page:
+Because CraftShelf is still a small project with low visibility, SignPath Foundation declined our application for free open-source code signing. As a result, Windows executables published on GitHub Releases are currently **unsigned** (no Windows Authenticode signature), and Windows Defender SmartScreen may display a "Windows protected your PC" prompt on first launch. Click **More info**, verify the file source, and choose **Run anyway**. All official releases are built publicly from source via GitHub Actions, in-app updates remain protected by **Ed25519 signatures + SHA-256 checksums**, and you can independently verify binary integrity against `SHA256SUMS.txt` on the release page:
 
 ```powershell
 Get-FileHash .\CraftShelf_0.3.0_x64-setup.exe -Algorithm SHA256
@@ -178,7 +178,7 @@ CraftShelf/
 ├── .github/
 │   └── workflows/windows.yml          # Windows CI checks, signing hook & automated tag release pipeline
 ├── docs/
-│   ├── code-signing-policy.md         # SignPath Foundation open-source code signing & privacy policy
+│   ├── code-signing-policy.md         # Build provenance, code-signing status & privacy policy
 │   ├── configuration.md               # Layered configuration, local env & CI/CD reference
 │   └── superpowers/                   # Feature design specs & implementation plans
 ├── LICENSE                            # MIT License
@@ -290,13 +290,12 @@ Pushing a `v*` tag triggers [`.github/workflows/windows.yml`](.github/workflows/
 
 ---
 
-## Security, Privacy & Code Signing
+## Security & Privacy
 
 - **Zero Telemetry & Local-First**: CraftShelf collects no telemetry, analytics, crash reports, or usage metrics and operates no first-party backend server. All libraries, presets, and databases remain strictly on your local machine.
 - **Explicit Network Access Only**: Outbound requests are made exclusively to user-initiated or user-enabled services (Modrinth, CurseForge, Mojang/BMCLAPI, Adoptium/TUNA, optional Microsoft Auth, and GitHub Releases or your chosen update mirror).
 - **Local Credential Protection**: CurseForge API keys and Microsoft OAuth tokens are encrypted at rest via Windows DPAPI and never exposed in plaintext to the UI or committed to source control.
-- **Code Signing & Privacy Policy**: See [docs/code-signing-policy.md](docs/code-signing-policy.md) for full provenance and governance details.
-  > Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **Code Signing Status & Build Provenance**: Official Windows binaries are currently **unsigned** because SignPath Foundation declined our free open-source code signing application due to low project visibility (we may re-apply once the project grows). Every official release is built from public source on GitHub Actions and ships with `SHA256SUMS.txt` plus an Ed25519-signed `update-manifest.json` for independent verification. See [docs/code-signing-policy.md](docs/code-signing-policy.md) for full provenance and privacy details.
 
 ---
 

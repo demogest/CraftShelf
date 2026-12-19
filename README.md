@@ -31,7 +31,7 @@
 - [项目结构](#项目结构)
 - [本地开发与构建](#本地开发与构建)
 - [版本升级与 CI/CD 发布](#版本升级与-cicd-发布)
-- [安全、隐私与代码签名](#安全隐私与代码签名)
+- [安全与隐私](#安全与隐私)
 - [开源许可](#开源许可)
 
 ---
@@ -93,7 +93,7 @@
 > **系统要求**：Windows 10 / 11 (x64)，内置 WebView2 运行时（Windows 11 默认自带，Windows 10 若缺失可从微软官网安装 Evergreen WebView2 Runtime）。
 
 ### 首次运行提示（Windows SmartScreen）
-在 SignPath Foundation 开源代码签名审核通过并正式启用前，首次运行从 GitHub Releases 下载的可执行文件时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」提示。你可以点击「更多信息」核对文件来源后选择「仍要运行」，并建议通过发布页附带的 `SHA256SUMS.txt` 核验本地文件哈希：
+由于当前项目知名度与用户规模较小，SignPath Foundation 暂未批准本项目的免费开源代码签名申请，因此 GitHub Releases 发布的 Windows 可执行文件目前**未附带 Windows Authenticode 数字签名**。首次运行时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」提示。你可以点击「更多信息」核对文件来源后选择「仍要运行」——所有官方发行包均由 GitHub Actions 从公开源码自动编译生成，应用内更新仍强制执行 **Ed25519 签名 + SHA-256** 双重校验，同时建议通过发布页附带的 `SHA256SUMS.txt` 核验本地文件哈希：
 
 ```powershell
 Get-FileHash .\CraftShelf_0.3.0_x64-setup.exe -Algorithm SHA256
@@ -178,7 +178,7 @@ CraftShelf/
 ├── .github/
 │   └── workflows/windows.yml          # Windows CI 门禁、签名接入与 Tag 自动发布流水线
 ├── docs/
-│   ├── code-signing-policy.md         # SignPath Foundation 开源代码签名与零遥测隐私策略
+│   ├── code-signing-policy.md         # 构建溯源、代码签名现状与零遥测隐私策略
 │   ├── configuration.md               # 三层配置解耦、本地环境与 CI/CD 完整指南
 │   └── superpowers/                   # 特性技术规格与实施计划归档
 ├── LICENSE                            # MIT 开源许可证
@@ -290,13 +290,12 @@ pwsh -File scripts/bump-version.ps1 minor -Push
 
 ---
 
-## 安全、隐私与代码签名
+## 安全与隐私
 
 - **零遥测与本地优先**：CraftShelf 不收集任何遥测、统计、崩溃报告或广告标识，不运营任何自有后端服务器；所有模组库、预设和数据库完全保存在你的本地设备上。
 - **最小化外网连接**：仅在你主动发起搜索、安装、更新检测或开启对应功能时访问必要的第三方源（Modrinth、CurseForge、Mojang/BMCLAPI、Adoptium/TUNA、可选微软官方登录、GitHub Releases 或你配置的加速镜像）。
 - **凭证本地加密**：CurseForge API Key 与微软 OAuth 令牌均通过 Windows DPAPI 加密落盘，绝不以明文暴露给前端或写入仓库。
-- **代码签名与隐私策略**：详见 [docs/code-signing-policy.md](docs/code-signing-policy.md)。
-  > Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **代码签名现状与构建溯源**：目前因项目知名度较低，SignPath Foundation 拒绝了本项目的免费开源代码签名申请，发行包暂未进行 Windows Authenticode 签名（待后续项目成长达到门槛后再考虑重新申请）。所有正式发行产物均由 GitHub Actions 公开工作流从源码自动构建，并附带 `SHA256SUMS.txt` 与 Ed25519 签名的 `update-manifest.json` 供独立校验；详见 [docs/code-signing-policy.md](docs/code-signing-policy.md)。
 
 ---
 

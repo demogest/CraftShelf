@@ -1,12 +1,12 @@
-# CraftShelf Code Signing Policy
+# CraftShelf Build Provenance, Code Signing Status & Privacy Policy
 
-> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+> **Current Status**: Official Windows releases are currently **unsigned** (no Windows Authenticode certificate). SignPath Foundation declined CraftShelf's free open-source code signing application due to low project visibility. All releases remain publicly built from source via GitHub Actions with `SHA256SUMS.txt` and Ed25519-signed in-app update manifests (`update-manifest.json`).
 
-## 1. Attribution & License
+## 1. Project & License
 
 - **Software**: CraftShelf (`https://github.com/demogest/CraftShelf`)
 - **Open-Source License**: [MIT License](../LICENSE) (OSI-approved)
-- **Code Signing Attribution**: Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+- **Windows Authenticode Status**: Currently unsigned (SignPath Foundation application declined due to low visibility; optional CI signing steps remain disabled unless `SIGNPATH_ENABLED=true` is configured in the future).
 
 ## 2. Team Roles & Governance
 
@@ -49,6 +49,6 @@ To report a security vulnerability, signature anomaly, or policy question, pleas
 
 ## 中文摘要
 
-- **代码签名致谢**：本项目的免费开源代码签名由 [SignPath.io](https://signpath.io/) 提供，证书由 [SignPath Foundation](https://signpath.org/) 签发。
-- **构建可信来源**：所有经签名的 Windows 发行产物均由 GitHub 托管的 `windows-latest` 运行器通过 `.github/workflows/windows.yml` 从公开源码自动编译生成，并由仓库维护者（`demogest`）审核发布。
+- **代码签名现状**：因项目知名度较低，SignPath Foundation 暂未批准本项目的免费开源代码签名申请，当前 Windows 发行版暂未附带 Authenticode 数字签名（CI 签名步骤默认关闭）。
+- **构建可信来源**：所有官方 Windows 发行产物均由 GitHub 托管的 `windows-latest` 运行器通过 `.github/workflows/windows.yml` 从公开源码自动编译生成，并附带 `SHA256SUMS.txt` 与 Ed25519 签名的 `update-manifest.json`，由仓库维护者（`demogest`）审核发布。
 - **零遥测隐私承诺**：CraftShelf 不收集任何遥测、统计或隐私数据，无自建后端服务器；仅在用户主动操作或开启对应开关时访问 Modrinth、CurseForge、BMCLAPI/Mojang、Adoptium/TUNA、微软官方登录（可选）及 GitHub Releases / 更新加速镜像。
