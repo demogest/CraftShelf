@@ -15,7 +15,7 @@
     "@tauri-apps/plugin-opener": "^2.2.0",
     "canvas-confetti": "^1.9.4",
     "driver.js": "^1.14.0",
-    "lucide-react": "^0.475.0",
+    "lucide-react": "^1.93.0",
     "motion": "^15.0.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
