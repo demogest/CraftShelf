@@ -1,4 +1,4 @@
-import { Check, Library, Loader2, PackageSearch, Plus, Search, X } from "lucide-react";
+import { Check, CheckSquare, Library, Loader2, PackageSearch, Plus, Search, Square, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
@@ -48,6 +48,21 @@ export function AddFromLibraryModal({
     });
   };
 
+  const allCandidatesSelected =
+    candidates.length > 0 && candidates.every((m) => selected.has(m.hash));
+
+  const toggleSelectAllCandidates = () => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allCandidatesSelected) {
+        for (const m of candidates) next.delete(m.hash);
+      } else {
+        for (const m of candidates) next.add(m.hash);
+      }
+      return next;
+    });
+  };
+
   const handleAdd = async () => {
     setSaving(true);
     try {
@@ -91,9 +106,9 @@ export function AddFromLibraryModal({
           </Tooltip>
         </div>
 
-        {/* Search */}
-        <div className="shrink-0 px-5 py-3 border-b border-[var(--border-subtle)]">
-          <div className="relative">
+        {/* Search + Select All */}
+        <div className="shrink-0 px-5 py-3 border-b border-[var(--border-subtle)] flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
             <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -105,6 +120,16 @@ export function AddFromLibraryModal({
               className="input pl-8"
             />
           </div>
+          {candidates.length > 0 && (
+            <button
+              type="button"
+              onClick={toggleSelectAllCandidates}
+              className="btn btn-secondary shrink-0"
+            >
+              {allCandidatesSelected ? <CheckSquare className="text-[var(--accent)]" /> : <Square />}
+              {allCandidatesSelected ? "取消全选" : "全选当前"}
+            </button>
+          )}
         </div>
 
         {/* List */}
