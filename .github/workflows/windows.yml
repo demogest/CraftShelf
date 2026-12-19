@@ -40,13 +40,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -61,7 +61,7 @@ jobs:
           cargo -V
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -134,6 +134,99 @@ jobs:
           }
 
           npm run tauri -- build --ci --bundles nsis -- --locked
+
+      - name: Stage unsigned binaries for SignPath
+        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN || '' }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID || '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            throw "SIGNPATH_ENABLED is true, but secret SIGNPATH_API_TOKEN is not configured."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            throw "SIGNPATH_ENABLED is true, but SIGNPATH_ORGANIZATION_ID is not configured."
+          }
+
+          $unsignedDir = Join-Path $env:RUNNER_TEMP "unsigned-binaries"
+          if (Test-Path -LiteralPath $unsignedDir) {
+            Remove-Item -LiteralPath $unsignedDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $unsignedDir -Force | Out-Null
+
+          $exePath = "src-tauri/target/release/craftshelf.exe"
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Unsigned executable not found: $exePath"
+          }
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $unsignedDir "craftshelf.exe")
+
+          $installers = @(
+            Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -File
+          )
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 NSIS installer to stage for signing, found $($installers.Count)."
+          }
+          Copy-Item -LiteralPath $installers[0].FullName -Destination (Join-Path $unsignedDir $installers[0].Name)
+
+      - name: Upload unsigned binaries for SignPath
+        id: upload-unsigned-binaries
+        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: craftshelf-unsigned-binaries
+          path: ${{ runner.temp }}/unsigned-binaries/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Submit signing request to SignPath Foundation
+        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'craftshelf' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ runner.temp }}/signed-binaries
+
+      - name: Apply SignPath-signed binaries before packaging
+        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signedDir = Join-Path $env:RUNNER_TEMP "signed-binaries"
+          if (-not (Test-Path -LiteralPath $signedDir -PathType Container)) {
+            throw "SignPath output directory not found: $signedDir"
+          }
+
+          $signedExes = @(
+            Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter "craftshelf.exe"
+          )
+          if ($signedExes.Count -ne 1) {
+            throw "Expected exactly 1 signed craftshelf.exe in $signedDir, found $($signedExes.Count)."
+          }
+
+          $signedInstallers = @(
+            Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter "*-setup.exe"
+          )
+          if ($signedInstallers.Count -ne 1) {
+            throw "Expected exactly 1 signed *-setup.exe in $signedDir, found $($signedInstallers.Count)."
+          }
+
+          foreach ($bin in @($signedExes[0], $signedInstallers[0])) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $bin.FullName
+            if (-not $sig.SignerCertificate) {
+              throw "SignPath output binary is missing an Authenticode signature: $($bin.Name) (Status=$($sig.Status))"
+            }
+            Write-Host "Verified signature on $($bin.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+          }
+
+          Copy-Item -LiteralPath $signedExes[0].FullName -Destination "src-tauri/target/release/craftshelf.exe" -Force
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          Get-ChildItem -LiteralPath $nsisDir -Filter "*-setup.exe" -File | Remove-Item -Force
+          Copy-Item -LiteralPath $signedInstallers[0].FullName -Destination (Join-Path $nsisDir $signedInstallers[0].Name) -Force
 
       - name: Package clean portable archive, manifest & checksums
         if: env.IS_PACKAGE == 'true'
@@ -224,7 +317,7 @@ jobs:
 
       - name: Upload build artifacts
         if: env.IS_PACKAGE == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: craftshelf-windows-x64
           path: ${{ runner.temp }}/release-assets/
@@ -234,7 +327,7 @@ jobs:
 
       - name: Upload release metadata
         if: env.IS_PACKAGE == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: craftshelf-release-meta
           path: ${{ runner.temp }}/release-meta/
@@ -256,13 +349,13 @@ jobs:
 
     steps:
       - name: Download verified release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: craftshelf-windows-x64
           path: assets
 
       - name: Download release metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: craftshelf-release-meta
           path: release-meta

@@ -159,10 +159,13 @@ fn collect_embedded_provides<R: Read + std::io::Seek>(
             }
         }
     }
-    for name in archive.file_names().take(4096 - budget.scanned) {
+    for name_res in archive.file_names().take(4096 - budget.scanned) {
         budget.scanned += 1;
+        let Ok(name) = name_res else {
+            continue;
+        };
         if name.to_ascii_lowercase().starts_with("meta-inf/jarjar/") {
-            enqueue(name, None);
+            enqueue(name.as_ref(), None);
         }
     }
     for (name, artifact) in paths {

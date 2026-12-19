@@ -1703,6 +1703,18 @@ impl LegacyDigest {
     }
 }
 
+fn format_download_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 async fn download_to_temp_file<F: Fn(ProgressEvent)>(
     client: &Client,
@@ -1738,15 +1750,35 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
     let mut sha1 = expected.sha1.as_ref().map(|_| LegacyDigest::new(true));
     let mut md5 = expected.md5.as_ref().map(|_| LegacyDigest::new(false));
     let mut size = 0u64;
+    let file_name = dest
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let total_units = total.max(1).saturating_mul(100);
+    let base_units = idx.saturating_sub(1).saturating_mul(100);
+    let format_dl_label = |downloaded: u64| {
+        if total <= 1 {
+            format!(
+                "正在下载 {file_name} ({} / {})",
+                format_download_size(downloaded),
+                format_download_size(expected.size)
+            )
+        } else {
+            format!(
+                "[{idx}/{total}] 正在下载 {file_name} ({} / {})",
+                format_download_size(downloaded),
+                format_download_size(expected.size)
+            )
+        }
+    };
     progress(ProgressEvent {
         task: "market-download".into(),
-        current: idx,
-        total,
-        label: format!(
-            "正在下载 {}",
-            dest.file_name().unwrap_or_default().to_string_lossy()
-        ),
+        current: base_units,
+        total: total_units,
+        label: format_dl_label(0),
     });
+    let mut last_emit = Instant::now();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(network_error)?;
         size += bytes.len() as u64;
@@ -1758,9 +1790,29 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
             digest.update(&bytes);
         }
         file.write_all(&bytes)?;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            let file_pct = ((size.saturating_mul(100)) / expected.size).min(99) as usize;
+            progress(ProgressEvent {
+                task: "market-download".into(),
+                current: base_units + file_pct,
+                total: total_units,
+                label: format_dl_label(size),
+            });
+            last_emit = Instant::now();
+        }
     }
     file.flush()?;
     drop(file);
+    progress(ProgressEvent {
+        task: "market-download".into(),
+        current: base_units + 100,
+        total: total_units,
+        label: if total <= 1 {
+            format!("正在校验 {file_name}...")
+        } else {
+            format!("[{idx}/{total}] 正在校验 {file_name}...")
+        },
+    });
     let actual = hex::encode(sha512.finalize());
     if size == 0
         || size != expected.size

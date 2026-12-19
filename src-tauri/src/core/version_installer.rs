@@ -491,6 +491,77 @@ async fn official_loader_list(client: &Client, kind: &str, mc: &str) -> AppResul
     Ok(versions.into_iter().map(|v| json!({"version":v})).collect())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NatToken {
+    Text(String),
+    Num(u64),
+}
+
+fn natural_tokens(s: &str) -> Vec<NatToken> {
+    let mut tokens = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_digit() {
+            let mut num = 0u64;
+            while let Some(&d) = chars.peek() {
+                if let Some(digit) = d.to_digit(10) {
+                    num = num.saturating_mul(10).saturating_add(digit as u64);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(NatToken::Num(num));
+        } else if matches!(ch, '_' | '-' | '.') {
+            chars.next();
+        } else {
+            let mut text = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_digit() || matches!(c, '_' | '-' | '.') {
+                    break;
+                }
+                text.push(c.to_ascii_uppercase());
+                chars.next();
+            }
+            if !text.is_empty() {
+                tokens.push(NatToken::Text(text));
+            }
+        }
+    }
+    tokens
+}
+
+fn optifine_sort_key(item: &Value) -> (Vec<NatToken>, bool, u64) {
+    let t = item["type"].as_str().unwrap_or("");
+    let p = item["patch"].as_str().unwrap_or("");
+    let combined = if t.is_empty() {
+        p.to_string()
+    } else if p.is_empty() {
+        t.to_string()
+    } else {
+        format!("{t}_{p}")
+    };
+    if let Some((base, suffix)) = combined
+        .rsplit_once('_')
+        .filter(|(_, r)| r.get(..3).is_some_and(|pre| pre.eq_ignore_ascii_case("pre")))
+    {
+        let preview_num = suffix[3..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .fold(0u64, |acc, c| {
+                acc.saturating_mul(10)
+                    .saturating_add(c.to_digit(10).unwrap_or(0) as u64)
+            });
+        (natural_tokens(base), false, preview_num)
+    } else {
+        (natural_tokens(&combined), true, 0)
+    }
+}
+
+fn sort_optifine_items(list: &mut [Value]) {
+    list.sort_by_key(|v| std::cmp::Reverse(optifine_sort_key(v)));
+}
+
 async fn fetch_options(
     client: &Client,
     mirror: &str,
@@ -510,10 +581,11 @@ async fn fetch_options(
             .cloned()
             .ok_or_else(|| AppError::Other(format!("{kind} 接口返回格式错误")))?;
         if kind == "forge" {
-            list.sort_by_key(|v| std::cmp::Reverse(v["build"].as_u64().unwrap_or_default()))
-        }
-        if matches!(kind, "neoforge" | "optifine") {
-            list.reverse()
+            list.sort_by_key(|v| std::cmp::Reverse(v["build"].as_u64().unwrap_or_default()));
+        } else if kind == "optifine" {
+            sort_optifine_items(&mut list);
+        } else if kind == "neoforge" {
+            list.reverse();
         }
         Ok::<_, AppError>(list)
     };
@@ -1162,12 +1234,13 @@ pub(crate) fn bundled_artifacts(
             .ok_or_else(|| AppError::InvalidInput("缺少合法的 Forge install.path".into()))?;
         files.push((file.to_string(), safe_join_under(libs, &rel)?));
     }
-    for name in zip.file_names() {
+    for name_res in zip.file_names() {
+        let name = name_res?;
         if let Some(rel) = name
             .strip_prefix("maven/")
             .filter(|r| !r.is_empty() && !r.ends_with('/'))
         {
-            files.push((name.into(), safe_join_under(libs, rel)?));
+            files.push((name.to_string(), safe_join_under(libs, rel)?));
         }
     }
 
@@ -1504,6 +1577,10 @@ fn check_optifine(loader: &str, as_mod: bool) -> AppResult<()> {
 fn split_optifine_version(ver: &str) -> AppResult<(&str, &str)> {
     let (kind, patch) = ver
         .split_once('/')
+        .or_else(|| {
+            ver.rsplit_once('_')
+                .filter(|(_, right)| right.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("pre")))
+        })
         .or_else(|| ver.strip_prefix("HD_U_").map(|p| ("HD_U", p)))
         .or_else(|| ver.split_once('_'))
         .unwrap_or(("HD_U", ver));
@@ -1879,6 +1956,41 @@ mod installer_regressions {
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(file)?)?["mainClass"],
             "net.minecraft.launchwrapper.Launch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn optifine_preview_split_and_descending_sort_order() -> AppResult<()> {
+        assert_eq!(split_optifine_version("HD_U_J1_pre9")?, ("HD_U_J1", "pre9"));
+        assert_eq!(split_optifine_version("HD_U_J1")?, ("HD_U", "J1"));
+        assert_eq!(split_optifine_version("HD_U_J1/pre9")?, ("HD_U_J1", "pre9"));
+        assert_eq!(split_optifine_version("HD_U_I6")?, ("HD_U", "I6"));
+        assert_eq!(split_optifine_version("HD_U_G9_PRE32")?, ("HD_U_G9", "PRE32"));
+
+        let mut list = vec![
+            json!({"type": "HD_U_J1", "patch": "pre9"}),
+            json!({"type": "HD_U_J1", "patch": "pre10"}),
+            json!({"type": "HD_U_J1", "patch": "pre15"}),
+            json!({"type": "HD_U", "patch": "J1"}),
+            json!({"type": "HD_U", "patch": "I6"}),
+            json!({"type": "HD_U", "patch": "J2"}),
+        ];
+        sort_optifine_items(&mut list);
+        let ordered: Vec<String> = list
+            .iter()
+            .map(|v| format!("{}/{}", v["type"].as_str().unwrap(), v["patch"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "HD_U/J2",
+                "HD_U/J1",
+                "HD_U_J1/pre15",
+                "HD_U_J1/pre10",
+                "HD_U_J1/pre9",
+                "HD_U/I6",
+            ]
         );
         Ok(())
     }

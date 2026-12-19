@@ -559,7 +559,7 @@ fn extract_natives_jar(jar_path: &Path, natives_dir: &Path) -> AppResult<()> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if name.starts_with("META-INF/") || name.contains("..") {
             continue;
         }

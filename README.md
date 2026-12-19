@@ -20,8 +20,10 @@ CraftShelf/
 ├── .github/
 │   └── workflows/windows.yml     # Windows CI 门禁与 Tag 自动构建发布流水线
 ├── docs/
+│   ├── code-signing-policy.md    # SignPath Foundation 开源代码签名与隐私策略
 │   ├── configuration.md          # 配置解耦、本地环境与 CI/CD 说明
 │   └── superpowers/              # 特性设计规格与实施计划
+├── LICENSE                       # MIT 开源许可证
 ├── scripts/
 │   ├── common.ps1                     # 公共工具链探测与本地环境加载
 │   ├── dev.ps1                        # 本地开发热重载入口
@@ -81,3 +83,10 @@ Copy-Item scripts/.env.local.ps1.example scripts/.env.local.ps1
 - **编译发布版可执行文件**：`pwsh -File scripts/build.ps1`
 - **编译并生成纯净便携 ZIP**：`pwsh -File scripts/build.ps1 -Portable`
 - **生成 Windows NSIS 安装包**：`pwsh -File scripts/build.ps1 -Bundle`
+
+## 开源许可与代码签名
+
+- **开源许可证**：本项目采用 [MIT License](LICENSE) 开源发布。
+- **代码签名与隐私策略**：详见 [docs/code-signing-policy.md](docs/code-signing-policy.md)。
+  > Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **Windows SmartScreen 提示说明**：在 SignPath Foundation 开源代码签名审核通过并正式启用前，首次运行从 GitHub Releases 下载的安装包或便携版时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」未知发布者提示。你可以在展开「更多信息」确认文件来源后选择「仍要运行」，并可随时通过发布页附带的 `SHA256SUMS.txt` 与应用内 Ed25519 签名清单核验二进制完整性。

@@ -319,7 +319,9 @@ where
     let mut entry_index_by_name: HashMap<String, usize> = HashMap::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            entry_index_by_name.insert(entry.name().to_string(), i);
+            if let Ok(name) = entry.name() {
+                entry_index_by_name.insert(name.into_owned(), i);
+            }
         }
     }
 

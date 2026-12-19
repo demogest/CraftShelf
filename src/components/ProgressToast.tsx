@@ -73,6 +73,8 @@ export function ProgressToast() {
       : "bottom-14";
 
   const hasTotal = Boolean(progress && progress.total > 0);
+  const isPercentScaledTask =
+    progress?.task === "market-download" || progress?.task === "install-java";
   const pct =
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.current / progress.total) * 100))
@@ -98,8 +100,12 @@ export function ProgressToast() {
             {hasTotal && (
               <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0 tabular-nums">
                 <span className="text-[var(--accent-text)] font-semibold">{pct}%</span>
-                <span className="mx-1 opacity-50">·</span>
-                {progress.current}/{progress.total}
+                {!isPercentScaledTask && (
+                  <>
+                    <span className="mx-1 opacity-50">·</span>
+                    {progress.current}/{progress.total}
+                  </>
+                )}
               </span>
             )}
           </div>

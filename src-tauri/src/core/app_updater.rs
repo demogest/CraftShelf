@@ -621,7 +621,8 @@ pub fn extract_portable_exe_from_zip(zip_path: &Path, dest_exe_tmp: &Path) -> Ap
     let mut target_index: Option<usize> = None;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        let safe_norm = validate_zip_entry_path_safe(entry.name())?;
+        let entry_name = entry.name()?;
+        let safe_norm = validate_zip_entry_path_safe(entry_name.as_ref())?;
         if !entry.is_dir() && safe_norm.eq_ignore_ascii_case(PORTABLE_ZIP_EXE_ENTRY) {
             if target_index.is_some() {
                 return Err(AppError::InvalidInput(

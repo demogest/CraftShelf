@@ -686,15 +686,15 @@ pub fn extract_java_zip_safely(
     for i in 0..total_entries {
         check_cancelled(cancel_flag)?;
         let entry = archive.by_index(i)?;
+        let entry_name = entry.name()?;
         if let Some(mode) = entry.unix_mode() {
             if (mode & 0o170000) == 0o120000 {
                 return Err(AppError::InvalidInput(format!(
-                    "压缩包包含不受支持的符号链接：{}",
-                    entry.name()
+                    "压缩包包含不受支持的符号链接：{entry_name}"
                 )));
             }
         }
-        let parts = validate_and_split_zip_entry(entry.name())?;
+        let parts = validate_and_split_zip_entry(entry_name.as_ref())?;
         if parts.is_empty() {
             continue;
         }
@@ -714,7 +714,8 @@ pub fn extract_java_zip_safely(
     for i in 0..total_entries {
         check_cancelled(cancel_flag)?;
         let mut entry = archive.by_index(i)?;
-        let mut parts = validate_and_split_zip_entry(entry.name())?;
+        let entry_name = entry.name()?;
+        let mut parts = validate_and_split_zip_entry(entry_name.as_ref())?;
         if strip_top && !parts.is_empty() {
             parts.remove(0);
         }

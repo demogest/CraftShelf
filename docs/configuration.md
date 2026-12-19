@@ -71,6 +71,11 @@ pwsh -File scripts/build.ps1 -Bundle -Bundles nsis
 | `CRAFTSHELF_UPDATER_REPO` | Variable | 否 | 可选覆盖自动更新监听的 GitHub 仓库（格式 `owner/repo`，默认 `demogest/CraftShelf`） |
 | `CRAFTSHELF_MS_CLIENT_ID` | Secret 或 Variable | 否 | 已通过 Mojang 审批的 Azure 应用 Client ID（标准 UUID）。留空时自动降级为离线构建；若填写了非空但格式非法的字符串，CI 会立即阻断报错 |
 | `CRAFTSHELF_MS_AUTH_ENABLED` | Variable | 否 | 设为 `true` 开启微软正版登录（当 `CRAFTSHELF_MS_CLIENT_ID` 为空时工作流会自动强制回落为 `false`） |
+| `SIGNPATH_ENABLED` | Variable | 否 | 设为 `true` 启用 SignPath Foundation Windows Authenticode 代码签名（默认未启用，跳过签名步骤不影响构建） |
+| `SIGNPATH_API_TOKEN` | Secret | 启用 SignPath 时必填 | SignPath CI User API Token（仅在 `SIGNPATH_ENABLED=true` 时使用） |
+| `SIGNPATH_ORGANIZATION_ID` | Variable 或 Secret | 启用 SignPath 时必填 | SignPath Foundation 组织 ID（UUID） |
+| `SIGNPATH_PROJECT_SLUG` | Variable | 否 | SignPath 项目 Slug（默认 `craftshelf`） |
+| `SIGNPATH_SIGNING_POLICY_SLUG` | Variable | 否 | SignPath 签名策略 Slug（默认 `release-signing`） |
 
 ## 5. 应用内自动更新密钥与发布脚本
 
@@ -120,3 +125,28 @@ CraftShelf 自动更新使用**单文件原子签名清单 `update-manifest.json
      --out tmp/update-manifest.json
    ```
    - 脚本会计算两个发行产物的真实字节大小与 SHA-256，序列化 `payload` 并使用 Ed25519 私钥签名生成 `{ schemaVersion: 1, payload, signature }` 原子信封，同时立即使用派生公钥（及可选 `CRAFTSHELF_UPDATER_PUBLIC_KEY`）执行自验签。
+
+## 6. SignPath Foundation 免费开源代码签名配置
+
+CraftShelf 已在仓库文档与 `.github/workflows/windows.yml` 中预置 **SignPath Foundation** 免费开源代码签名接入（默认通过 `SIGNPATH_ENABLED` 变量门控关闭，待申请获批后一键开启即可）。
+
+### 申请前准备清单（提交至 `https://signpath.org/`）
+
+1. **开源许可证**：仓库根目录已包含 OSI 认证的 [MIT License](../LICENSE)，且 `package.json` 与 `src-tauri/Cargo.toml` 均声明为 `MIT`。
+2. **代码签名与隐私策略**：仓库已提供 [docs/code-signing-policy.md](code-signing-policy.md)，包含必需致谢（`Free code signing provided by SignPath.io, certificate by SignPath Foundation`）、维护者角色划分、GitHub Actions 独占构建来源说明及零遥测隐私政策。
+3. **README 致谢链接**：`README.md` 的「开源许可与代码签名」章节已指向 `LICENSE` 与 `docs/code-signing-policy.md` 并附带 SignPath Foundation 致谢。
+4. **公开 CI 构建流水线**：`.github/workflows/windows.yml` 仅在 GitHub 托管的 `windows-latest` 运行器上编译并产出待签名二进制。
+
+### 获批后启用步骤（GitHub Actions）
+
+1. 在 SignPath 控制台配置：
+   - **GitHub Actions Connector**：关联 `demogest/CraftShelf` 仓库及 `.github/workflows/windows.yml`。
+   - **Project**：创建项目（默认 Slug：`craftshelf`）。
+   - **Artifact Configuration**：配置为接收 ZIP 归档（`craftshelf-unsigned-binaries`），对其中的 `craftshelf.exe` 与 `*-setup.exe` 执行 Windows Authenticode 签名并输出已签名归档。
+   - **Signing Policy**：创建策略（默认 Slug：`release-signing`）及对应的 CI User 并生成 API Token。
+2. 在 GitHub 仓库 `Settings → Secrets and variables → Actions` 配置：
+   - Secret `SIGNPATH_API_TOKEN`：填入 SignPath CI User API Token。
+   - Variable（或 Secret）`SIGNPATH_ORGANIZATION_ID`：填入 SignPath 组织 ID。
+   - （可选）Variable `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_SIGNING_POLICY_SLUG`：若与默认值 `craftshelf` / `release-signing` 不同则按需覆盖。
+   - Variable `SIGNPATH_ENABLED`：设为 `true` 开启签名流水线。
+3. 开启后，CI 会在 `Build Windows NSIS installer` 之后自动上传待签名二进制、提交 SignPath 签名、校验 Authenticode 签名并覆盖回目标路径，随后打包便携版 ZIP、生成已签名产物的 `update-manifest.json`（SHA-256 与文件大小自动同步）及 `SHA256SUMS.txt`。
