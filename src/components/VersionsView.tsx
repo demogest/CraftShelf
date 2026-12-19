@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/tauri";
+import { resolveInstallableJavaMajor } from "../config/java";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, VersionAddon } from "../types";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
@@ -603,16 +604,19 @@ export function VersionsView() {
                           <Cpu className="w-3 h-3 shrink-0 opacity-75" />
                           <span className="truncate">{ver.javaCompat.message}</span>
                         </div>
-                        {ver.javaCompat.status !== "ok" && (
-                          <button
-                            type="button"
-                            onClick={() => openInstallJavaModal(ver.javaCompat.recommendedMajor)}
-                            className="shrink-0 h-5 px-2 rounded-md text-[10px] font-semibold bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-strong)] inline-flex items-center gap-1 transition-colors"
-                          >
-                            <Download className="w-2.5 h-2.5" />
-                            安装 Java {ver.javaCompat.recommendedMajor}
-                          </button>
-                        )}
+                        {ver.javaCompat.status !== "ok" && (() => {
+                          const installMajor = resolveInstallableJavaMajor(ver.javaCompat.recommendedMajor);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openInstallJavaModal(installMajor)}
+                              className="shrink-0 h-5 px-2 rounded-md text-[10px] font-semibold bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-strong)] inline-flex items-center gap-1 transition-colors"
+                            >
+                              <Download className="w-2.5 h-2.5" />
+                              安装 Java {installMajor}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </Tooltip>
                   </div>

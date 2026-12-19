@@ -95,7 +95,13 @@ impl Database {
                 theme: map.remove("theme").unwrap_or_else(|| "dark".to_string()),
                 data_dir: data_dir.to_string(),
                 active_game_root_id: map.remove("active_game_root_id"),
-                default_java_path: map.remove("default_java_path"),
+                default_java_path: map.remove("default_java_path").map(|raw| {
+                    let resolved = crate::core::env_detector::resolve_managed_path(
+                        std::path::Path::new(data_dir),
+                        &raw,
+                    );
+                    crate::core::env_detector::display_path(&resolved)
+                }),
                 java_install_dir: map.remove("java_install_dir"),
                 download_mirror: map
                     .remove("download_mirror")

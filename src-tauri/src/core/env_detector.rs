@@ -1,6 +1,9 @@
 use crate::core::java_config::{
-    DEFAULT_RUNTIMES_SUBDIR, MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE,
+    resolve_installable_java_major, DEFAULT_RUNTIMES_SUBDIR, MANAGED_JAVA_MARKER,
+    MANAGED_JAVA_SOURCE, SETTING_DEFAULT_JAVA_PATH,
 };
+use crate::db::Database;
+use crate::error::AppResult;
 use crate::models::{JavaCompatCheck, JavaRuntime, ManagedJavaRecord, SystemEnvSummary};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -325,6 +328,38 @@ pub fn to_stored_managed_path(data_dir: &Path, abs_path: &Path) -> String {
     }
 
     display_path(&target)
+}
+
+/// Store `default_java_path` relative to `data_dir` when it lives under `<data_dir>/runtimes`,
+/// keeping portable copies isolated across drives.
+pub fn store_default_java_path(
+    db: &Database,
+    data_dir: &Path,
+    path: Option<&str>,
+) -> AppResult<()> {
+    let stored = path.map(str::trim).filter(|s| !s.is_empty()).map(|p| {
+        let candidate = to_stored_managed_path(data_dir, Path::new(p));
+        let prefix = format!("{DEFAULT_RUNTIMES_SUBDIR}/");
+        if candidate.starts_with(&prefix) {
+            candidate
+        } else {
+            p.to_string()
+        }
+    });
+    db.set_setting(SETTING_DEFAULT_JAVA_PATH, stored.as_deref())
+}
+
+/// Read `default_java_path` from SQLite and resolve any relative portable path against `data_dir`.
+pub fn resolve_default_java_path(db: &Database, data_dir: &Path) -> AppResult<Option<String>> {
+    let Some(raw) = db.get_setting(SETTING_DEFAULT_JAVA_PATH)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let resolved = resolve_managed_path(data_dir, trimmed);
+    Ok(Some(display_path(&resolved)))
 }
 
 fn read_marker_managed_id(marker_path: &Path) -> Option<String> {
@@ -667,7 +702,7 @@ pub(crate) fn check_java_requirement(
 ) -> JavaCompatCheck {
     let (req, rec) = major
         .filter(|m| *m > 0)
-        .map(|m| (m, m))
+        .map(|m| (m, resolve_installable_java_major(m)))
         .unwrap_or_else(|| required_java_for_mc(mc_version));
 
     let is_compatible = |rt: &JavaRuntime| -> bool {

@@ -94,6 +94,18 @@ export function getJavaCatalogEntry(major: number): JavaVersionCatalogEntry | un
   return JAVA_VERSION_CATALOG.find((item) => item.major === major);
 }
 
+/** Maps any required Java major version (e.g. MC 1.17's Java 16) to the nearest installable LTS version. */
+export function resolveInstallableJavaMajor(major: number): number {
+  if (!Number.isFinite(major) || major <= 0) {
+    return JAVA_STORAGE_CONFIG.defaultRecommendedMajor;
+  }
+  if (major <= 8) return 8;
+  if (major <= 11) return 11;
+  if (major <= 17) return 17;
+  if (major <= 21) return 21;
+  return 25;
+}
+
 export function getJavaMcHint(major: number): string {
   const exact = getJavaCatalogEntry(major);
   if (exact) return exact.mcHint;

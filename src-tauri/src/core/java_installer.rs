@@ -1,5 +1,6 @@
 use crate::core::env_detector::{
-    detect_java_runtimes_with_managed, display_path, probe_java_executable, resolve_managed_path,
+    detect_java_runtimes_with_managed, display_path, probe_java_executable,
+    resolve_default_java_path, resolve_managed_path, store_default_java_path,
     to_stored_managed_path,
 };
 use crate::core::game_launcher::RunningGameRegistry;
@@ -26,7 +27,7 @@ use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -173,6 +174,18 @@ fn numeric_version_key(stem: &str) -> Vec<u64> {
     nums
 }
 
+fn tuna_version_sort_key(major: u32, stem: &str) -> Vec<u64> {
+    if major == 8 {
+        return numeric_version_key(stem);
+    }
+    let (ver_part, build_part) = stem.rsplit_once('_').unwrap_or((stem, ""));
+    let mut parts = numeric_version_key(ver_part);
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    parts.extend(numeric_version_key(build_part));
+    parts
+}
 fn format_version_from_stem(major: u32, stem: &str) -> String {
     if major == 8 {
         if let Some((left, right)) = stem.split_once('b') {
@@ -241,7 +254,7 @@ pub fn parse_tuna_directory_html(
         if stem.is_empty() {
             continue;
         }
-        let key = numeric_version_key(stem);
+        let key = tuna_version_sort_key(major, stem);
         let display_ver = format_version_from_stem(major, stem);
         let replace = match &best {
             None => true,
@@ -330,13 +343,16 @@ async fn resolve_from_tuna(
     major: u32,
     image_type: &str,
     api_arch: &str,
+    cancel_flag: &AtomicBool,
 ) -> AppResult<RemoteJavaRelease> {
+    check_cancelled(cancel_flag)?;
     let dir_url = tuna_windows_dir_url(major, image_type, api_arch);
     let resp = client
         .get(&dir_url)
         .send()
         .await
         .map_err(|e| AppError::Other(format!("访问 {SOURCE_LABEL_TUNA} 失败: {e}")))?;
+    check_cancelled(cancel_flag)?;
     if !resp.status().is_success() {
         return Err(AppError::Other(format!(
             "{SOURCE_LABEL_TUNA} 返回状态码 {}",
@@ -347,6 +363,7 @@ async fn resolve_from_tuna(
         .text()
         .await
         .map_err(|e| AppError::Other(format!("读取 {SOURCE_LABEL_TUNA} 目录索引失败: {e}")))?;
+    check_cancelled(cancel_flag)?;
     let (file_name, full_version) = parse_tuna_directory_html(&html, major, image_type, api_arch)
         .ok_or_else(|| {
             AppError::NotFound(format!(
@@ -356,11 +373,13 @@ async fn resolve_from_tuna(
 
     let download_url = format!("{dir_url}{file_name}");
     let sha_url = format!("{download_url}.sha256.txt");
+    check_cancelled(cancel_flag)?;
     let sha_resp = client
         .get(&sha_url)
         .send()
         .await
         .map_err(|e| AppError::Other(format!("获取 {SOURCE_LABEL_TUNA} SHA-256 失败: {e}")))?;
+    check_cancelled(cancel_flag)?;
     if !sha_resp.status().is_success() {
         return Err(AppError::Other(format!(
             "{SOURCE_LABEL_TUNA} 缺少校验文件 ({})",
@@ -373,7 +392,7 @@ async fn resolve_from_tuna(
         .map_err(|e| AppError::Other(format!("读取 {SOURCE_LABEL_TUNA} SHA-256 失败: {e}")))?;
     let sha256 = parse_sha256_txt(&sha_raw)?;
 
-    // Optional lightweight HEAD to populate approximate file size for UI display
+    check_cancelled(cancel_flag)?;
     let file_size = match client.head(&download_url).send().await {
         Ok(h) if h.status().is_success() => h
             .headers()
@@ -409,13 +428,16 @@ async fn resolve_from_adoptium_api(
     major: u32,
     image_type: &str,
     api_arch: &str,
+    cancel_flag: &AtomicBool,
 ) -> AppResult<RemoteJavaRelease> {
+    check_cancelled(cancel_flag)?;
     let url = adoptium_latest_assets_url(major, image_type, api_arch);
     let resp = client
         .get(&url)
         .send()
         .await
         .map_err(|e| AppError::Other(format!("访问 {SOURCE_LABEL_ADOPTIUM} 失败: {e}")))?;
+    check_cancelled(cancel_flag)?;
     if !resp.status().is_success() {
         return Err(AppError::Other(format!(
             "{SOURCE_LABEL_ADOPTIUM} 返回状态码 {}",
@@ -426,6 +448,7 @@ async fn resolve_from_adoptium_api(
         .json()
         .await
         .map_err(|e| AppError::Other(format!("解析 {SOURCE_LABEL_ADOPTIUM} 响应失败: {e}")))?;
+    check_cancelled(cancel_flag)?;
     parse_adoptium_assets_json(&body, major, image_type, api_arch)
 }
 
@@ -434,18 +457,23 @@ async fn resolve_from_source(
     source: JavaSourceKind,
     major: u32,
     image_type: &str,
+    cancel_flag: &AtomicBool,
 ) -> AppResult<RemoteJavaRelease> {
     let arches = candidate_arches_for_host(std::env::consts::ARCH, major);
     let mut last_err = None;
     for api_arch in arches {
+        check_cancelled(cancel_flag)?;
         let res = match source {
-            JavaSourceKind::Tuna => resolve_from_tuna(client, major, image_type, api_arch).await,
+            JavaSourceKind::Tuna => {
+                resolve_from_tuna(client, major, image_type, api_arch, cancel_flag).await
+            }
             JavaSourceKind::Adoptium => {
-                resolve_from_adoptium_api(client, major, image_type, api_arch).await
+                resolve_from_adoptium_api(client, major, image_type, api_arch, cancel_flag).await
             }
         };
         match res {
             Ok(rel) => return Ok(rel),
+            Err(e @ AppError::Cancelled(_)) => return Err(e),
             Err(e) => last_err = Some(e),
         }
     }
@@ -469,14 +497,16 @@ pub async fn fetch_remote_java_releases(
         .collect();
     let img_owned = img.to_string();
 
+    let no_cancel = Arc::new(AtomicBool::new(false));
     let results: Vec<(usize, Result<RemoteJavaRelease, String>)> = stream::iter(majors)
         .map(|(idx, major)| {
             let client = client.clone();
             let img_owned = img_owned.clone();
+            let no_cancel = no_cancel.clone();
             async move {
                 let mut errs = Vec::new();
                 for src in order {
-                    match resolve_from_source(&client, src, major, &img_owned).await {
+                    match resolve_from_source(&client, src, major, &img_owned, &no_cancel).await {
                         Ok(rel) => return (idx, Ok(rel)),
                         Err(e) => errs.push(e.to_string()),
                     }
@@ -700,7 +730,15 @@ pub fn extract_java_zip_safely(
                 fs::create_dir_all(parent)?;
             }
             let mut out = File::create(&dest)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let mut buf = [0u8; 65536];
+            loop {
+                check_cancelled(cancel_flag)?;
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+            }
         }
     }
 
@@ -826,13 +864,15 @@ where
             label: format!("正在从 {src_label} 解析 Java {major} 最新版本..."),
         });
 
-        let release = match resolve_from_source(&meta_client, source, major, image_type).await {
-            Ok(r) => r,
-            Err(e) => {
-                source_errors.push(format!("{src_label}: {e}"));
-                continue;
-            }
-        };
+        let release =
+            match resolve_from_source(&meta_client, source, major, image_type, &cancel_flag).await {
+                Ok(r) => r,
+                Err(e @ AppError::Cancelled(_)) => return Err(e),
+                Err(e) => {
+                    source_errors.push(format!("{src_label}: {e}"));
+                    continue;
+                }
+            };
 
         let subdir = managed_subdir_name(major, image_type, &release.arch);
         let target_dir = install_root.join(&subdir);
@@ -958,7 +998,7 @@ where
         }
 
         if req.set_as_default_java {
-            db.set_setting(SETTING_DEFAULT_JAVA_PATH, Some(&runtime.path))?;
+            store_default_java_path(db, data_dir, Some(&runtime.path))?;
         }
 
         on_progress(ProgressEvent {
@@ -1043,7 +1083,7 @@ pub fn uninstall_managed_java(
         let _ = db.delete_managed_java_by_install_dir(&rec.install_dir)?;
     }
 
-    if let Some(def_java) = db.get_setting(SETTING_DEFAULT_JAVA_PATH)? {
+    if let Some(def_java) = resolve_default_java_path(db, data_dir)? {
         if path_is_inside_dir(Path::new(&def_java), &target_dir) {
             db.set_setting(SETTING_DEFAULT_JAVA_PATH, None)?;
         }
@@ -1295,5 +1335,52 @@ mod tests {
         assert!(effective_java_install_root(&db, tmp.path(), Some("./relative-java")).is_err());
         let default_root = effective_java_install_root(&db, tmp.path(), None).unwrap();
         assert_eq!(default_root, tmp.path().join(DEFAULT_RUNTIMES_SUBDIR));
+    }
+
+    #[test]
+    fn test_parse_tuna_ga_vs_patch_version_ordering() {
+        let html_21 = r#"
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21_35.zip">ga</a>
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21.0.1_12.zip">patch</a>
+        "#;
+        let (fname21, ver21) = parse_tuna_directory_html(html_21, 21, "jre", "x64").unwrap();
+        assert_eq!(fname21, "OpenJDK21U-jre_x64_windows_hotspot_21.0.1_12.zip");
+        assert_eq!(ver21, "21.0.1+12");
+
+        let html_25 = r#"
+            <a href="OpenJDK25U-jre_x64_windows_hotspot_25_36.zip">ga</a>
+            <a href="OpenJDK25U-jre_x64_windows_hotspot_25.0.1_8.zip">patch</a>
+        "#;
+        let (fname25, ver25) = parse_tuna_directory_html(html_25, 25, "jre", "x64").unwrap();
+        assert_eq!(fname25, "OpenJDK25U-jre_x64_windows_hotspot_25.0.1_8.zip");
+        assert_eq!(ver25, "25.0.1+8");
+    }
+
+    #[test]
+    fn test_resolve_installable_java_major_maps_non_lts_versions() {
+        use crate::core::java_config::resolve_installable_java_major;
+        assert_eq!(resolve_installable_java_major(8), 8);
+        assert_eq!(resolve_installable_java_major(11), 11);
+        assert_eq!(resolve_installable_java_major(16), 17);
+        assert_eq!(resolve_installable_java_major(17), 17);
+        assert_eq!(resolve_installable_java_major(19), 21);
+        assert_eq!(resolve_installable_java_major(21), 21);
+        assert_eq!(resolve_installable_java_major(22), 25);
+        assert_eq!(resolve_installable_java_major(25), 25);
+    }
+
+    #[test]
+    fn test_resolve_from_source_aborts_immediately_when_cancelled() {
+        let client = build_metadata_client().unwrap();
+        let cancelled = AtomicBool::new(true);
+        let err = tauri::async_runtime::block_on(resolve_from_source(
+            &client,
+            JavaSourceKind::Tuna,
+            21,
+            "jre",
+            &cancelled,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled(_)));
     }
 }

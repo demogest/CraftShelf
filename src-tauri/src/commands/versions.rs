@@ -21,7 +21,7 @@ pub async fn list_installed_versions(
         let managed_javas = db.list_managed_javas()?;
         let runtimes =
             env_detector::detect_java_runtimes_with_managed(&custom_javas, &managed_javas, &data_dir);
-        let default_java = db.get_setting("default_java_path")?;
+        let default_java = env_detector::resolve_default_java_path(&db, &data_dir)?;
         version_scanner::scan_installed_versions(&pb, &runtimes, default_java.as_deref())
     })
     .await

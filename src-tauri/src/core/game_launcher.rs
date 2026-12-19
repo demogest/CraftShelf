@@ -838,7 +838,7 @@ pub(crate) fn pick_best_java(
         return env_detector::probe_java_executable(Path::new(path), "用户指定")
             .ok_or_else(|| AppError::InvalidInput(format!("指定的 Java 无效或无法识别：{path}")));
     }
-    let default = db.get_setting("default_java_path")?;
+    let default = env_detector::resolve_default_java_path(db, data_dir)?;
     let major = doc["javaVersion"]["majorVersion"]
         .as_u64()
         .and_then(|m| u32::try_from(m).ok());

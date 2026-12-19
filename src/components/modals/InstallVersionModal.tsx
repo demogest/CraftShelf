@@ -33,6 +33,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   const addGameRoot = useAppStore((s) => s.addGameRoot);
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
   const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
+  const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
 
   const [targetRoot, setTargetRoot] = useState(rootPath);
   const [mcVersions, setMcVersions] = useState<RemoteMcVersion[]>([]);
@@ -53,7 +54,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   const [createPreset, setCreatePreset] = useState(true);
   const [installing, setInstalling] = useState(false);
 
-  useEscapeKey(onClose, installing);
+  useEscapeKey(onClose, installing || showInstallJavaModal);
 
   useEffect(() => {
     let cancelled = false;

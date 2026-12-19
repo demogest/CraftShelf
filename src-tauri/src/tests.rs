@@ -1430,3 +1430,71 @@ fn test_migrate_data_dir_copies_runtimes_and_rebases_default_java() {
         .unwrap();
     assert_eq!(ext_row.java_exe_path, ext_java.to_string_lossy());
 }
+
+#[test]
+fn test_portable_default_java_path_and_runtimes_dir_init() {
+    use crate::core::env_detector::{display_path, resolve_default_java_path, store_default_java_path};
+    use crate::core::java_config::{DEFAULT_RUNTIMES_SUBDIR, MANAGED_JAVA_MARKER};
+
+    let base = TempDir::new().unwrap();
+    let old_data = base.path().join("drive_d_data");
+    let new_data = base.path().join("drive_e_data");
+    let storage_old = CasStorage::new(&old_data).unwrap();
+    let _storage_new = CasStorage::new(&new_data).unwrap();
+    assert!(
+        storage_old.data_dir().join(DEFAULT_RUNTIMES_SUBDIR).is_dir(),
+        "CasStorage::new must create runtimes directory for fresh installs"
+    );
+
+    let java_bin = if cfg!(windows) { "java.exe" } else { "java" };
+    for root in [&old_data, &new_data] {
+        let rt = root.join(DEFAULT_RUNTIMES_SUBDIR).join("temurin-21-jre-x64");
+        fs::create_dir_all(rt.join("bin")).unwrap();
+        fs::write(rt.join("bin").join(java_bin), b"fake").unwrap();
+        fs::write(
+            rt.join("release"),
+            "JAVA_VERSION=\"21.0.6\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nOS_ARCH=\"amd64\"",
+        )
+        .unwrap();
+        fs::write(rt.join(MANAGED_JAVA_MARKER), r#"{"managedId":"mj-21"}"#).unwrap();
+    }
+
+    let db = Database::open(&new_data.join("craftshelf.db")).unwrap();
+    let old_exe = old_data
+        .join(DEFAULT_RUNTIMES_SUBDIR)
+        .join("temurin-21-jre-x64")
+        .join("bin")
+        .join(java_bin);
+    store_default_java_path(&db, &old_data, Some(&old_exe.to_string_lossy())).unwrap();
+
+    // Must be stored as relative path inside <data_dir>/runtimes
+    let raw_stored = db
+        .get_setting(crate::core::java_config::SETTING_DEFAULT_JAVA_PATH)
+        .unwrap()
+        .unwrap();
+    assert!(!Path::new(&raw_stored).is_absolute());
+
+    // When read under new_data (while old_data still exists), must resolve to new_data!
+    let resolved = resolve_default_java_path(&db, &new_data).unwrap().unwrap();
+    let new_canon = display_path(&fs::canonicalize(&new_data).unwrap()).to_lowercase();
+    assert!(resolved.to_lowercase().starts_with(&new_canon));
+
+    // AppConfig also exposes resolved absolute path for UI matching
+    let cfg = db.get_config(&new_data.to_string_lossy()).unwrap();
+    assert!(cfg
+        .default_java_path
+        .unwrap()
+        .to_lowercase()
+        .starts_with(&new_canon));
+
+    // pick_best_java fast path must pick new_data's java, NOT old_data's java
+    let picked = crate::core::game_launcher::pick_best_java(
+        &db,
+        &new_data,
+        "1.21.4",
+        None,
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    assert!(picked.path.to_lowercase().starts_with(&new_canon));
+}

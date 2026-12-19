@@ -97,6 +97,21 @@ pub fn validate_major_version(major: u32) -> AppResult<u32> {
     }
 }
 
+/// Maps any required Java major version (e.g. MC 1.17's Java 16) to the nearest installable LTS version.
+pub fn resolve_installable_java_major(major: u32) -> u32 {
+    if major <= 8 {
+        8
+    } else if major <= 11 {
+        11
+    } else if major <= 17 {
+        17
+    } else if major <= 21 {
+        21
+    } else {
+        25
+    }
+}
+
 pub fn validate_image_type(image_type: &str) -> AppResult<&'static str> {
     match image_type.trim().to_ascii_lowercase().as_str() {
         "" | IMAGE_TYPE_JRE => Ok(IMAGE_TYPE_JRE),

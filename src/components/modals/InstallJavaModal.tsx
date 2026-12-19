@@ -24,6 +24,7 @@ import {
   type JavaImageType,
   resolveDefaultJavaInstallRoot,
   resolveEffectiveJavaInstallRoot,
+  resolveInstallableJavaMajor,
 } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
@@ -49,8 +50,8 @@ export function InstallJavaModal({ initialMajor, onClose, onInstalled }: Install
   const cancelJavaInstall = useAppStore((s) => s.cancelJavaInstall);
 
   const defaultValidMajor = useMemo(() => {
-    if (initialMajor && JAVA_VERSION_CATALOG.some((c) => c.major === initialMajor)) {
-      return initialMajor;
+    if (initialMajor) {
+      return resolveInstallableJavaMajor(initialMajor);
     }
     return JAVA_STORAGE_CONFIG.defaultRecommendedMajor;
   }, [initialMajor]);
@@ -171,18 +172,18 @@ export function InstallJavaModal({ initialMajor, onClose, onInstalled }: Install
 
   const handleInstall = async () => {
     setInstallError(null);
-    const res = await installJavaRuntime({
+    const outcome = await installJavaRuntime({
       majorVersion: selectedMajor,
       imageType,
       installRootDir: effectiveRootTrimmed || null,
       saveAsDefaultDir,
       setAsDefaultJava,
     });
-    if (res) {
-      onInstalled?.(res);
+    if (outcome.result) {
+      onInstalled?.(outcome.result);
       onClose();
-    } else if (!installingJava) {
-      setInstallError("安装未完成，请检查网络连接或重试。");
+    } else if (!outcome.cancelled && outcome.error) {
+      setInstallError(outcome.error);
     }
   };
 

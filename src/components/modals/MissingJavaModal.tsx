@@ -14,6 +14,7 @@ import {
   getJavaMcHint,
   JAVA_STORAGE_CONFIG,
   resolveEffectiveJavaInstallRoot,
+  resolveInstallableJavaMajor,
 } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
@@ -45,7 +46,10 @@ export function MissingJavaModal({ prompt, onClose }: MissingJavaModalProps) {
   }, [configuredRoot]);
 
   const isLaunch = prompt.reason === "launch";
-  const targetMajor = prompt.recommendedMajor || JAVA_STORAGE_CONFIG.defaultRecommendedMajor;
+  const targetMajor = resolveInstallableJavaMajor(
+    prompt.recommendedMajor || JAVA_STORAGE_CONFIG.defaultRecommendedMajor,
+  );
+  const [installError, setInstallError] = useState<string | null>(null);
 
   const handlePickDir = async () => {
     const picked = await api.pickFolder("选择 Java 托管安装根目录");
@@ -56,19 +60,22 @@ export function MissingJavaModal({ prompt, onClose }: MissingJavaModalProps) {
   };
 
   const handleQuickInstall = async () => {
-    const res = await installJavaRuntime({
+    setInstallError(null);
+    const outcome = await installJavaRuntime({
       majorVersion: targetMajor,
       imageType: "jre",
       installRootDir: installRootDir.trim() || null,
       saveAsDefaultDir: changedDir,
       setAsDefaultJava: false,
     });
-    if (res) {
+    if (outcome.result) {
       const pendingLaunch = prompt.pendingLaunch;
       onClose(false);
       if (isLaunch && pendingLaunch) {
         void launchGameVersion(pendingLaunch);
       }
+    } else if (!outcome.cancelled && outcome.error) {
+      setInstallError(outcome.error);
     }
   };
 
@@ -172,6 +179,13 @@ export function MissingJavaModal({ prompt, onClose }: MissingJavaModalProps) {
                   style={{ width: `${Math.max(4, progressPct)}%` }}
                 />
               </div>
+            </div>
+          )}
+
+          {installError && !installingJava && (
+            <div role="alert" className="callout callout-danger text-xs">
+              <AlertTriangle />
+              <span className="min-w-0 break-words">{installError}</span>
             </div>
           )}
 

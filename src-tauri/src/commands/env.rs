@@ -1,6 +1,6 @@
 use crate::core::java_config::{
-    IMAGE_TYPE_JRE, MIRROR_BMCLAPI, MIRROR_OFFICIAL, SETTING_DEFAULT_JAVA_PATH,
-    SETTING_DOWNLOAD_MIRROR, SETTING_JAVA_INSTALL_DIR,
+    IMAGE_TYPE_JRE, MIRROR_BMCLAPI, MIRROR_OFFICIAL, SETTING_DOWNLOAD_MIRROR,
+    SETTING_JAVA_INSTALL_DIR,
 };
 use crate::core::{env_detector, java_installer, mc_locator};
 use crate::error::{AppError, AppResult};
@@ -95,9 +95,11 @@ pub fn remove_custom_java(state: State<'_, AppState>, path: String) -> AppResult
 
 #[tauri::command]
 pub fn set_default_java(state: State<'_, AppState>, path: Option<String>) -> AppResult<AppConfig> {
-    state
-        .db
-        .set_setting(SETTING_DEFAULT_JAVA_PATH, path.as_deref())?;
+    env_detector::store_default_java_path(
+        &state.db,
+        state.storage.data_dir(),
+        path.as_deref(),
+    )?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }

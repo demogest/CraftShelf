@@ -5,6 +5,7 @@ import {
   isJavaInstallCancelledError,
   isUsableJavaRuntime,
   JAVA_STORAGE_CONFIG,
+  resolveInstallableJavaMajor,
 } from "../config/java";
 import type {
   AppConfig,
@@ -93,7 +94,9 @@ interface AppStore {
   setJavaInstallDir: (path: string | null) => Promise<boolean>;
   addCustomJava: (path: string) => Promise<boolean>;
   removeCustomJava: (path: string) => Promise<boolean>;
-  installJavaRuntime: (req: InstallJavaRequest) => Promise<InstallJavaResult | null>;
+  installJavaRuntime: (
+    req: InstallJavaRequest,
+  ) => Promise<{ result: InstallJavaResult | null; cancelled: boolean; error: string | null }>;
   cancelJavaInstall: () => Promise<void>;
   uninstallManagedJava: (managedId: string | null, installDir: string) => Promise<boolean>;
   openInstallJavaModal: (initialMajor?: number | null) => void;
@@ -298,7 +301,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
           if (versions.length > 0) {
             const counts = new Map<number, number>();
             for (const v of versions) {
-              const maj = v.javaCompat.recommendedMajor || JAVA_STORAGE_CONFIG.defaultRecommendedMajor;
+              const maj = resolveInstallableJavaMajor(
+                v.javaCompat.recommendedMajor || JAVA_STORAGE_CONFIG.defaultRecommendedMajor,
+              );
               counts.set(maj, (counts.get(maj) ?? 0) + 1);
             }
             let topCount = 0;
@@ -414,8 +419,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   installJavaRuntime: async (req) => {
     if (get().installingJava) {
-      get().pushToast("info", "已有 Java 安装任务正在进行，请稍候或先取消");
-      return null;
+      const msg = "已有 Java 安装任务正在进行，请稍候或先取消";
+      get().pushToast("info", msg);
+      return { result: null, cancelled: false, error: msg };
     }
     set({ installingJava: true });
     try {
@@ -435,15 +441,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
         "success",
         `已安装 Java ${result.runtime.majorVersion} (${result.runtime.fullVersion})`,
       );
-      return result;
+      return { result, cancelled: false, error: null };
     } catch (e) {
       set({ installingJava: false, progress: null });
       if (isJavaInstallCancelledError(e)) {
         get().pushToast("info", "已取消 Java 安装");
-      } else {
-        get().pushToast("error", `安装 Java 失败: ${String(e)}`);
+        return { result: null, cancelled: true, error: null };
       }
-      return null;
+      const errMsg = String(e);
+      get().pushToast("error", `安装 Java 失败: ${errMsg}`);
+      return { result: null, cancelled: false, error: errMsg };
     }
   },
 
@@ -977,11 +984,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
           normalizePathForCompare(v.rootPath) === normalizePathForCompare(req.rootPath),
       );
       if (matchedVer && matchedVer.javaCompat.status !== "ok") {
+        const installMajor = resolveInstallableJavaMajor(matchedVer.javaCompat.recommendedMajor);
         set({
           missingJavaPrompt: {
             reason: "launch",
             requiredMajor: matchedVer.javaCompat.requiredMajor,
-            recommendedMajor: matchedVer.javaCompat.recommendedMajor,
+            recommendedMajor: installMajor,
             versionId: matchedVer.id,
             mcVersion: matchedVer.mcVersion,
             message: matchedVer.javaCompat.message,
@@ -1029,11 +1037,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ progress: null, launchingVersionId: null });
       const missingMajor = !req.javaPath ? extractMissingJavaMajorFromError(e) : null;
       if (missingMajor) {
+        const installMajor = resolveInstallableJavaMajor(missingMajor);
         set({
           missingJavaPrompt: {
             reason: "launch",
             requiredMajor: missingMajor,
-            recommendedMajor: missingMajor,
+            recommendedMajor: installMajor,
             versionId: req.versionId,
             message: String(e),
             pendingLaunch: req,

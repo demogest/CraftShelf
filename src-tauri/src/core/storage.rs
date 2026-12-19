@@ -15,6 +15,7 @@ impl CasStorage {
         let root = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(root.join("vault").join("blobs"))?;
         fs::create_dir_all(root.join("vault").join("icons"))?;
+        fs::create_dir_all(root.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR))?;
         Ok(Self { root })
     }
 
