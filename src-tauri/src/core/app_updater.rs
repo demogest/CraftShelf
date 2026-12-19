@@ -757,7 +757,7 @@ try {{
     }}
 
     $movedOld = $false
-    for ($i = 0; $i -lt 20; $i++) {{
+    for ($i = 0; $i -lt 40; $i++) {{
         try {{
             if (Test-Path -LiteralPath $exePath) {{
                 Move-Item -LiteralPath $exePath -Destination $oldExePath -Force
@@ -775,6 +775,10 @@ try {{
 
     Move-Item -LiteralPath $newExePath -Destination $exePath -Force
 }} catch {{
+    try {{
+        $errLog = Join-Path ([System.IO.Path]::GetTempPath()) 'craftshelf-update-error.log'
+        "[$(Get-Date -Format o)] Portable update failed: $($_.Exception.Message)" | Out-File -LiteralPath $errLog -Encoding utf8 -Append
+    }} catch {{}}
     if ($backedUp -and (Test-Path -LiteralPath $oldExePath) -and -not (Test-Path -LiteralPath $exePath)) {{
         try {{
             Move-Item -LiteralPath $oldExePath -Destination $exePath -Force
@@ -1031,12 +1035,31 @@ async fn download_and_verify_asset_from_candidates(
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_windows_powershell_exe() -> PathBuf {
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let candidate = PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+#[cfg(target_os = "windows")]
 fn spawn_detached_powershell(script_path: &Path) -> AppResult<()> {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    // IMPORTANT: Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS on Windows —
+    // combining both causes powershell.exe to exit immediately with code 0 without running the script.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    std::process::Command::new("powershell.exe")
+    let ps_exe = resolve_windows_powershell_exe();
+    std::process::Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1047,7 +1070,10 @@ fn spawn_detached_powershell(script_path: &Path) -> AppResult<()> {
             "-File",
         ])
         .arg(script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| AppError::Other(format!("启动外部更新脚本失败: {e}")))?;
     Ok(())
@@ -1522,5 +1548,48 @@ mod tests {
         let nsis_text = std::str::from_utf8(&nsis_bytes[3..]).unwrap();
         assert!(nsis_text.contains("$installerArgs = '/P /D=' + $exeDir"));
         assert!(nsis_text.contains(r"'E:\我的世界\Player''s CraftShelf (便携版)'"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_spawn_detached_powershell_actually_executes_script() {
+        let tmp = TempDir::new().unwrap();
+        let cn_dir = tmp.path().join("中文路径 测试");
+        fs::create_dir_all(&cn_dir).unwrap();
+        let old_exe = cn_dir.join("dummy.exe");
+        let new_exe = cn_dir.join(".dummy-new.exe.tmp");
+        let bak_exe = cn_dir.join("dummy.exe.old");
+        fs::write(&old_exe, b"OLD_V1").unwrap();
+        fs::write(&new_exe, b"NEW_V2").unwrap();
+
+        let script_file = tmp.path().join("test-swap.ps1");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\r\n\
+             Move-Item -LiteralPath {} -Destination {} -Force\r\n\
+             Move-Item -LiteralPath {} -Destination {} -Force\r\n",
+            ps_single_quote(&old_exe.to_string_lossy()),
+            ps_single_quote(&bak_exe.to_string_lossy()),
+            ps_single_quote(&new_exe.to_string_lossy()),
+            ps_single_quote(&old_exe.to_string_lossy()),
+        );
+        write_utf8_bom_file(&script_file, &script).unwrap();
+
+        spawn_detached_powershell(&script_file).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if fs::read(&old_exe).ok().as_deref() == Some(b"NEW_V2") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        assert_eq!(
+            fs::read(&old_exe).unwrap(),
+            b"NEW_V2",
+            "spawn_detached_powershell must actually execute the PowerShell swap script"
+        );
+        assert_eq!(fs::read(&bak_exe).unwrap(), b"OLD_V1");
+        assert!(!new_exe.exists());
     }
 }
