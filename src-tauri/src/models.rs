@@ -639,6 +639,8 @@ pub struct InstallMarketItemRequest {
     pub version_id: String,
     pub file_name: String,
     pub download_url: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
     pub target_kind: String, // "preset" | "version" | "library"
     pub target_preset_id: Option<String>,
     pub target_version_dir: Option<String>,

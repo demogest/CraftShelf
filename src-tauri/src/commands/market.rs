@@ -170,6 +170,7 @@ pub async fn install_resolved_dependencies(
                 version_id: vid,
                 file_name: fname,
                 download_url: url,
+                icon_url: dep.icon_url.clone(),
                 target_kind: "preset".to_string(),
                 target_preset_id: Some(preset_id.clone()),
                 target_version_dir: None,

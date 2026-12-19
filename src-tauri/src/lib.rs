@@ -12,7 +12,7 @@ use crate::core::storage::{resolve_effective_data_dir, CasStorage};
 use crate::db::Database;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -72,9 +72,13 @@ pub fn run() {
                 let db_bg = db_arc.clone();
                 let storage_bg = storage_arc.clone();
                 let cas_bg = cas_lock.clone();
+                let app_bg = app.handle().clone();
                 std::thread::spawn(move || {
                     if let Ok(_guard) = cas_bg.read() {
-                        crate::core::mod_parser::upgrade_cached_mods_metadata(&db_bg, &storage_bg);
+                        if crate::core::mod_parser::upgrade_cached_mods_metadata(&db_bg, &storage_bg)
+                        {
+                            let _ = app_bg.emit("mods-metadata-upgraded", ());
+                        }
                     }
                 });
             }
@@ -96,13 +100,17 @@ pub fn run() {
             let raw = req.uri().path().trim_start_matches('/');
             let hash = raw.strip_suffix(".png").unwrap_or(raw);
             match state.storage.read_icon(hash) {
-                Ok(Some(bytes)) => tauri::http::Response::builder()
-                    .status(200)
-                    .header("Content-Type", "image/png")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header("Cache-Control", "public, max-age=31536000, immutable")
-                    .body(bytes)
-                    .unwrap_or_default(),
+                Ok(Some(bytes)) => {
+                    let content_type =
+                        crate::core::mod_parser::detect_image_mime(&bytes).unwrap_or("image/png");
+                    tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", content_type)
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("Cache-Control", "public, max-age=31536000, immutable")
+                        .body(bytes)
+                        .unwrap_or_default()
+                }
                 _ => tauri::http::Response::builder()
                     .status(404)
                     .header("X-Content-Type-Options", "nosniff")

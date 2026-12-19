@@ -278,4 +278,6 @@ export const api = {
     listen<MsAuthStageEvent>("ms-auth-stage", (e) => handler(e.payload)),
   onAppUpdateProgress: (cb: (e: AppUpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<AppUpdateProgressEvent>("app-update-progress", (e) => cb(e.payload)),
+  onModsMetadataUpgraded: (handler: () => void): Promise<UnlistenFn> =>
+    listen("mods-metadata-upgraded", () => handler()),
 };

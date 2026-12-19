@@ -2038,3 +2038,263 @@ fn test_updater_ipc_models_json_contract() {
     assert!(settings.auto_check);
     assert_eq!(settings.mirror_mode, "custom");
 }
+
+#[test]
+fn test_mod_icon_resolution_fallbacks_and_edge_cases() {
+    use std::io::Cursor;
+
+    fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. XaeroPlus pattern: logoFile = "icon.png" while actual icon lives at assets/<modId>/icon.png
+    let xp_jar = create_test_jar(
+        tmp.path(),
+        "XaeroPlus-2.37.4.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "javafml"
+loaderVersion = "[1,)"
+[[mods]]
+modId = "xaeroplus"
+version = "2.37.4"
+displayName = "XaeroPlus"
+logoFile = "icon.png"
+"#,
+            ),
+            ("assets/xaeroplus/icon.png", TINY_PNG),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&xp_jar).unwrap();
+    let parsed = parse_mod_from_file(&xp_jar, h, sz);
+    assert!(parsed.info.has_icon, "XaeroPlus icon should resolve from assets/xaeroplus/icon.png");
+    assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
+
+    // 2. Xaero's World Map pattern: broken logoFile = "xaeroworldmap.png", actual icon at assets/<modId>/icon.png
+    let xwm_jar = create_test_jar(
+        tmp.path(),
+        "XaerosWorldMap-1.47.0.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "javafml"
+loaderVersion = "[4,)"
+[[mods]]
+modId = "xaeroworldmap"
+version = "1.47.0"
+displayName = "Xaero's World Map"
+logoFile = "xaeroworldmap.png"
+"#,
+            ),
+            ("assets/xaeroworldmap/icon.png", TINY_PNG),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&xwm_jar).unwrap();
+    let parsed = parse_mod_from_file(&xwm_jar, h, sz);
+    assert!(parsed.info.has_icon, "Xaero's World Map icon should fall back to assets/xaeroworldmap/icon.png");
+    assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
+
+    // 3. Xaero's Minimap pattern: no logoFile field at all, icon at assets/<modId>/icon.png
+    let xmm_jar = create_test_jar(
+        tmp.path(),
+        "Xaeros_Minimap-26.6.0.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "javafml"
+loaderVersion = "[4,)"
+[[mods]]
+modId = "xaerominimap"
+version = "26.6.0"
+displayName = "Xaero's Minimap"
+"#,
+            ),
+            ("assets/xaerominimap/icon.png", TINY_PNG),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&xmm_jar).unwrap();
+    let parsed = parse_mod_from_file(&xmm_jar, h, sz);
+    assert!(parsed.info.has_icon, "Xaero's Minimap icon should resolve from assets/xaerominimap/icon.png");
+    assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
+
+    // 4. NeoForge iconFile + case-insensitive / backslash path normalization
+    let icon_field_jar = create_test_jar(
+        tmp.path(),
+        "neo-iconfile.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "javafml"
+loaderVersion = "[4,)"
+[[mods]]
+modId = "demo_icon"
+version = "1.0.0"
+displayName = "Demo Icon"
+iconFile = "META-INF\\CustomLogo.PNG"
+"#,
+            ),
+            ("meta-inf/customlogo.png", TINY_PNG),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&icon_field_jar).unwrap();
+    let parsed = parse_mod_from_file(&icon_field_jar, h, sz);
+    assert!(parsed.info.has_icon, "NeoForge iconFile with different case/slashes should resolve");
+    assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
+
+    // 5. Fabric icon map falls back to next valid size when highest-res path is missing
+    let fab_jar = create_test_jar(
+        tmp.path(),
+        "fab-fallback.jar",
+        &[
+            (
+                "fabric.mod.json",
+                br#"{"id":"fabdemo","version":"1.0","name":"FabDemo","icon":{"128":"assets/fabdemo/missing.png","64":"assets/fabdemo/icon64.png"}}"#,
+            ),
+            ("assets/fabdemo/icon64.png", TINY_PNG),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&fab_jar).unwrap();
+    let parsed = parse_mod_from_file(&fab_jar, h, sz);
+    assert!(parsed.info.has_icon, "Fabric icon map should fall back to next available size");
+    assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
+
+    // 6. Corrupt / non-image file must not be treated as a valid icon
+    let bad_jar = create_test_jar(
+        tmp.path(),
+        "bad-icon.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+[[mods]]
+modId = "badicon"
+version = "1.0"
+displayName = "Bad Icon"
+logoFile = "logo.png"
+"#,
+            ),
+            ("logo.png", b"this is plain text not png"),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&bad_jar).unwrap();
+    let parsed = parse_mod_from_file(&bad_jar, h, sz);
+    assert!(!parsed.info.has_icon, "Non-image bytes must not set has_icon");
+    assert!(parsed.icon_bytes.is_none());
+
+    // 7. Jar-in-Jar primary mod falls back to outer archive assets/<modId>/icon.png
+    let inner_bytes = build_zip_bytes(&[(
+        "META-INF/neoforge.mods.toml",
+        br#"
+[[mods]]
+modId = "wrappedmod"
+version = "1.0.0"
+displayName = "Wrapped Mod"
+"#,
+    )]);
+    let jij_meta = r#"{"jars":[{"identifier":{"group":"org.test","artifact":"wrapped"},"path":"META-INF/jarjar/wrapped.jar"}]}"#;
+    let outer_jar = create_test_jar(
+        tmp.path(),
+        "wrapped-outer.jar",
+        &[
+            ("META-INF/jarjar/metadata.json", jij_meta.as_bytes()),
+            ("META-INF/jarjar/wrapped.jar", &inner_bytes),
+            ("assets/wrappedmod/icon.png", TINY_PNG),
+        ],
+    );
+    let (h, sz) = CasStorage::hash_file(&outer_jar).unwrap();
+    let parsed = parse_mod_from_file(&outer_jar, h, sz);
+    assert_eq!(parsed.info.mod_id, "wrappedmod");
+    assert!(parsed.info.has_icon, "Jar-in-Jar primary mod should fall back to outer archive icon");
+    assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
+}
+
+#[test]
+fn test_upgrade_cached_mods_backfills_missing_icons() {
+    use crate::core::mod_parser::{upgrade_cached_mods_metadata, MOD_PARSER_VERSION};
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    let xmm_jar = create_test_jar(
+        &src_dir,
+        "Xaeros_Minimap-26.6.0.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "javafml"
+loaderVersion = "[4,)"
+[[mods]]
+modId = "xaerominimap"
+version = "26.6.0"
+displayName = "Xaero's Minimap"
+"#,
+            ),
+            ("assets/xaerominimap/icon.png", TINY_PNG),
+        ],
+    );
+    import_jar_paths(&db, &storage, &[xmm_jar], None, |_| {}).unwrap();
+
+    // Simulate an old cached DB entry from parser version 4 with missing icon
+    let mut mod_info = db.get_all_mods().unwrap().into_iter().next().unwrap();
+    let hash = mod_info.hash.clone();
+    let _ = fs::remove_file(storage.icon_path(&hash).unwrap());
+    mod_info.has_icon = false;
+    db.with_conn(|conn| {
+        conn.execute("UPDATE mods SET has_icon = 0 WHERE hash = ?1", [&hash])?;
+        Ok(())
+    })
+    .unwrap();
+    db.set_setting("mod_parser_version", Some("4")).unwrap();
+
+    assert!(!db.get_all_mods().unwrap()[0].has_icon);
+    assert!(storage.read_icon(&hash).unwrap().is_none());
+
+    // Startup upgrade should re-parse and backfill the icon
+    upgrade_cached_mods_metadata(&db, &storage);
+
+    assert_eq!(
+        db.get_setting("mod_parser_version").unwrap().as_deref(),
+        Some(MOD_PARSER_VERSION)
+    );
+    let updated = db.get_all_mods().unwrap().into_iter().next().unwrap();
+    assert!(updated.has_icon, "DB row should have has_icon = true after upgrade");
+    assert_eq!(storage.read_icon(&hash).unwrap().as_deref(), Some(TINY_PNG));
+}
+
+#[test]
+fn test_detect_image_mime_types() {
+    use crate::core::mod_parser::detect_image_mime;
+
+    assert_eq!(detect_image_mime(TINY_PNG), Some("image/png"));
+    assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+    assert_eq!(
+        detect_image_mime(b"RIFF\x24\x00\x00\x00WEBP"),
+        Some("image/webp")
+    );
+    assert_eq!(detect_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+    assert_eq!(detect_image_mime(b"plain text"), None);
+    assert_eq!(detect_image_mime(b""), None);
+}

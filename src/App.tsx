@@ -35,6 +35,7 @@ import type { GameLogEvent, PresetSummary } from "./types";
 
 export default function App() {
   const init = useAppStore((s) => s.init);
+  const refreshAll = useAppStore((s) => s.refreshAll);
   const initialized = useAppStore((s) => s.initialized);
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
@@ -80,6 +81,25 @@ export default function App() {
   useEffect(() => {
     void init();
   }, [init]);
+
+  // Refresh mod lists when background startup metadata/icon cache upgrade finishes
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .onModsMetadataUpgraded(() => {
+        if (!disposed) void refreshAll();
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshAll]);
 
   // Listen to backend progress events
   useEffect(() => {

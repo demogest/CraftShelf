@@ -227,6 +227,7 @@ export function ProjectDetailModal({
         versionId: chosen.versionId,
         fileName: chosen.fileName,
         downloadUrl: chosen.downloadUrl,
+        iconUrl: project.iconUrl,
         targetKind: target.kind,
         targetPresetId: target.presetId,
         targetVersionDir: target.versionDir,

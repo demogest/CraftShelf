@@ -1863,6 +1863,34 @@ pub(crate) fn sync_active(db: &Database, storage: &CasStorage, pid: &str) -> App
     Ok(false)
 }
 
+async fn fetch_market_icon(client: &Client, icon_url: &str) -> Option<Vec<u8>> {
+    const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+    validate_url(icon_url).ok()?;
+    let mut resp = client
+        .get(icon_url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_ICON_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ICON_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    crate::core::mod_parser::detect_image_mime(&bytes).map(|_| bytes)
+}
+
 fn ingest(
     storage: &CasStorage,
     path: &Path,
@@ -1949,7 +1977,16 @@ pub(crate) async fn install_single<F: Fn(ProgressEvent)>(
         fs::rename(staged, dest)?;
         return Ok(None);
     }
-    let info = ingest(storage, &path, required, req.loader.as_deref())?;
+    let mut info = ingest(storage, &path, required, req.loader.as_deref())?;
+    if !info.has_icon {
+        if let Some(icon_url) = req.icon_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(icon_bytes) = fetch_market_icon(&client, icon_url).await {
+                if storage.store_icon(&info.hash, &icon_bytes).is_ok() {
+                    info.has_icon = true;
+                }
+            }
+        }
+    }
     db.upsert_mod(&info)?;
     if req.target_kind == "preset" {
         db.add_mod_to_preset(
@@ -1998,6 +2035,7 @@ async fn install_dependency<F: Fn(ProgressEvent)>(
         version_id: dep.matched_version_id.clone().ok_or_else(missing)?,
         file_name: dep.matched_file_name.clone().ok_or_else(missing)?,
         download_url: dep.matched_download_url.clone().ok_or_else(missing)?,
+        icon_url: dep.icon_url.clone(),
         project_type: "mod".into(),
         target_kind: req.target_kind.clone(),
         target_preset_id: req.target_preset_id.clone(),

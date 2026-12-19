@@ -289,6 +289,7 @@ export function BatchInstallModal({
             versionId: chosen.versionId,
             fileName: chosen.fileName,
             downloadUrl: chosen.downloadUrl,
+            iconUrl: row.project.iconUrl,
             targetKind: target.kind,
             targetPresetId: target.presetId,
             targetVersionDir: target.versionDir,

@@ -10,8 +10,8 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use zip::ZipArchive;
 
-/// Bump whenever metadata/JiJ parsing improves so existing cached mods in SQLite auto-refresh once on startup.
-pub const MOD_PARSER_VERSION: &str = "4";
+/// Bump whenever metadata/JiJ/icon parsing improves so existing cached mods in SQLite auto-refresh once on startup.
+pub const MOD_PARSER_VERSION: &str = "5";
 
 #[derive(Debug, Clone)]
 pub struct ParsedMod {
@@ -252,21 +252,24 @@ fn refresh_metadata(db: &Database, storage: &CasStorage, existing: ModInfo) -> A
     db.upsert_mod(&parsed.info)
 }
 
-pub fn upgrade_cached_mods_metadata(db: &Database, storage: &CasStorage) {
+pub fn upgrade_cached_mods_metadata(db: &Database, storage: &CasStorage) -> bool {
     let Ok(current) = db.get_setting("mod_parser_version") else {
-        return;
+        return false;
     };
     if current.as_deref() == Some(MOD_PARSER_VERSION) {
-        return;
+        return false;
     }
     let Ok(mods) = db.get_all_mods() else {
-        return;
+        return false;
     };
     let mut failed = false;
+    let mut updated = false;
     for info in mods {
         if let Err(err) = refresh_metadata(db, storage, info) {
             failed = true;
             eprintln!("刷新模组元数据失败：{err}");
+        } else {
+            updated = true;
         }
     }
     if !failed {
@@ -274,6 +277,7 @@ pub fn upgrade_cached_mods_metadata(db: &Database, storage: &CasStorage) {
             eprintln!("保存解析器版本失败：{err}");
         }
     }
+    updated
 }
 
 fn parse_from_archive<R: Read + std::io::Seek>(
@@ -368,6 +372,12 @@ fn parse_from_archive<R: Read + std::io::Seek>(
                             parsed.info.has_icon = true;
                         }
                     }
+                }
+            }
+            if parsed.icon_bytes.is_none() {
+                if let Some(bytes) = resolve_mod_icon_bytes(archive, &parsed.info.mod_id, &[]) {
+                    parsed.icon_bytes = Some(bytes);
+                    parsed.info.has_icon = true;
                 }
             }
             let primary_id = parsed.info.mod_id.to_ascii_lowercase();
@@ -468,6 +478,169 @@ fn read_zip_bytes<R: Read + std::io::Seek>(
     entry_name: &str,
 ) -> Option<Vec<u8>> {
     read_entry(archive, entry_name, MAX_METADATA_BYTES, None)
+}
+
+/// Detect supported raster image MIME type from file magic bytes.
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn normalize_zip_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+fn read_valid_image<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_name: &str,
+) -> Option<Vec<u8>> {
+    let bytes = read_zip_bytes(archive, entry_name)?;
+    detect_image_mime(&bytes).map(|_| bytes)
+}
+
+fn collect_json_icon_paths(val: Option<&JsonValue>) -> Vec<String> {
+    match val {
+        Some(JsonValue::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        Some(JsonValue::Object(map)) => {
+            let mut entries: Vec<(u32, String)> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let p = v.as_str()?.trim();
+                    if p.is_empty() {
+                        return None;
+                    }
+                    Some((k.parse::<u32>().unwrap_or(0), p.to_string()))
+                })
+                .collect();
+            entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            entries.into_iter().map(|(_, p)| p).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Resolve mod icon bytes from declared manifest paths and standard JAR fallbacks
+/// (e.g. `assets/<modId>/icon.png`, `icon.png`, `logo.png`), with case-insensitive matching.
+fn resolve_mod_icon_bytes<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    mod_id: &str,
+    declared_paths: &[String],
+) -> Option<Vec<u8>> {
+    let mod_id_trim = mod_id.trim();
+    let mod_id_lower = mod_id_trim.to_ascii_lowercase();
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |p: String| {
+        let norm = normalize_zip_path(&p);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            candidates.push(norm);
+        }
+    };
+
+    for raw in declared_paths {
+        let norm = normalize_zip_path(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        push(norm.clone());
+        if !norm.contains('/') {
+            if !mod_id_lower.is_empty() {
+                push(format!("assets/{mod_id_lower}/{norm}"));
+                if mod_id_trim != mod_id_lower {
+                    push(format!("assets/{mod_id_trim}/{norm}"));
+                }
+            }
+            push(format!("META-INF/{norm}"));
+        } else if !norm.to_ascii_lowercase().starts_with("assets/") && !mod_id_lower.is_empty() {
+            push(format!("assets/{mod_id_lower}/{norm}"));
+        }
+    }
+
+    if !mod_id_lower.is_empty() {
+        push(format!("assets/{mod_id_lower}/icon.png"));
+        push(format!("assets/{mod_id_lower}/logo.png"));
+        push(format!("assets/{mod_id_lower}/{mod_id_lower}.png"));
+        if mod_id_lower.contains('-') {
+            let under = mod_id_lower.replace('-', "_");
+            push(format!("assets/{under}/icon.png"));
+            push(format!("assets/{under}/logo.png"));
+        }
+        if mod_id_lower.contains('_') {
+            let dash = mod_id_lower.replace('_', "-");
+            push(format!("assets/{dash}/icon.png"));
+            push(format!("assets/{dash}/logo.png"));
+        }
+    }
+
+    push("icon.png".to_string());
+    push("logo.png".to_string());
+    if !mod_id_lower.is_empty() {
+        push(format!("{mod_id_lower}.png"));
+        push(format!("{mod_id_lower}-icon.png"));
+        push(format!("{mod_id_lower}_icon.png"));
+    }
+    push("pack.png".to_string());
+
+    // Fast path: direct O(1) zip index lookups
+    for cand in &candidates {
+        if let Some(bytes) = read_valid_image(archive, cand) {
+            return Some(bytes);
+        }
+    }
+
+    // Fallback: case-insensitive scan limited to candidate set
+    let wanted: HashSet<String> = candidates
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let mut ci_matches: HashMap<String, String> = HashMap::new();
+    for name_res in archive.file_names().take(4096) {
+        let Ok(name) = name_res else {
+            continue;
+        };
+        let norm = normalize_zip_path(name.as_ref());
+        let lower = norm.to_ascii_lowercase();
+        if wanted.contains(&lower) {
+            ci_matches.entry(lower).or_insert_with(|| name.to_string());
+        }
+    }
+    for cand in &candidates {
+        if let Some(actual) = ci_matches.get(&cand.to_ascii_lowercase()) {
+            if let Some(bytes) = read_valid_image(archive, actual) {
+                return Some(bytes);
+            }
+        }
+    }
+
+    None
 }
 
 fn read_manifest<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> HashMap<String, String> {
@@ -610,19 +783,8 @@ fn parse_fabric<R: Read + std::io::Seek>(
         }
     }
 
-    let icon_path = match v.get("icon") {
-        Some(JsonValue::String(s)) => Some(s.clone()),
-        Some(JsonValue::Object(map)) => map
-            .iter()
-            .filter_map(|(k, val)| {
-                let sz = k.parse::<u32>().unwrap_or(0);
-                val.as_str().map(|p| (sz, p.to_string()))
-            })
-            .max_by_key(|(sz, _)| *sz)
-            .map(|(_, p)| p),
-        _ => None,
-    };
-    let icon_bytes = icon_path.and_then(|p| read_zip_bytes(archive, &p));
+    let declared_icons = collect_json_icon_paths(v.get("icon"));
+    let icon_bytes = resolve_mod_icon_bytes(archive, &mod_id, &declared_icons);
 
     Some(ParsedMod {
         info: ModInfo {
@@ -743,19 +905,8 @@ fn parse_quilt<R: Read + std::io::Seek>(
         }
     }
 
-    let icon_path = meta.and_then(|m| match m.get("icon") {
-        Some(JsonValue::String(s)) => Some(s.clone()),
-        Some(JsonValue::Object(map)) => map
-            .iter()
-            .filter_map(|(k, val)| {
-                let sz = k.parse::<u32>().unwrap_or(0);
-                val.as_str().map(|p| (sz, p.to_string()))
-            })
-            .max_by_key(|(sz, _)| *sz)
-            .map(|(_, p)| p),
-        _ => None,
-    });
-    let icon_bytes = icon_path.and_then(|p| read_zip_bytes(archive, &p));
+    let declared_icons = collect_json_icon_paths(meta.and_then(|m| m.get("icon")));
+    let icon_bytes = resolve_mod_icon_bytes(archive, &mod_id, &declared_icons);
 
     Some(ParsedMod {
         info: ModInfo {
@@ -940,12 +1091,20 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
     } else {
         loader
     };
-    let logo_file = first
-        .get("logoFile")
-        .or_else(|| doc.get("logoFile"))
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let icon_bytes = logo_file.and_then(|p| read_zip_bytes(archive, &p));
+    let declared_icons: Vec<String> = [
+        first.get("iconFile"),
+        first.get("logoFile"),
+        doc.get("iconFile"),
+        doc.get("logoFile"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|x| x.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
+    .collect();
+    let icon_bytes = resolve_mod_icon_bytes(archive, &mod_id, &declared_icons);
 
     Some(ParsedMod {
         info: ModInfo {
@@ -1055,10 +1214,14 @@ fn parse_legacy_mcmod<R: Read + std::io::Seek>(
         })
         .unwrap_or_default();
 
-    let icon_bytes = first
+    let declared_icons: Vec<String> = first
         .get("logoFile")
         .and_then(|x| x.as_str())
-        .and_then(|p| read_zip_bytes(archive, p));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    let icon_bytes = resolve_mod_icon_bytes(archive, &mod_id, &declared_icons);
 
     let has_modern_fml = manifest.contains_key("fmlmodtype")
         || mc_version.as_deref().is_some_and(is_modern_mc_version);

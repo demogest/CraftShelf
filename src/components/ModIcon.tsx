@@ -21,7 +21,7 @@ export function ModIcon({ hash, name, hasIcon, size = "md", dimmed = false }: Mo
 
   useEffect(() => {
     setFailed(false);
-  }, [hash]);
+  }, [hash, hasIcon]);
 
   const letter = (name.trim().slice(0, 2) || "M").toUpperCase();
 

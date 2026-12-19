@@ -551,6 +551,7 @@ export interface InstallMarketItemRequest {
   versionId: string;
   fileName: string;
   downloadUrl: string;
+  iconUrl?: string | null;
   targetKind: "preset" | "version" | "library";
   targetPresetId: string | null;
   targetVersionDir: string | null;
