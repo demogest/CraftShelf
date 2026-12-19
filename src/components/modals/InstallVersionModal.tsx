@@ -1,6 +1,17 @@
-import { Download, FolderOpen, HardDrive, Info, Loader2, Search, Sparkles, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Download,
+  FolderOpen,
+  HardDrive,
+  Info,
+  Loader2,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api/tauri";
+import { getRequiredJavaForMc, hasCompatibleJavaForMc } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { RemoteAddonsBundle, RemoteMcVersion } from "../../types";
@@ -20,6 +31,8 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const addGameRoot = useAppStore((s) => s.addGameRoot);
+  const javaRuntimes = useAppStore((s) => s.javaRuntimes);
+  const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
 
   const [targetRoot, setTargetRoot] = useState(rootPath);
   const [mcVersions, setMcVersions] = useState<RemoteMcVersion[]>([]);
@@ -427,6 +440,30 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                   ))}
                 </select>
               )}
+              {(loaderKind === "forge" || loaderKind === "neoforge") &&
+                selectedMc &&
+                !hasCompatibleJavaForMc(javaRuntimes, selectedMc) && (() => {
+                  const reqJava = getRequiredJavaForMc(selectedMc);
+                  return (
+                    <div className="callout callout-warning text-[11px] items-center justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          安装 {loaderKind === "neoforge" ? "NeoForge" : "Forge"} 客户端补丁需要{" "}
+                          <strong>Java {reqJava.recommended}</strong>，当前本机未检测到兼容版本。
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openInstallJavaModal(reqJava.recommended)}
+                        className="btn btn-sm btn-primary shrink-0"
+                      >
+                        <Download />
+                        先安装 Java {reqJava.recommended}
+                      </button>
+                    </div>
+                  );
+                })()}
             </section>
 
             {/* OptiFine */}

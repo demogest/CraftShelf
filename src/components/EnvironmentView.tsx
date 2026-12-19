@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   Cpu,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -16,11 +17,19 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Star,
   Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/tauri";
+import {
+  getJavaMcHint,
+  isManagedJavaRuntime,
+  JAVA_STORAGE_CONFIG,
+  resolveDefaultJavaInstallRoot,
+  resolveEffectiveJavaInstallRoot,
+} from "../config/java";
 import { useAppStore } from "../store/useAppStore";
 import { normalizePathForCompare } from "../utils/format";
 import { Tooltip } from "./ui/Tooltip";
@@ -58,14 +67,6 @@ const LAUNCHER_BADGE: Record<string, { label: string; cls: string }> = {
   custom: { label: "自定义", cls: "bg-slate-500/12 text-[var(--text-secondary)] border-[var(--border-subtle)]" },
 };
 
-function javaMcHint(major: number): string {
-  if (major >= 21) return "适用 MC 1.20.5 – 1.21.x+";
-  if (major >= 17) return "适用 MC 1.18 – 1.20.4";
-  if (major === 16) return "适用 MC 1.17";
-  if (major === 8) return "适用 MC 1.16.5 及更早";
-  return "通用 Java 环境";
-}
-
 export function EnvironmentView() {
   const config = useAppStore((s) => s.config);
   const systemEnv = useAppStore((s) => s.systemEnv);
@@ -74,8 +75,11 @@ export function EnvironmentView() {
   const envLoading = useAppStore((s) => s.envLoading);
   const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
   const setDefaultJava = useAppStore((s) => s.setDefaultJava);
+  const setJavaInstallDir = useAppStore((s) => s.setJavaInstallDir);
   const addCustomJava = useAppStore((s) => s.addCustomJava);
   const removeCustomJava = useAppStore((s) => s.removeCustomJava);
+  const uninstallManagedJava = useAppStore((s) => s.uninstallManagedJava);
+  const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
   const setDownloadMirror = useAppStore((s) => s.setDownloadMirror);
   const setCurseforgeApiKey = useAppStore((s) => s.setCurseforgeApiKey);
   const selectGameRoot = useAppStore((s) => s.selectGameRoot);
@@ -88,6 +92,8 @@ export function EnvironmentView() {
   const [showCfKey, setShowCfKey] = useState(false);
   const [savingCfKey, setSavingCfKey] = useState(false);
   const [cfKeyError, setCfKeyError] = useState<string | null>(null);
+  const [uninstallingPath, setUninstallingPath] = useState<string | null>(null);
+  const [busyUninstallPath, setBusyUninstallPath] = useState<string | null>(null);
 
   useEffect(() => {
     setCfKeyInput(config?.curseforgeApiKey ?? "");
@@ -99,6 +105,20 @@ export function EnvironmentView() {
       await addCustomJava(picked);
     }
   };
+
+  const handlePickJavaInstallDir = async () => {
+    const picked = await api.pickFolder("选择默认 Java 托管安装目录");
+    if (picked) {
+      await setJavaInstallDir(picked);
+    }
+  };
+
+  const defaultJavaRoot = resolveDefaultJavaInstallRoot(config);
+  const effectiveJavaRoot = resolveEffectiveJavaInstallRoot(config);
+  const isCustomJavaRoot =
+    Boolean(config?.javaInstallDir) &&
+    Boolean(defaultJavaRoot) &&
+    normalizePathForCompare(effectiveJavaRoot) !== normalizePathForCompare(defaultJavaRoot);
 
   const handleAddRoot = async () => {
     const picked = await api.pickFolder("选择 .minecraft 游戏根目录");
@@ -405,9 +425,70 @@ export function EnvironmentView() {
                 <Plus className="text-emerald-500" />
                 手动添加 Java
               </button>
+              <button
+                type="button"
+                onClick={() => openInstallJavaModal(null)}
+                className="btn btn-primary"
+              >
+                <Download />
+                在线安装 Java
+              </button>
               </>
             }
           />
+
+          {/* Default Managed Java Install Root Bar */}
+          {effectiveJavaRoot && (
+            <div className="px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-app)]/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <span className="text-[var(--text-secondary)] shrink-0">托管安装目录：</span>
+                <span className={`badge shrink-0 ${isCustomJavaRoot ? "badge-info" : "badge-accent"}`}>
+                  {isCustomJavaRoot ? "自定义" : "默认数据目录"}
+                </span>
+                <Tooltip content={effectiveJavaRoot}>
+                  <span className="font-mono text-[var(--text-muted)] truncate select-text">
+                    {effectiveJavaRoot}
+                  </span>
+                </Tooltip>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handlePickJavaInstallDir()}
+                  className="btn btn-sm btn-ghost text-[var(--accent-text)]"
+                >
+                  更改目录
+                </button>
+                <Tooltip content="在资源管理器打开托管目录">
+                  <button
+                    type="button"
+                    aria-label="在资源管理器打开托管目录"
+                    onClick={() =>
+                      void api
+                        .openFolderInExplorer(effectiveJavaRoot)
+                        .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
+                    }
+                    className="btn-icon btn-icon-sm"
+                  >
+                    <ExternalLink className="!w-3 !h-3" />
+                  </button>
+                </Tooltip>
+                {isCustomJavaRoot && (
+                  <Tooltip content="恢复使用 CraftShelf 数据目录下的 runtimes 文件夹">
+                    <button
+                      type="button"
+                      onClick={() => void setJavaInstallDir(null)}
+                      className="btn btn-sm btn-ghost"
+                    >
+                      <RotateCcw />
+                      恢复默认
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            </div>
+          )}
 
           {javaRuntimes.length === 0 ? (
             envLoading ? (
@@ -428,11 +509,23 @@ export function EnvironmentView() {
                   <Cpu />
                 </div>
                 <p className="empty-state-title">未检测到本机 Java 环境</p>
-                <p className="max-w-md">请安装 Eclipse Adoptium JDK 21 / 17 / 8，或手动添加 java.exe 路径。</p>
-                <button type="button" onClick={() => void handleAddJava()} className="btn btn-secondary mt-1">
-                  <Plus className="text-emerald-500" />
-                  手动添加 Java
-                </button>
+                <p className="max-w-md">
+                  可直接一键在线安装 Eclipse Temurin 绿色版 Java 21 / 17 / 8，或手动指定已有 java.exe 路径。
+                </p>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openInstallJavaModal(JAVA_STORAGE_CONFIG.defaultRecommendedMajor)}
+                    className="btn btn-primary"
+                  >
+                    <Download />
+                    一键在线安装 Java
+                  </button>
+                  <button type="button" onClick={() => void handleAddJava()} className="btn btn-secondary">
+                    <Plus className="text-emerald-500" />
+                    手动添加 Java
+                  </button>
+                </div>
               </div>
             )
           ) : (
@@ -442,6 +535,11 @@ export function EnvironmentView() {
                   config?.defaultJavaPath != null &&
                   normalizePathForCompare(config.defaultJavaPath) ===
                     normalizePathForCompare(rt.path);
+                const isManaged = isManagedJavaRuntime(rt);
+                const isConfirmingUninstall = uninstallingPath === rt.path;
+                const isBusyUninstall = busyUninstallPath === rt.path;
+                const openTargetDir = rt.installDir ?? rt.path;
+
                 return (
                   <div
                     key={rt.path}
@@ -466,9 +564,13 @@ export function EnvironmentView() {
                           <span className="badge font-medium">
                             {rt.isJdk ? "JDK" : "JRE"} · {rt.arch}
                           </span>
-                          <span className="badge badge-info font-medium">{rt.source}</span>
+                          <span
+                            className={`badge font-medium ${isManaged ? "badge-accent" : "badge-info"}`}
+                          >
+                            {rt.source}
+                          </span>
                           <span className="text-[11px] text-[var(--accent-text)]">
-                            {javaMcHint(rt.majorVersion)}
+                            {getJavaMcHint(rt.majorVersion)}
                           </span>
                         </div>
                         <Tooltip content={rt.path}>
@@ -491,8 +593,66 @@ export function EnvironmentView() {
                           {isDefault ? "默认" : "设为默认"}
                         </button>
                       </Tooltip>
-                      {rt.source === "手动添加" && (
-                        <Tooltip content="移除此手动添加的 Java">
+                      <Tooltip content="在资源管理器打开 Java 所在目录">
+                        <button
+                          type="button"
+                          aria-label="打开 Java 所在目录"
+                          onClick={() =>
+                            void api
+                              .openFolderInExplorer(openTargetDir)
+                              .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
+                          }
+                          className="btn-icon"
+                        >
+                          <ExternalLink className="!w-3.5 !h-3.5" />
+                        </button>
+                      </Tooltip>
+                      {isManaged && rt.installDir ? (
+                        isConfirmingUninstall ? (
+                          <div
+                            role="group"
+                            aria-label="确认卸载此托管 Java"
+                            className="flex items-center gap-1 pl-2 pr-0.5 h-7 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] animate-fade-in"
+                          >
+                            <span className="text-rose-600 dark:text-rose-300 whitespace-nowrap">
+                              卸载此 Java？
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isBusyUninstall}
+                              onClick={async () => {
+                                setBusyUninstallPath(rt.path);
+                                await uninstallManagedJava(rt.managedId, rt.installDir!);
+                                setBusyUninstallPath(null);
+                                setUninstallingPath(null);
+                              }}
+                              className="btn btn-danger h-6 px-2 rounded-md text-[11px]"
+                            >
+                              {isBusyUninstall ? <Loader2 className="!w-3 !h-3 animate-spin" /> : "确认卸载"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusyUninstall}
+                              onClick={() => setUninstallingPath(null)}
+                              className="btn btn-ghost h-6 px-2 rounded-md text-[11px]"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <Tooltip content="卸载此 CraftShelf 托管 Java（删除托管目录）">
+                            <button
+                              type="button"
+                              onClick={() => setUninstallingPath(rt.path)}
+                              aria-label="卸载此托管 Java"
+                              className="btn-icon hover:!text-rose-500 hover:!bg-rose-500/10"
+                            >
+                              <Trash2 className="!w-3.5 !h-3.5" />
+                            </button>
+                          </Tooltip>
+                        )
+                      ) : rt.source === JAVA_STORAGE_CONFIG.customSourceLabel ? (
+                        <Tooltip content="移除此手动添加的 Java 记录（不删除磁盘文件）">
                           <button
                             type="button"
                             onClick={() => void removeCustomJava(rt.path)}
@@ -502,7 +662,7 @@ export function EnvironmentView() {
                             <Trash2 className="!w-3.5 !h-3.5" />
                           </button>
                         </Tooltip>
-                      )}
+                      ) : null}
                     </div>
                   </div>
                 );

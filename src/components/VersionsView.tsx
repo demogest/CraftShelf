@@ -83,6 +83,7 @@ export function VersionsView() {
   const deleteVersion = useAppStore((s) => s.deleteVersion);
   const linkVersionModsAsPreset = useAppStore((s) => s.linkVersionModsAsPreset);
   const setActiveView = useAppStore((s) => s.setActiveView);
+  const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
   const pushToast = useAppStore((s) => s.pushToast);
   const launchProfile = useAppStore((s) => s.launchProfile);
   const saveLaunchProfile = useAppStore((s) => s.saveLaunchProfile);
@@ -583,7 +584,7 @@ export function VersionsView() {
                     {/* Java Compat Indicator */}
                     <Tooltip content={ver.javaCompat.message}>
                       <div
-                        className={`h-7 px-2.5 rounded-lg text-[11px] flex items-center gap-1.5 border ${
+                        className={`min-h-7 px-2.5 py-1 rounded-lg text-[11px] flex items-center justify-between gap-2 border ${
                           ver.javaCompat.status === "ok"
                             ? "bg-[var(--accent-soft)] border-emerald-500/20 text-[var(--accent-text)]"
                             : ver.javaCompat.status === "warning"
@@ -591,15 +592,27 @@ export function VersionsView() {
                               : "bg-rose-500/10 border-rose-500/25 text-rose-600 dark:text-rose-300"
                         }`}
                       >
-                        {ver.javaCompat.status === "ok" ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                        ) : ver.javaCompat.status === "warning" ? (
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        ) : (
-                          <XCircle className="w-3.5 h-3.5 shrink-0" />
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {ver.javaCompat.status === "ok" ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          ) : ver.javaCompat.status === "warning" ? (
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <Cpu className="w-3 h-3 shrink-0 opacity-75" />
+                          <span className="truncate">{ver.javaCompat.message}</span>
+                        </div>
+                        {ver.javaCompat.status !== "ok" && (
+                          <button
+                            type="button"
+                            onClick={() => openInstallJavaModal(ver.javaCompat.recommendedMajor)}
+                            className="shrink-0 h-5 px-2 rounded-md text-[10px] font-semibold bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-strong)] inline-flex items-center gap-1 transition-colors"
+                          >
+                            <Download className="w-2.5 h-2.5" />
+                            安装 Java {ver.javaCompat.recommendedMajor}
+                          </button>
                         )}
-                        <Cpu className="w-3 h-3 shrink-0 opacity-75" />
-                        <span className="truncate">{ver.javaCompat.message}</span>
                       </div>
                     </Tooltip>
                   </div>
