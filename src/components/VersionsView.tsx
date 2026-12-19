@@ -7,8 +7,10 @@ import {
   FolderOpen,
   FolderPlus,
   Gamepad2,
+  HardDrive,
   Layers,
   Loader2,
+  MemoryStick,
   Play,
   Puzzle,
   RefreshCw,
@@ -26,6 +28,7 @@ import type { InstalledVersion, VersionAddon } from "../types";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
 import { InstallVersionModal } from "./modals/InstallVersionModal";
 import { ManageAddonsModal } from "./modals/ManageAddonsModal";
+import { Tooltip } from "./ui/Tooltip";
 
 function getAddonBadgeClass(kind: string): string {
   switch (kind.toLowerCase()) {
@@ -60,6 +63,13 @@ function getAddonLabel(addon: VersionAddon): string {
 }
 
 const RAM_OPTIONS_MB = [2048, 3072, 4096, 6144, 8192, 12288, 16384];
+
+/** Secondary toolbar button (header) — same 32px height as selects and the primary CTA. */
+const TOOLBAR_BTN = "btn btn-secondary";
+
+/** Small resource-folder chip inside a version card. */
+const RESOURCE_CHIP =
+  "h-6 inline-flex items-center gap-1 px-2 rounded-lg bg-[var(--bg-elevated)] border border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap";
 
 export function VersionsView() {
   const config = useAppStore((s) => s.config);
@@ -182,94 +192,105 @@ export function VersionsView() {
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Header */}
-      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <Gamepad2 className="w-5 h-5 text-emerald-500 shrink-0" />
-            <h1 className="text-lg font-bold text-[var(--text-primary)]">游戏版本管理</h1>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] text-[var(--text-muted)] tabular-nums">
-              {installedVersions.length} 个版本
-            </span>
+      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <div className="min-w-0 flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+            <Gamepad2 className="w-5 h-5" />
           </div>
-          <p className="text-xs text-[var(--text-secondary)]">
-            自动识别 Forge / NeoForge / Fabric / Quilt / OptiFine 等组件栈、Java 兼容性与版本隔离目录。
-          </p>
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg font-bold tracking-tight leading-6 text-[var(--text-primary)]">游戏版本管理</h1>
+              <span className="badge tabular-nums">{installedVersions.length} 个版本</span>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              自动识别 Forge / NeoForge / Fabric / Quilt / OptiFine 等组件栈、Java 兼容性与版本隔离目录。
+            </p>
+          </div>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           {gameRoots.length > 0 && (
-            <select
-              value={activeRoot?.id ?? ""}
-              onChange={(e) => void selectGameRoot(e.target.value)}
-              className="px-3 py-1.5 rounded-xl text-xs bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] max-w-[200px] xl:max-w-[240px]"
+            <Tooltip
+              content={activeRoot ? `当前游戏目录：${activeRoot.path}` : "切换游戏根目录"}
+              side="bottom"
             >
-              {gameRoots.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name} ({r.versionCount})
-                </option>
-              ))}
-            </select>
+              <select
+                value={activeRoot?.id ?? ""}
+                onChange={(e) => void selectGameRoot(e.target.value)}
+                aria-label="当前游戏根目录"
+                className="input h-8 w-auto pr-2 max-w-[200px] xl:max-w-[240px] truncate"
+              >
+                {gameRoots.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} ({r.versionCount})
+                  </option>
+                ))}
+              </select>
+            </Tooltip>
           )}
 
-          <button
-            type="button"
-            onClick={() => void handleAddRoot()}
-            title="手动选择其他磁盘的 .minecraft 根目录（如 D:\Minecraft）"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
-          >
-            <FolderPlus className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-            自选游戏目录
-          </button>
+          <Tooltip content="手动选择其他磁盘的 .minecraft 根目录（如 D:\Minecraft）" side="bottom">
+            <button type="button" onClick={() => void handleAddRoot()} className={TOOLBAR_BTN}>
+              <FolderPlus className="text-sky-600 dark:text-sky-400" />
+              自选游戏目录
+            </button>
+          </Tooltip>
 
-          <button
-            type="button"
-            onClick={() => void handleUsePortableMcDir()}
-            title="在 CraftShelf 所在目录直接创建便携 .minecraft 文件夹，不占 C 盘"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            程序目录建库
-          </button>
+          <Tooltip content="在 CraftShelf 所在目录直接创建便携 .minecraft 文件夹，不占 C 盘" side="bottom">
+            <button type="button" onClick={() => void handleUsePortableMcDir()} className={TOOLBAR_BTN}>
+              <FolderOpen className="text-[var(--accent-text)]" />
+              程序目录建库
+            </button>
+          </Tooltip>
 
-          <button
-            type="button"
-            onClick={() => void refreshInstalledVersions()}
-            title="重新扫描当前目录版本"
-            aria-label="重新扫描当前目录版本"
-            className="p-1.5 rounded-xl bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${versionsLoading ? "animate-spin" : ""}`} />
-          </button>
+          <Tooltip content={versionsLoading ? "正在扫描..." : "重新扫描当前目录版本"} side="bottom">
+            <button
+              type="button"
+              onClick={() => void refreshInstalledVersions()}
+              aria-label="重新扫描当前目录版本"
+              className="btn btn-secondary w-8 px-0 text-[var(--text-secondary)]"
+            >
+              <RefreshCw className={versionsLoading ? "animate-spin text-[var(--accent)]" : ""} />
+            </button>
+          </Tooltip>
 
-          <button
-            type="button"
-            disabled={!activeRoot}
-            onClick={() => setShowInstallModal(true)}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white shadow-md shadow-emerald-500/20 disabled:opacity-45 transition-colors"
+          <Tooltip
+            content={activeRoot ? "下载并安装新的 Minecraft 版本及加载器" : "请先添加或选择 .minecraft 游戏目录"}
+            side="bottom"
           >
-            <Download className="w-3.5 h-3.5" />
-            安装新版本
-          </button>
+            <span className="inline-flex">
+              <button
+                type="button"
+                disabled={!activeRoot}
+                onClick={() => setShowInstallModal(true)}
+                className="btn btn-primary px-4"
+              >
+                <Download />
+                安装新版本
+              </button>
+            </span>
+          </Tooltip>
         </div>
       </div>
 
       {/* Sub-toolbar + Quick Launch Settings */}
       {activeRoot && (
-        <div className="shrink-0 px-6 py-2.5 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-app)]">
+        <div className="shrink-0 px-6 py-2.5 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-x-3 gap-y-2 bg-[var(--bg-app)]">
           <div className="flex items-center gap-2 flex-wrap flex-1 min-w-[260px]">
-            <div className="relative min-w-[180px] max-w-[240px] flex-1">
-              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <div className="relative min-w-[180px] max-w-[260px] flex-1">
+              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索版本名或组件..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:outline-none focus:border-emerald-500/60"
+                aria-label="搜索版本名或组件"
+                className="input h-8 pl-8 bg-[var(--bg-surface)]"
               />
             </div>
 
             {/* Quick Launch Player & Memory Bar */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs">
+            <div className="h-8 flex items-center gap-2 px-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] text-xs transition-all">
               <User className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
               <input
                 type="text"
@@ -277,11 +298,12 @@ export function VersionsView() {
                 onChange={(e) => setPlayerNameInput(e.target.value)}
                 onBlur={() => void handleSaveQuickLaunch()}
                 placeholder="离线玩家名"
-                title="离线模式游戏昵称"
-                className="w-24 bg-transparent text-[var(--text-primary)] focus:outline-none font-medium"
+                aria-label="离线玩家名"
+                className="w-24 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:outline-none font-medium"
               />
-              <span className="text-[var(--border-strong)]">|</span>
-              <span className="text-[11px] text-[var(--text-muted)] shrink-0">内存</span>
+              <span className="w-px h-4 bg-[var(--border-strong)] shrink-0" aria-hidden />
+              <MemoryStick className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+              <span className="sr-only">最大内存</span>
               <select
                 value={maxMemInput}
                 onChange={(e) => {
@@ -299,7 +321,8 @@ export function VersionsView() {
                   };
                   void saveLaunchProfile({ ...base, playerName: trimmedPlayer, maxMemoryMb: val });
                 }}
-                className="bg-transparent text-[var(--text-primary)] font-mono text-[11px] focus:outline-none"
+                aria-label="最大内存"
+                className="bg-transparent text-[var(--text-primary)] font-mono text-[11px] focus:outline-none focus-visible:outline-none"
               >
                 {RAM_OPTIONS_MB.map((mb) => (
                   <option key={mb} value={mb} className="bg-[var(--bg-surface)] text-[var(--text-primary)]">
@@ -318,65 +341,95 @@ export function VersionsView() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleOpenSubDir(activeRoot.path)}
-            className="text-[11px] font-mono text-[var(--text-muted)] hover:text-emerald-500 flex items-center gap-1 truncate max-w-md"
-          >
-            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{activeRoot.path}</span>
-          </button>
+          <Tooltip content={`在资源管理器中打开：\n${activeRoot.path}`} side="bottom">
+            <button
+              type="button"
+              onClick={() => void handleOpenSubDir(activeRoot.path)}
+              className="h-7 px-2 -mr-2 rounded-lg text-[11px] font-mono text-[var(--text-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--bg-hover)] flex items-center gap-1.5 min-w-0 max-w-md transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{activeRoot.path}</span>
+            </button>
+          </Tooltip>
         </div>
       )}
 
       {/* Main Content */}
       <div className="@container flex-1 overflow-y-auto px-6 py-4">
         {!activeRoot ? (
-          <div className="h-full min-h-[260px] flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border-strong)] p-8 text-center space-y-3">
-            <Gamepad2 className="w-10 h-10 text-emerald-500/70" />
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-              尚未发现 .minecraft 游戏根目录
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)] max-w-md">
-              可以手动选择一个已有的 `.minecraft` 目录，或前往「运行环境」页面重新扫描本机启动器（支持 PCL2、HMCL、官方、Prism、Modrinth）。
+          <div className="empty-state h-full min-h-[280px] rounded-2xl border-2 border-dashed border-[var(--border-strong)] p-8">
+            <div className="empty-state-icon text-[var(--accent)]">
+              <Gamepad2 />
+            </div>
+            <h3 className="empty-state-title">尚未发现 .minecraft 游戏根目录</h3>
+            <p className="text-[var(--text-secondary)] max-w-md">
+              可以手动选择一个已有的 <code className="text-[11px]">.minecraft</code> 目录，或前往「运行环境」页面重新扫描本机启动器（支持 PCL2、HMCL、官方、Prism、Modrinth）。
             </p>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleAddRoot()}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white"
-              >
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+              <button type="button" onClick={() => void handleAddRoot()} className="btn btn-primary">
+                <FolderPlus />
                 手动选择 .minecraft 目录
               </button>
               <button
                 type="button"
                 onClick={() => setActiveView("environment")}
-                className="px-4 py-2 rounded-xl text-xs font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+                className="btn btn-secondary"
               >
                 前往运行环境检测
               </button>
             </div>
           </div>
         ) : versionsLoading ? (
-          <div className="py-16 flex flex-col items-center gap-2 text-xs text-[var(--text-muted)]">
-            <Loader2 className="w-6 h-6 animate-spin text-emerald-500" />
-            <span>正在深度解析版本配置与组件栈...</span>
+          <div className="space-y-3" aria-busy>
+            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]" role="status">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+              <span>正在深度解析版本配置与组件栈...</span>
+            </div>
+            <div className="grid grid-cols-1 @[780px]:grid-cols-2 gap-3.5">
+              {Array.from({ length: Math.min(Math.max(installedVersions.length, 2), 4) }).map((_, idx) => (
+                <div key={idx} aria-hidden className="card p-4 flex flex-col gap-3.5">
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <div className="skeleton h-4 w-32" />
+                      <div className="skeleton h-4 w-16" />
+                    </div>
+                    <div className="flex gap-1.5">
+                      <div className="skeleton h-5 w-20" />
+                      <div className="skeleton h-5 w-16" />
+                    </div>
+                    <div className="skeleton h-7 w-full rounded-xl" />
+                  </div>
+                  <div className="pt-2.5 border-t border-[var(--border-subtle)] flex gap-1.5">
+                    <div className="skeleton h-6 w-14" />
+                    <div className="skeleton h-6 w-12" />
+                    <div className="skeleton h-6 w-12" />
+                  </div>
+                  <div className="skeleton h-9 w-full rounded-xl" />
+                </div>
+              ))}
+            </div>
           </div>
         ) : filtered.length === 0 ? (
-          <div className="py-16 text-center space-y-3">
-            <Sparkles className="w-8 h-8 text-[var(--text-muted)] mx-auto opacity-50" />
-            <p className="text-sm text-[var(--text-muted)]">
+          <div className="empty-state py-16">
+            <div className="empty-state-icon">
+              {installedVersions.length === 0 ? <Sparkles /> : <Search />}
+            </div>
+            <p className="empty-state-title">
+              {installedVersions.length === 0 ? "还没有已安装的游戏版本" : "没有匹配搜索条件的游戏版本"}
+            </p>
+            <p className="max-w-sm">
               {installedVersions.length === 0
-                ? "该 .minecraft/versions 下还没有任何已安装的游戏版本"
-                : "没有匹配搜索条件的游戏版本"}
+                ? "该 .minecraft/versions 下还没有任何已安装的游戏版本，可一键下载原版或带加载器的版本。"
+                : `未找到包含「${query.trim()}」的版本名、MC 版本或组件。`}
             </p>
             {installedVersions.length === 0 && (
               <button
                 type="button"
                 onClick={() => setShowInstallModal(true)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white"
+                className="btn btn-primary mt-2"
               >
-                + 安装第一个游戏版本
+                <Download />
+                安装第一个游戏版本
               </button>
             )}
           </div>
@@ -390,7 +443,7 @@ export function VersionsView() {
               return (
                 <div
                   key={ver.id}
-                  className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] p-4 flex flex-col justify-between gap-3.5 transition-all animate-fade-in"
+                  className="card p-4 flex flex-col justify-between gap-3.5 hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-md)] transition-[border-color,box-shadow] animate-fade-in"
                 >
                   {/* Top: Version Name + MC + Addons */}
                   <div className="space-y-2.5">
@@ -407,85 +460,99 @@ export function VersionsView() {
                                 if (e.key === "Enter") void handleConfirmRename(ver);
                                 if (e.key === "Escape") setRenamingId(null);
                               }}
-                              className="px-2 py-1 rounded-lg text-xs bg-[var(--bg-elevated)] border border-emerald-500 text-[var(--text-primary)] focus:outline-none"
+                              aria-label="新版本名称"
+                              placeholder="输入新的版本名称"
+                              className="input input-sm flex-1 min-w-0"
                             />
                             <button
                               type="button"
                               onClick={() => void handleConfirmRename(ver)}
-                              className="px-2 py-1 rounded-lg text-xs font-semibold bg-emerald-500 text-white"
+                              className="btn btn-sm btn-primary"
                             >
                               确定
                             </button>
                             <button
                               type="button"
                               onClick={() => setRenamingId(null)}
-                              className="px-2 py-1 rounded-lg text-xs text-[var(--text-muted)]"
+                              className="btn btn-sm btn-ghost"
                             >
                               取消
                             </button>
                           </div>
                         ) : (
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <h3 className="text-sm font-bold text-[var(--text-primary)] truncate">
+                          <div className="flex items-center gap-2 flex-wrap min-w-0">
+                            <h3
+                              title={ver.id}
+                              className="min-w-0 max-w-full text-sm font-bold leading-snug text-[var(--text-primary)] truncate"
+                            >
                               {ver.id}
                             </h3>
-                            <span className="px-2 py-0.5 rounded-md text-[11px] font-mono font-medium bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                              MC {ver.mcVersion}
-                            </span>
-                            <span
-                              className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium ${
+                            <span className="badge font-mono font-medium text-[11px]">MC {ver.mcVersion}</span>
+                            <Tooltip
+                              content={
                                 ver.isIsolated
-                                  ? "bg-sky-500/12 text-sky-600 dark:text-sky-300"
-                                  : "bg-slate-500/12 text-[var(--text-muted)]"
-                              }`}
+                                  ? "版本隔离：mods / 存档 / 资源包位于该版本自己的文件夹"
+                                  : "共享目录：mods / 存档 / 资源包与同根目录下其他版本共用"
+                              }
                             >
-                              {ver.isIsolated ? "版本隔离" : "共享目录"}
-                            </span>
+                              <span className={`badge font-medium ${ver.isIsolated ? "badge-info" : ""}`}>
+                                {ver.isIsolated ? "版本隔离" : "共享目录"}
+                              </span>
+                            </Tooltip>
                           </div>
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          title="重命名版本"
-                          onClick={() => {
-                            setRenamingId(ver.id);
-                            setRenameInput(ver.id);
-                          }}
-                          className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                      <div className="flex items-center gap-0.5 shrink-0 -mr-1 -mt-0.5">
+                        <Tooltip content="重命名版本">
+                            <button
+                              type="button"
+                              aria-label="重命名版本"
+                              onClick={() => {
+                                setRenamingId(ver.id);
+                                setRenameInput(ver.id);
+                              }}
+                              className="btn-icon"
+                            >
+                              <Edit3 className="!w-3.5 !h-3.5" />
+                            </button>
+                          </Tooltip>
                         {isDeleting ? (
-                          <div className="flex items-center gap-1 bg-rose-500/15 border border-rose-500/30 rounded-lg px-2 py-0.5 text-[11px]">
+                          <div
+                            role="group"
+                            aria-label="确认删除该版本"
+                            className="flex items-center gap-1 pl-2 pr-0.5 h-7 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] animate-fade-in"
+                          >
+                            <span className="text-rose-600 dark:text-rose-300 whitespace-nowrap">删除此版本？</span>
                             <button
                               type="button"
                               onClick={() => {
                                 setDeletingId(null);
                                 void deleteVersion(ver.rootPath, ver.id);
                               }}
-                              className="text-rose-500 font-semibold hover:underline"
+                              className="btn btn-danger h-6 px-2 rounded-md text-[11px]"
                             >
-                              确认删
+                              确认删除
                             </button>
                             <button
                               type="button"
                               onClick={() => setDeletingId(null)}
-                              className="text-[var(--text-muted)]"
+                              className="btn btn-ghost h-6 px-2 rounded-md text-[11px]"
                             >
                               取消
                             </button>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            title="删除该版本"
-                            onClick={() => setDeletingId(ver.id)}
-                            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <Tooltip content="删除该版本">
+                            <button
+                              type="button"
+                              aria-label="删除该版本"
+                              onClick={() => setDeletingId(ver.id)}
+                              className="btn-icon hover:!text-rose-500 hover:!bg-rose-500/10"
+                            >
+                              <Trash2 className="!w-3.5 !h-3.5" />
+                            </button>
+                          </Tooltip>
                         )}
                       </div>
                     </div>
@@ -493,87 +560,75 @@ export function VersionsView() {
                     {/* Installed Component Stack */}
                     <div className="flex items-center gap-1.5 flex-wrap">
                       {ver.addons.length === 0 ? (
-                        <span className="px-2 py-0.5 rounded-md text-[11px] bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
-                          纯净原版
-                        </span>
+                        <span className="badge font-medium text-[11px] text-[var(--text-muted)]">纯净原版</span>
                       ) : (
                         ver.addons.map((addon, idx) => (
-                          <span
+                          <Tooltip
                             key={`${addon.kind}-${idx}`}
-                            title={
+                            content={
                               addon.installMode === "mod_jar"
                                 ? `以 mods/ 插件形式安装 (${addon.fileName ?? ""})`
                                 : "集成于 version.json"
                             }
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${getAddonBadgeClass(
-                              addon.kind,
-                            )}`}
                           >
-                            {getAddonLabel(addon)}
-                            {addon.installMode === "mod_jar" ? " · Mod" : ""}
-                          </span>
+                            <span className={`badge font-medium text-[11px] ${getAddonBadgeClass(addon.kind)}`}>
+                              {getAddonLabel(addon)}
+                              {addon.installMode === "mod_jar" ? " · Mod" : ""}
+                            </span>
+                          </Tooltip>
                         ))
                       )}
                     </div>
 
                     {/* Java Compat Indicator */}
-                    <div
-                      title={ver.javaCompat.message}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] flex items-center gap-1.5 border ${
-                        ver.javaCompat.status === "ok"
-                          ? "bg-emerald-500/8 border-emerald-500/20 text-emerald-600 dark:text-emerald-300"
-                          : ver.javaCompat.status === "warning"
-                            ? "bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-300"
-                            : "bg-rose-500/10 border-rose-500/25 text-rose-500 dark:text-rose-300"
-                      }`}
-                    >
-                      {ver.javaCompat.status === "ok" ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      ) : ver.javaCompat.status === "warning" ? (
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      ) : (
-                        <XCircle className="w-3.5 h-3.5 shrink-0" />
-                      )}
-                      <Cpu className="w-3 h-3 shrink-0 opacity-75" />
-                      <span className="truncate">{ver.javaCompat.message}</span>
-                    </div>
+                    <Tooltip content={ver.javaCompat.message}>
+                      <div
+                        className={`h-7 px-2.5 rounded-lg text-[11px] flex items-center gap-1.5 border ${
+                          ver.javaCompat.status === "ok"
+                            ? "bg-[var(--accent-soft)] border-emerald-500/20 text-[var(--accent-text)]"
+                            : ver.javaCompat.status === "warning"
+                              ? "bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-300"
+                              : "bg-rose-500/10 border-rose-500/25 text-rose-600 dark:text-rose-300"
+                        }`}
+                      >
+                        {ver.javaCompat.status === "ok" ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        ) : ver.javaCompat.status === "warning" ? (
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <Cpu className="w-3 h-3 shrink-0 opacity-75" />
+                        <span className="truncate">{ver.javaCompat.message}</span>
+                      </div>
+                    </Tooltip>
                   </div>
 
                   {/* Resource Quick Chips */}
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] text-[11px]">
+                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--border-subtle)] text-[11px]">
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenSubDir(ver.modsDir)}
-                        className="px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        Mods {ver.modCount}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenSubDir(baseResourceDir, "shaderpacks")}
-                        className="px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        光影 {ver.shaderCount}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenSubDir(baseResourceDir, "resourcepacks")}
-                        className="px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        材质 {ver.resourcepackCount}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenSubDir(baseResourceDir, "saves")}
-                        className="px-2 py-1 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        存档 {ver.saveCount}
-                      </button>
+                      {(
+                        [
+                          ["Mods", ver.modCount, "打开 mods 文件夹", () => void handleOpenSubDir(ver.modsDir)],
+                          ["光影", ver.shaderCount, "打开 shaderpacks 文件夹", () => void handleOpenSubDir(baseResourceDir, "shaderpacks")],
+                          ["材质", ver.resourcepackCount, "打开 resourcepacks 文件夹", () => void handleOpenSubDir(baseResourceDir, "resourcepacks")],
+                          ["存档", ver.saveCount, "打开 saves 文件夹", () => void handleOpenSubDir(baseResourceDir, "saves")],
+                        ] as const
+                      ).map(([label, count, tip, onOpen]) => (
+                        <Tooltip key={label} content={tip}>
+                          <button type="button" onClick={onOpen} className={RESOURCE_CHIP}>
+                            {label}
+                            <span className="font-semibold tabular-nums text-[var(--text-primary)]">{count}</span>
+                          </button>
+                        </Tooltip>
+                      ))}
                     </div>
-                    <span className="text-[var(--text-muted)] tabular-nums shrink-0">
-                      {formatBytes(ver.totalSize)}
-                    </span>
+                    <Tooltip content="该版本占用的磁盘空间">
+                      <span className="flex items-center gap-1 text-[var(--text-muted)] tabular-nums shrink-0">
+                        <HardDrive className="w-3 h-3" />
+                        {formatBytes(ver.totalSize)}
+                      </span>
+                    </Tooltip>
                   </div>
 
                   {/* Action Buttons */}
@@ -587,54 +642,74 @@ export function VersionsView() {
                     return (
                       <div className="space-y-2">
                         {runningInst ? (
-                          <button
-                            type="button"
-                            onClick={() => void stopRunningGame(runningInst.instanceId)}
-                            className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold bg-rose-500/15 hover:bg-rose-500 text-rose-500 hover:text-white border border-rose-500/35 transition-colors"
-                          >
-                            <Square className="w-3.5 h-3.5 fill-current" />
-                            运行中 (PID {runningInst.pid}) · 点击强制停止
-                          </button>
+                          <Tooltip content={`强制结束进程 PID ${runningInst.pid}，未保存的游戏进度可能丢失`}>
+                            <button
+                              type="button"
+                              onClick={() => void stopRunningGame(runningInst.instanceId)}
+                              className="btn btn-lg w-full font-semibold bg-rose-500/12 hover:bg-rose-500 text-rose-600 dark:text-rose-300 hover:text-white dark:hover:text-white border-rose-500/35 hover:border-rose-500"
+                            >
+                              <span className="relative flex w-2 h-2 shrink-0" aria-hidden>
+                                <span className="absolute inline-flex w-full h-full rounded-full bg-rose-500 opacity-60 motion-safe:animate-ping" />
+                                <span className="relative inline-flex w-2 h-2 rounded-full bg-rose-500" />
+                              </span>
+                              <span className="truncate">
+                                运行中 (PID {runningInst.pid}) · 点击强制停止
+                              </span>
+                              <Square className="fill-current !w-3 !h-3" />
+                            </button>
+                          </Tooltip>
                         ) : (
-                          <button
-                            type="button"
-                            disabled={Boolean(launchingVersionId)}
-                            onClick={() =>
-                              void launchGameVersion({
-                                rootPath: ver.rootPath,
-                                versionId: ver.id,
-                                playerName: playerNameInput.trim() || "Player",
-                                maxMemoryMb: Number(maxMemInput) || 4096,
-                              })
+                          <Tooltip
+                            content={
+                              launchingVersionId && !isLaunching ? "另一个版本正在启动中，请稍候" : null
                             }
-                            className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white shadow-sm shadow-emerald-500/20 disabled:opacity-50 transition-colors"
                           >
-                            {isLaunching ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Play className="w-3.5 h-3.5 fill-current" />
-                            )}
-                            {isLaunching ? "正在补全并启动..." : "一键启动游戏"}
-                          </button>
+                            <span className="flex w-full">
+                              <button
+                                type="button"
+                                disabled={Boolean(launchingVersionId)}
+                                onClick={() =>
+                                  void launchGameVersion({
+                                    rootPath: ver.rootPath,
+                                    versionId: ver.id,
+                                    playerName: playerNameInput.trim() || "Player",
+                                    maxMemoryMb: Number(maxMemInput) || 4096,
+                                  })
+                                }
+                                className={`btn btn-lg btn-primary w-full ${isLaunching ? "disabled:opacity-80 cursor-wait" : ""}`}
+                              >
+                                {isLaunching ? (
+                                  <Loader2 className="animate-spin" />
+                                ) : (
+                                  <Play className="fill-current" />
+                                )}
+                                {isLaunching ? "正在补全并启动..." : "一键启动游戏"}
+                              </button>
+                            </span>
+                          </Tooltip>
                         )}
                         <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setManagingVersion(ver)}
-                            className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl text-xs font-medium bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] transition-colors"
-                          >
-                            <Puzzle className="w-3.5 h-3.5 text-violet-400" />
-                            管理插件 / 加载器
-                          </button>
+                          <Tooltip content="安装、升级或移除 Forge / Fabric / OptiFine 等组件">
+                            <button
+                              type="button"
+                              onClick={() => setManagingVersion(ver)}
+                              className="btn btn-secondary min-w-0"
+                            >
+                              <Puzzle className="text-violet-500 dark:text-violet-400" />
+                              <span className="truncate">管理插件 / 加载器</span>
+                            </button>
+                          </Tooltip>
 
-                          <button
-                            type="button"
-                            onClick={() => void linkVersionModsAsPreset(ver)}
-                            className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl text-xs font-medium bg-[var(--bg-elevated)] hover:bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30 transition-colors"
-                          >
-                            <Layers className="w-3.5 h-3.5" />
-                            接入 Mod 预设
-                          </button>
+                          <Tooltip content="将该版本的 mods 文件夹接入为一个 Mod 预设，便于统一管理">
+                            <button
+                              type="button"
+                              onClick={() => void linkVersionModsAsPreset(ver)}
+                              className="btn btn-soft min-w-0"
+                            >
+                              <Layers />
+                              <span className="truncate">接入 Mod 预设</span>
+                            </button>
+                          </Tooltip>
                         </div>
                       </div>
                     );

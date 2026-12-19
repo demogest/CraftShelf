@@ -1,5 +1,36 @@
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from "lucide-react";
-import { useAppStore } from "../store/useAppStore";
+import { useEffect, useState } from "react";
+import { useAppStore, type ToastItem } from "../store/useAppStore";
+
+/** Must match the auto-dismiss timeout in useAppStore.pushToast. */
+const TOAST_LIFETIME_MS = 4200;
+const EXIT_MS = 180;
+
+type RenderedToast = ToastItem & { leaving?: boolean };
+
+const VARIANTS: Record<
+  ToastItem["type"],
+  { icon: typeof Info; tile: string; bar: string; label: string }
+> = {
+  success: {
+    icon: CheckCircle2,
+    tile: "bg-emerald-500/15 text-emerald-500",
+    bar: "bg-emerald-500",
+    label: "成功",
+  },
+  error: {
+    icon: AlertCircle,
+    tile: "bg-rose-500/15 text-rose-500",
+    bar: "bg-rose-500",
+    label: "错误",
+  },
+  info: {
+    icon: Info,
+    tile: "bg-sky-500/15 text-sky-500",
+    bar: "bg-sky-500",
+    label: "提示",
+  },
+};
 
 export function ProgressToast() {
   const progress = useAppStore((s) => s.progress);
@@ -9,6 +40,31 @@ export function ProgressToast() {
   const hasGameLogs = useAppStore((s) => s.gameLogs.length > 0);
   const showConsole = useAppStore((s) => s.showConsole);
 
+  // Keep removed toasts mounted briefly so they can animate out.
+  const [rendered, setRendered] = useState<RenderedToast[]>(toasts);
+
+  useEffect(() => {
+    setRendered((prev) => {
+      const liveIds = new Set(toasts.map((t) => t.id));
+      const next: RenderedToast[] = prev.map((t) =>
+        liveIds.has(t.id) || t.leaving ? t : { ...t, leaving: true },
+      );
+      for (const t of toasts) {
+        if (!prev.some((p) => p.id === t.id)) next.push(t);
+      }
+      return next;
+    });
+  }, [toasts]);
+
+  const hasLeaving = rendered.some((t) => t.leaving);
+  useEffect(() => {
+    if (!hasLeaving) return;
+    const timer = window.setTimeout(() => {
+      setRendered((prev) => prev.filter((t) => !t.leaving));
+    }, EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [hasLeaving, rendered]);
+
   const hasConsoleBar = hasRunningGames || hasGameLogs;
   const bottomOffsetClass = !hasConsoleBar
     ? "bottom-4"
@@ -16,68 +72,97 @@ export function ProgressToast() {
       ? "bottom-[244px]"
       : "bottom-14";
 
+  const hasTotal = Boolean(progress && progress.total > 0);
   const pct =
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.current / progress.total) * 100))
       : 0;
 
-  if (!progress && toasts.length === 0) return null;
+  if (!progress && rendered.length === 0) return null;
 
   return (
     <div
-      className={`fixed ${bottomOffsetClass} right-4 z-50 flex flex-col items-end gap-2 pointer-events-none max-w-sm transition-[bottom] duration-200`}
+      className={`fixed ${bottomOffsetClass} right-4 z-50 flex flex-col items-end gap-2 pointer-events-none w-[340px] max-w-[calc(100vw-2rem)] transition-[bottom] duration-200`}
     >
       {progress && (
-        <div className="pointer-events-auto w-80 rounded-2xl bg-[var(--bg-surface)] border border-emerald-500/40 shadow-xl p-3.5 space-y-2 animate-fade-in">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="flex items-center gap-2 font-medium text-[var(--text-primary)] truncate">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500 shrink-0" />
-              <span className="truncate">{progress.label || "正在处理..."}</span>
+        <div
+          className="pointer-events-auto w-full rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] px-3.5 py-3 space-y-2.5 animate-toast-in"
+        >
+          <div className="flex items-center gap-2.5 text-xs">
+            <span className="w-7 h-7 rounded-lg bg-emerald-500/15 text-emerald-500 grid place-items-center shrink-0">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
             </span>
-            <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400 shrink-0 tabular-nums">
-              {progress.current}/{progress.total}
+            <span className="flex-1 min-w-0 font-medium text-[var(--text-primary)] truncate">
+              {progress.label || "正在处理..."}
             </span>
+            {hasTotal && (
+              <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0 tabular-nums">
+                <span className="text-[var(--accent-text)] font-semibold">{pct}%</span>
+                <span className="mx-1 opacity-50">·</span>
+                {progress.current}/{progress.total}
+              </span>
+            )}
           </div>
-          <div className="h-1.5 rounded-full bg-[var(--bg-elevated)] overflow-hidden">
-            <div
-              className="h-full bg-emerald-500 transition-all duration-150"
-              style={{ width: `${pct}%` }}
-            />
+          <div
+            className="h-1.5 rounded-full bg-[var(--bg-elevated)] overflow-hidden"
+            role="progressbar"
+            aria-label={progress.label || "正在处理"}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={hasTotal ? pct : undefined}
+          >
+            {hasTotal ? (
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-200 ease-out"
+                style={{ width: `${pct}%` }}
+              />
+            ) : (
+              <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-emerald-500/0 via-emerald-500 to-emerald-500/0 motion-safe:animate-[progressIndeterminate_1.2s_ease-in-out_infinite]" />
+            )}
           </div>
         </div>
       )}
 
-      {toasts.map((t) => (
-        <div
-          key={t.id}
-          role="status"
-          aria-live={t.type === "error" ? "assertive" : "polite"}
-          className={`pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl border shadow-lg text-xs max-w-sm animate-fade-in bg-[var(--bg-surface)] ${
-            t.type === "success"
-              ? "border-emerald-500/45 text-[var(--text-primary)]"
-              : t.type === "error"
-                ? "border-rose-500/45 text-rose-600 dark:text-rose-300"
-                : "border-[var(--border-strong)] text-[var(--text-primary)]"
-          }`}
-        >
-          {t.type === "success" ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-          ) : t.type === "error" ? (
-            <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-          ) : (
-            <Info className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
-          )}
-          <span className="flex-1 leading-relaxed break-words">{t.message}</span>
-          <button
-            type="button"
-            aria-label="关闭通知"
-            onClick={() => dismissToast(t.id)}
-            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0 rounded p-0.5"
+      {rendered.map((t) => {
+        const v = VARIANTS[t.type] ?? VARIANTS.info;
+        const Icon = v.icon;
+        return (
+          <div
+            key={t.id}
+            role={t.type === "error" ? "alert" : "status"}
+            aria-live={t.type === "error" ? "assertive" : "polite"}
+            className={`pointer-events-auto relative w-full flex items-start gap-2.5 pl-3 pr-2 py-2.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-lg)] text-xs overflow-hidden ${
+              t.leaving ? "animate-toast-out" : "animate-toast-in"
+            }`}
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      ))}
+            <span
+              className={`w-6 h-6 rounded-lg grid place-items-center shrink-0 ${v.tile}`}
+              aria-hidden="true"
+            >
+              <Icon className="w-3.5 h-3.5" />
+            </span>
+            <span className="sr-only">{v.label}：</span>
+            <span className="flex-1 min-w-0 py-0.5 leading-5 text-[var(--text-primary)] break-words">
+              {t.message}
+            </span>
+            <button
+              type="button"
+              aria-label="关闭通知"
+              onClick={() => dismissToast(t.id)}
+              className="btn-icon btn-icon-sm -my-0.5"
+            >
+              <X />
+            </button>
+            {!t.leaving && (
+              <span
+                aria-hidden="true"
+                className={`absolute left-0 bottom-0 h-0.5 w-full origin-left opacity-60 ${v.bar}`}
+                style={{ animation: `toastCountdown ${TOAST_LIFETIME_MS}ms linear both` }}
+              />
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

@@ -11,16 +11,56 @@ import {
   Radar,
   Share2,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetSummary } from "../types";
 import { getLoaderStyle } from "../utils/format";
+import { Tooltip } from "./ui/Tooltip";
 
 interface SidebarProps {
   onCreatePreset: () => void;
   onExportPreset: (preset: PresetSummary) => void;
   onImportPresetClick: () => void;
 }
+
+interface NavItemProps {
+  active: boolean;
+  onClick: () => void;
+  icon: ReactNode;
+  label: string;
+  trailing?: ReactNode;
+}
+
+function NavItem({ active, onClick, icon, label, trailing }: NavItemProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-current={active ? "page" : undefined}
+      className={`group/nav relative w-full flex items-center justify-between gap-2 h-9 pl-3 pr-2 rounded-xl text-xs font-medium transition-colors border ${
+        active
+          ? "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+          : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        className={`absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-emerald-500 transition-opacity ${
+          active ? "opacity-100" : "opacity-0"
+        }`}
+      />
+      <span className="flex items-center gap-2.5 min-w-0">
+        <span className="shrink-0 flex">{icon}</span>
+        <span className="truncate">{label}</span>
+      </span>
+      {trailing}
+    </button>
+  );
+}
+
+const countChip =
+  "shrink-0 min-w-[22px] h-5 px-1.5 inline-flex items-center justify-center rounded-md bg-[var(--bg-elevated)] text-[10px] font-medium tabular-nums text-[var(--text-muted)]";
 
 export function Sidebar({
   onCreatePreset,
@@ -54,88 +94,66 @@ export function Sidebar({
   return (
     <aside className="w-60 xl:w-64 shrink-0 flex flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none">
       {/* Primary Module Switcher */}
-      <div className="p-2.5 border-b border-[var(--border-subtle)] space-y-1">
-        <button
-          type="button"
+      <nav aria-label="主导航" className="p-2.5 border-b border-[var(--border-subtle)] space-y-0.5">
+        <NavItem
+          active={activeView === "discover"}
           onClick={() => setActiveView("discover")}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-colors border ${
-            activeView === "discover"
-              ? "bg-emerald-500/12 border-emerald-500/45 text-emerald-700 dark:text-emerald-300 shadow-xs"
-              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Compass className="w-4 h-4 text-emerald-500" />
-            在线模组市场
-          </span>
-          <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-            下载
-          </span>
-        </button>
-
-        <button
-          type="button"
+          icon={<Compass className="w-4 h-4 text-emerald-500" />}
+          label="在线模组市场"
+          trailing={
+            <span className="shrink-0 h-5 px-1.5 inline-flex items-center rounded-md bg-emerald-500/15 text-[10px] font-semibold text-[var(--accent-text)]">
+              下载
+            </span>
+          }
+        />
+        <NavItem
+          active={activeView === "versions"}
           onClick={() => setActiveView("versions")}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-colors border ${
-            activeView === "versions"
-              ? "bg-[var(--bg-surface)] border-emerald-500/40 text-[var(--text-primary)] shadow-sm"
-              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Gamepad2 className="w-4 h-4 text-emerald-500" />
-            游戏版本管理
-          </span>
-          <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[11px] tabular-nums text-[var(--text-muted)]">
-            {versionCount}
-          </span>
-        </button>
-
-        <button
-          type="button"
+          icon={<Gamepad2 className="w-4 h-4 text-emerald-500" />}
+          label="游戏版本管理"
+          trailing={<span className={countChip}>{versionCount}</span>}
+        />
+        <NavItem
+          active={activeView === "environment"}
           onClick={() => setActiveView("environment")}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-colors border ${
-            activeView === "environment"
-              ? "bg-[var(--bg-surface)] border-emerald-500/40 text-[var(--text-primary)] shadow-sm"
-              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Radar className="w-4 h-4 text-sky-500" />
-            运行环境与目录
-          </span>
-          <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[11px] tabular-nums text-[var(--text-muted)]">
-            {javaCount} Java
-          </span>
-        </button>
-      </div>
+          icon={<Radar className="w-4 h-4 text-sky-500" />}
+          label="运行环境与目录"
+          trailing={<span className={countChip}>{javaCount} Java</span>}
+        />
+      </nav>
 
       {/* Presets Section Header */}
-      <div className="px-3.5 pt-3 pb-2 flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+      <div className="pl-4 pr-2.5 pt-3.5 pb-2 flex items-center justify-between">
+        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
           <Layers className="w-3.5 h-3.5" />
-          <span>模组预设 ({presets.length})</span>
+          <span>模组预设</span>
+          <span className="tabular-nums font-medium text-[var(--text-faint)]">{presets.length}</span>
         </div>
-        <button
-          type="button"
-          onClick={onCreatePreset}
-          title="新建预设"
-          className="w-6 h-6 rounded-md flex items-center justify-center bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500 hover:text-white transition-colors"
-        >
-          <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-        </button>
+        <Tooltip content="新建预设">
+          <button
+            type="button"
+            onClick={onCreatePreset}
+            aria-label="新建预设"
+            className="w-6 h-6 rounded-md flex items-center justify-center bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500 hover:text-white transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+          </button>
+        </Tooltip>
       </div>
 
       {/* Presets List */}
-      <div className="flex-1 overflow-y-auto px-2.5 space-y-1.5 pb-3">
+      <div className="flex-1 min-h-0 overflow-y-auto px-2.5 space-y-1 pb-3">
         {presets.length === 0 ? (
-          <div className="mx-1 mt-1 p-3.5 rounded-xl border border-dashed border-[var(--border-strong)] text-center space-y-2">
-            <p className="text-xs text-[var(--text-secondary)]">还没有任何模组预设</p>
-            <button
-              type="button"
-              onClick={onCreatePreset}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-white transition-colors"
-            >
+          <div className="mx-0.5 mt-1 px-3 py-5 rounded-xl border border-dashed border-[var(--border-strong)] text-center flex flex-col items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] grid place-items-center text-[var(--text-muted)]">
+              <Layers className="w-4 h-4" />
+            </div>
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-[var(--text-primary)]">还没有任何模组预设</p>
+              <p className="text-[11px] text-[var(--text-muted)]">预设 = 一套可一键切换的模组组合</p>
+            </div>
+            <button type="button" onClick={onCreatePreset} className="btn btn-primary btn-sm">
+              <Plus />
               创建第一个预设
             </button>
           </div>
@@ -150,75 +168,96 @@ export function Sidebar({
                 key={preset.id}
                 role="button"
                 tabIndex={0}
+                aria-current={isSelected ? "page" : undefined}
                 onClick={() => void selectPreset(preset.id)}
                 onKeyDown={(e) => {
+                  // Ignore keys from the inner clone/export buttons so they activate normally.
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     void selectPreset(preset.id);
                   }
                 }}
-                className={`group relative rounded-xl p-2.5 cursor-pointer transition-all border ${
+                className={`group relative rounded-xl px-2.5 py-2 cursor-pointer transition-colors border ${
                   isSelected
-                    ? "bg-[var(--bg-surface)] border-emerald-500/45 shadow-xs"
+                    ? "bg-[var(--bg-surface)] border-[var(--border-subtle)] shadow-[var(--shadow-sm)]"
                     : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
                 }`}
               >
-                <div className="flex items-start justify-between gap-2">
+                {isSelected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full"
+                    style={{ backgroundColor: preset.accentColor || "#10B981" }}
+                  />
+                )}
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <span
                       className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-black/10 dark:ring-white/10"
                       style={{ backgroundColor: preset.accentColor || "#10B981" }}
                     />
-                    <span className="text-sm font-medium text-[var(--text-primary)] truncate">
+                    <span
+                      className={`text-[13px] truncate ${
+                        isSelected
+                          ? "font-semibold text-[var(--text-primary)]"
+                          : "font-medium text-[var(--text-primary)]"
+                      }`}
+                    >
                       {preset.name}
                     </span>
                   </div>
                   {isActiveInGame && (
-                    <span
-                      title="当前已应用到游戏目录"
-                      className="shrink-0 flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                    >
-                      <CheckCircle2 className="w-3 h-3" />
-                      生效
-                    </span>
+                    <Tooltip content="当前已应用到游戏目录">
+                      <span className="shrink-0 flex items-center gap-0.5 h-[18px] text-[10px] font-semibold px-1.5 rounded-full bg-emerald-500/15 text-[var(--accent-text)]">
+                        <CheckCircle2 className="w-3 h-3" />
+                        生效
+                      </span>
+                    </Tooltip>
                   )}
                 </div>
 
-                <div className="mt-1.5 flex items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)] pl-4 min-h-[20px]">
+                <div className="mt-1 flex items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)] pl-[18px] min-h-[22px]">
                   <div className="flex items-center gap-1.5 min-w-0 truncate">
                     {preset.mcVersion && (
-                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[var(--text-secondary)] shrink-0">
+                      <span className="font-mono text-[10px] leading-4 px-1.5 rounded bg-[var(--bg-elevated)] text-[var(--text-secondary)] shrink-0">
                         {preset.mcVersion}
                       </span>
                     )}
                     <span className={`${loaderStyle.text} truncate`}>{loaderStyle.label}</span>
                   </div>
                   <div className="relative shrink-0 flex items-center justify-end">
-                    <span className="tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
-                      {preset.enabledMods}/{preset.totalMods}
+                    <span
+                      className="tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
+                      aria-label={`已启用 ${preset.enabledMods} / 共 ${preset.totalMods} 个模组`}
+                    >
+                      <span className="text-[var(--text-secondary)]">{preset.enabledMods}</span>
+                      <span className="opacity-60">/{preset.totalMods}</span>
                     </span>
                     <div
-                      className="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-0.5 shadow-xs"
+                      className="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-0.5 shadow-[var(--shadow-sm)]"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <button
-                        type="button"
-                        title="克隆预设"
-                        aria-label={`克隆预设 ${preset.name}`}
-                        onClick={() => void clonePreset(preset.id, `${preset.name} (副本)`)}
-                        className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        <Copy className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title="导出分享此预设"
-                        aria-label={`导出预设 ${preset.name}`}
-                        onClick={() => onExportPreset(preset)}
-                        className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-emerald-600 dark:hover:text-emerald-400"
-                      >
-                        <Share2 className="w-3 h-3" />
-                      </button>
+                      <Tooltip content="克隆预设">
+                        <button
+                          type="button"
+                          aria-label={`克隆预设 ${preset.name}`}
+                          onClick={() => void clonePreset(preset.id, `${preset.name} (副本)`)}
+                          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+                        >
+                          <Copy className="w-3 h-3" />
+                        </button>
+                      </Tooltip>
+                      <Tooltip content="导出分享此预设">
+                        <button
+                          type="button"
+                          aria-label={`导出预设 ${preset.name}`}
+                          onClick={() => onExportPreset(preset)}
+                          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+                        >
+                          <Share2 className="w-3 h-3" />
+                        </button>
+                      </Tooltip>
                     </div>
                   </div>
                 </div>
@@ -229,44 +268,43 @@ export function Sidebar({
       </div>
 
       {/* Bottom Actions */}
-      <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-1.5">
-        <button
-          type="button"
+      <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-2">
+        <NavItem
+          active={activeView === "library"}
           onClick={() => setActiveView("library")}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-colors border ${
-            activeView === "library"
-              ? "bg-[var(--bg-surface)] border-emerald-500/40 text-[var(--text-primary)] shadow-sm"
-              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Package className="w-4 h-4 text-violet-600 dark:text-violet-400" />
-            中央模组库
-          </span>
-          <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[11px] tabular-nums text-[var(--text-muted)]">
-            {libraryCount}
-          </span>
-        </button>
+          icon={<Package className="w-4 h-4 text-violet-600 dark:text-violet-400" />}
+          label="中央模组库"
+          trailing={<span className={countChip}>{libraryCount}</span>}
+        />
 
         <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={onImportPresetClick}
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] transition-colors"
-          >
-            <FolderUp className="w-3.5 h-3.5 text-sky-500" />
-            导入分享包
-          </button>
+          <Tooltip content="选择 .mcpreset.zip 分享包导入为新预设">
+            <button
+              type="button"
+              onClick={onImportPresetClick}
+              className="btn btn-secondary bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] px-2"
+            >
+              <FolderUp className="text-sky-500" />
+              导入分享包
+            </button>
+          </Tooltip>
 
-          <button
-            type="button"
-            onClick={() => void handleOpenGameDir()}
-            title="在资源管理器中打开游戏 mods 目录"
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+          <Tooltip
+            content={
+              config?.gameModsDir
+                ? `在资源管理器中打开\n${config.gameModsDir}`
+                : "在资源管理器中打开游戏 mods 目录"
+            }
           >
-            <ExternalLink className="w-3.5 h-3.5" />
-            打开目录
-          </button>
+            <button
+              type="button"
+              onClick={() => void handleOpenGameDir()}
+              className="btn btn-secondary bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] px-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink />
+              打开目录
+            </button>
+          </Tooltip>
         </div>
       </div>
     </aside>

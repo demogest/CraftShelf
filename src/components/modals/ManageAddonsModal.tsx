@@ -1,9 +1,10 @@
-import { Download, FolderUp, Loader2, Puzzle, Trash2, X } from "lucide-react";
+import { Download, FolderUp, Info, Loader2, Puzzle, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { InstalledVersion, RemoteAddonsBundle } from "../../types";
+import { Tooltip } from "../ui/Tooltip";
 
 interface ManageAddonsModalProps {
   version: InstalledVersion;
@@ -115,82 +116,91 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="manage-addons-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !working) onClose();
       }}
-      className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="modal-backdrop"
     >
-      <div className="w-full max-w-lg max-h-[88vh] flex flex-col rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden animate-fade-in">
-        <div className="shrink-0 px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Puzzle className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" />
+      <div className="modal-panel max-w-lg">
+        {/* Header */}
+        <div className="modal-header">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="modal-icon bg-violet-500/12 text-violet-600 dark:text-violet-400">
+              <Puzzle />
+            </div>
             <div className="min-w-0">
-              <h2 className="text-sm font-bold text-[var(--text-primary)] truncate">
-                管理版本插件 · {version.id}
+              <h2 id="manage-addons-title" className="modal-title">
+                <span className="truncate">管理版本插件 · {version.id}</span>
               </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
+              <p className="modal-subtitle">
                 MC {version.mcVersion} · 修改 version.json 前将自动备份 .json.bak
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <Tooltip content="关闭 (Esc)" side="bottom">
+            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+              <X />
+            </button>
+          </Tooltip>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-5 text-xs">
+        {/* Body */}
+        <div className="modal-body space-y-5">
           {/* Installed Addons */}
-          <div className="space-y-2">
-            <div className="font-semibold text-[var(--text-secondary)]">当前已安装的组件</div>
+          <section className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">当前已安装的组件</span>
+              <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {version.addons.length} 个
+              </span>
+            </div>
             {version.addons.length === 0 ? (
-              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] text-[var(--text-muted)]">
-                当前为纯净原版，尚未安装任何加载器或 OptiFine。
+              <div className="callout">
+                <Info className="text-[var(--text-muted)]" />
+                <span>当前为纯净原版，尚未安装任何加载器或 OptiFine。</span>
               </div>
             ) : (
               <div className="space-y-1.5">
                 {version.addons.map((a, idx) => (
                   <div
                     key={`${a.kind}-${idx}`}
-                    className="px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-between"
+                    className="well pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2"
                   >
-                    <div>
-                      <span className="font-semibold uppercase text-[var(--text-primary)]">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className="font-semibold uppercase tracking-wide text-[var(--text-primary)] shrink-0">
                         {a.kind}
                       </span>
-                      <span className="ml-2 font-mono text-[var(--text-secondary)]">
-                        {a.version}
-                      </span>
-                      <span className="ml-2 text-[10px] text-[var(--text-muted)]">
-                        {a.installMode === "mod_jar" ? "(mods/ 插件)" : "(版本补丁)"}
+                      <span className="font-mono text-[var(--text-secondary)] truncate">{a.version}</span>
+                      <span className="badge shrink-0">
+                        {a.installMode === "mod_jar" ? "mods/ 插件" : "版本补丁"}
                       </span>
                     </div>
                     <button
                       type="button"
                       disabled={working}
                       onClick={() => void handleRemoveAddon(a.kind)}
-                      className="flex items-center gap-1 px-2 py-1 rounded-lg text-rose-500 hover:bg-rose-500/15 disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="btn btn-sm btn-ghost text-rose-600 dark:text-rose-400 enabled:hover:bg-rose-500/12 enabled:hover:text-rose-700 dark:enabled:hover:text-rose-300 shrink-0"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 />
                       移除
                     </button>
                   </div>
                 ))}
               </div>
             )}
-          </div>
+          </section>
 
           {/* Install / Upgrade Addon */}
-          <div className="space-y-3 pt-3 border-t border-[var(--border-subtle)]">
-            <div className="font-semibold text-[var(--text-secondary)]">
-              安装 / 升级组件（支持在线拉取或离线 .jar 安装包）
+          <section className="space-y-3 pt-4 border-t border-[var(--border-subtle)]">
+            <div className="space-y-0.5">
+              <div className="font-semibold text-[var(--text-primary)]">安装 / 升级组件</div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                支持在线拉取或离线 .jar 安装包
+              </div>
             </div>
 
-            <div className="grid grid-cols-5 gap-1.5">
+            <div role="group" aria-label="组件类型" className="grid grid-cols-5 gap-1.5">
               {(
                 [
                   ["optifine", "OptiFine"],
@@ -203,11 +213,12 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
                 <button
                   key={k}
                   type="button"
+                  aria-pressed={tab === k}
                   onClick={() => setTab(k)}
-                  className={`py-1.5 rounded-xl font-medium border transition-colors ${
+                  className={`h-8 px-1 rounded-xl font-medium border truncate transition-colors ${
                     tab === k
-                      ? "bg-emerald-500 text-white border-emerald-500"
-                      : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      ? "bg-emerald-500 text-white border-emerald-500 shadow-sm shadow-emerald-500/20"
+                      : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
                   }`}
                 >
                   {label}
@@ -216,8 +227,8 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
             </div>
 
             {tab === "optifine" && (
-              <div className="flex items-center gap-2">
-                <span className="text-[var(--text-muted)] shrink-0">安装形态：</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] text-[var(--text-muted)] shrink-0">安装形态</span>
                 {(
                   [
                     ["auto", "智能自动"],
@@ -228,11 +239,12 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
                   <button
                     key={m}
                     type="button"
+                    aria-pressed={optifineMode === m}
                     onClick={() => setOptifineMode(m)}
-                    className={`px-2 py-1 rounded-lg text-[11px] border ${
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
                       optifineMode === m
-                        ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-500"
-                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-muted)]"
+                        ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
+                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
                     }`}
                   >
                     {label}
@@ -242,20 +254,24 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
             )}
 
             {loading ? (
-              <div className="py-5 flex items-center justify-center gap-2 text-[var(--text-muted)]">
+              <div className="well py-5 flex items-center justify-center gap-2 text-[var(--text-muted)]">
                 <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
                 正在查询适配 MC {version.mcVersion} 的版本...
               </div>
             ) : options.length === 0 ? (
-              <div className="p-3 rounded-xl bg-[var(--bg-elevated)] text-[var(--text-muted)]">
-                在线镜像源未返回适配 MC {version.mcVersion} 的 {tab} 版本，你仍可使用下方按钮离线导入本地安装包。
+              <div className="callout callout-info">
+                <Info />
+                <span>
+                  在线镜像源未返回适配 MC {version.mcVersion} 的 {tab} 版本，你仍可使用下方按钮离线导入本地安装包。
+                </span>
               </div>
             ) : (
               <div className="flex items-center gap-2">
                 <select
                   value={selectedVer}
                   onChange={(e) => setSelectedVer(e.target.value)}
-                  className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)]"
+                  aria-label={`${tab} 版本`}
+                  className="input flex-1 min-w-0 font-mono"
                 >
                   {options.map((o) => (
                     <option key={o.rawId} value={o.version}>
@@ -267,13 +283,9 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
                   type="button"
                   disabled={working || !selectedVer}
                   onClick={() => void handleInstallOnline()}
-                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl font-semibold bg-emerald-500 hover:bg-emerald-400 text-white disabled:opacity-50 shrink-0"
+                  className="btn btn-primary btn-lg shrink-0"
                 >
-                  {working ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
+                  {working ? <Loader2 className="animate-spin" /> : <Download />}
                   在线安装
                 </button>
               </div>
@@ -284,13 +296,26 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
                 type="button"
                 disabled={working}
                 onClick={() => void handleInstallLocalJar()}
-                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-dashed border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+                className="btn btn-secondary btn-lg w-full border-dashed border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
-                <FolderUp className="w-3.5 h-3.5 text-sky-500" />
+                <FolderUp className="text-sky-500" />
                 选择本地 {tab} 安装包 (.jar) 离线附加
               </button>
             )}
-          </div>
+          </section>
+        </div>
+
+        {/* Footer */}
+        <div className="modal-footer">
+          {working && (
+            <span className="mr-auto flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <Loader2 className="w-3 h-3 animate-spin text-emerald-500" />
+              正在处理，请稍候...
+            </span>
+          )}
+          <button type="button" onClick={onClose} disabled={working} className="btn btn-ghost">
+            关闭
+          </button>
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   Download,
   ExternalLink,
   Layers,
@@ -20,6 +21,7 @@ import { useAppStore } from "../../store/useAppStore";
 import type { DependencyPlan, MarketProject, MarketVersionFile } from "../../types";
 import { formatBytes, formatCount, formatDateTime, getAvatarGradient } from "../../utils/format";
 import type { InstallTargetOption } from "../DiscoverView";
+import { Tooltip } from "../ui/Tooltip";
 
 interface ProjectDetailModalProps {
   project: MarketProject;
@@ -273,27 +275,33 @@ export function ProjectDetailModal({
     }
   };
 
+  const curseBadge =
+    "badge bg-orange-500/10 text-orange-700 dark:text-orange-300 border-orange-500/25";
+  const tealBadge = "badge bg-teal-500/10 text-teal-700 dark:text-teal-300 border-teal-500/25";
+
   return (
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="project-detail-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !installing) onClose();
       }}
-      className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="modal-backdrop"
     >
-      <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden animate-fade-in">
+      <div className="modal-panel max-w-2xl">
         {/* Project Header */}
-        <div className="shrink-0 p-5 border-b border-[var(--border-subtle)] flex items-start justify-between gap-4">
+        <div className="modal-header gap-4">
           <div className="flex items-start gap-3.5 min-w-0">
             {project.iconUrl ? (
               <img
                 src={project.iconUrl}
-                alt={project.name}
-                className="w-14 h-14 rounded-2xl object-cover shrink-0 bg-black/15 border border-[var(--border-subtle)]"
+                alt=""
+                className="w-14 h-14 rounded-2xl object-cover shrink-0 bg-[var(--bg-elevated)] border border-[var(--border-subtle)]"
               />
             ) : (
               <div
+                aria-hidden="true"
                 className={`w-14 h-14 rounded-2xl shrink-0 bg-gradient-to-br ${getAvatarGradient(
                   project.name,
                 )} text-white font-bold flex items-center justify-center text-lg`}
@@ -302,65 +310,72 @@ export function ProjectDetailModal({
               </div>
             )}
             <div className="min-w-0 space-y-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-base font-bold text-[var(--text-primary)]">{project.name}</h2>
-                <span
-                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                    project.source === "modrinth"
-                      ? "bg-emerald-500/12 text-emerald-500 border-emerald-500/25"
-                      : "bg-orange-500/12 text-orange-500 border-orange-500/25"
-                  }`}
+              <div className="flex items-center gap-2 min-w-0">
+                <h2
+                  id="project-detail-title"
+                  className="text-base font-semibold leading-6 text-[var(--text-primary)] truncate"
+                  title={project.name}
                 >
+                  {project.name}
+                </h2>
+                <span className={project.source === "modrinth" ? "badge badge-accent shrink-0" : `${curseBadge} shrink-0`}>
                   {project.source === "modrinth" ? "Modrinth" : "CurseForge"}
                 </span>
-                <span className="text-xs text-[var(--text-muted)]">
-                  by {project.author} · {formatCount(project.downloads)} 下载
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] min-w-0">
+                <span className="truncate">by {project.author}</span>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 shrink-0 tabular-nums">
+                  <Download className="w-3 h-3" />
+                  {formatCount(project.downloads)} 下载
                 </span>
               </div>
-              <p className="text-xs text-[var(--text-secondary)] line-clamp-2">{project.summary}</p>
-              <div className="flex items-center gap-3 pt-1">
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)] line-clamp-2">{project.summary}</p>
+              <div className="flex items-center gap-1 pt-0.5 -ml-2">
                 <button
                   type="button"
                   onClick={() => openExternalSafe(project.pageUrl)}
-                  className="flex items-center gap-1 text-[11px] text-emerald-500 hover:underline"
+                  className="btn btn-ghost btn-sm text-[var(--accent-text)]"
                 >
+                  <ExternalLink />
                   原站页面
-                  <ExternalLink className="w-3 h-3" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openExternalSafe(
-                      `https://search.mcmod.cn/s?key=${encodeURIComponent(project.name)}`,
-                    )
-                  }
-                  className="flex items-center gap-1 text-[11px] text-sky-500 hover:underline"
-                >
-                  <BookOpen className="w-3 h-3" />
-                  MC 百科查询
-                </button>
+                <Tooltip content="在 MC 百科（mcmod.cn）搜索该模组的中文资料">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openExternalSafe(
+                        `https://search.mcmod.cn/s?key=${encodeURIComponent(project.name)}`,
+                      )
+                    }
+                    className="btn btn-ghost btn-sm text-sky-600 dark:text-sky-400"
+                  >
+                    <BookOpen />
+                    MC 百科查询
+                  </button>
+                </Tooltip>
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <Tooltip content="关闭 (Esc)" side="bottom">
+            <button type="button" aria-label="关闭" onClick={onClose} className="modal-close">
+              <X />
+            </button>
+          </Tooltip>
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
+        <div className="modal-body space-y-5">
           {/* Target Banner */}
-          <div className="px-3.5 py-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-[var(--text-secondary)]">
-              <Layers className="w-3.5 h-3.5 text-emerald-500" />
-              安装目标：<strong className="text-[var(--text-primary)]">{target.label}</strong>
+          <div className="well px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+            <span className="flex items-center gap-2 min-w-0 text-[var(--text-secondary)]">
+              <Layers className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+              <span className="shrink-0">安装目标</span>
+              <strong className="font-semibold text-[var(--text-primary)] truncate" title={target.label}>
+                {target.label}
+              </strong>
             </span>
-            <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-muted)]">
+            <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] select-none">
               <input
                 type="checkbox"
                 checked={showAllVersions}
@@ -372,73 +387,94 @@ export function ProjectDetailModal({
           </div>
 
           {missingVersionDirForPack && (
-            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-300">
-              当前安装目标为「{target.label}」；下载光影/材质包时，请先在市场顶部将「安装目标」切换为具体的游戏版本目录。
+            <div className="callout callout-warning" role="alert">
+              <AlertTriangle />
+              <span>
+                当前安装目标为「{target.label}」；下载光影/材质包时，请先在市场顶部将「安装目标」切换为具体的游戏版本目录。
+              </span>
             </div>
           )}
 
           {/* Version List */}
-          <div className="space-y-2">
-            <div className="font-semibold text-[var(--text-secondary)]">
-              选择下载版本 ({versions.length})
-            </div>
+          <section className="space-y-2" aria-labelledby="project-versions-heading">
+            <h3
+              id="project-versions-heading"
+              className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+            >
+              <Package className="w-3.5 h-3.5 text-[var(--accent)]" />
+              选择下载版本
+              {!loading && <span className="badge tabular-nums">{versions.length}</span>}
+            </h3>
 
             {loading ? (
-              <div className="py-10 flex flex-col items-center gap-2 text-[var(--text-muted)]">
-                <Loader2 className="w-5 h-5 animate-spin text-emerald-500" />
-                <span>正在获取匹配版本...</span>
+              <div className="well divide-y divide-[var(--border-subtle)] overflow-hidden" role="status" aria-label="正在获取匹配版本">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="px-3.5 py-3 flex items-center justify-between gap-3">
+                    <div className="space-y-1.5 flex-1">
+                      <div className="skeleton h-3 w-1/2" />
+                      <div className="skeleton h-2.5 w-3/4" />
+                    </div>
+                    <div className="skeleton h-3 w-12" />
+                  </div>
+                ))}
               </div>
             ) : versions.length === 0 ? (
-              <div className="p-6 text-center rounded-xl bg-[var(--bg-elevated)] text-[var(--text-muted)] space-y-2">
-                <p>当前筛选条件（MC {defaultMcVersion || "全部"} / {defaultLoader}）下没有匹配的文件</p>
+              <div className="well empty-state py-6">
+                <div className="empty-state-title">没有匹配的文件</div>
+                <p className="text-[11px]">
+                  当前筛选条件（MC {defaultMcVersion || "全部"} / {defaultLoader}）下没有匹配的文件
+                </p>
                 {!showAllVersions && (
                   <button
                     type="button"
                     onClick={() => setShowAllVersions(true)}
-                    className="text-emerald-500 underline"
+                    className="btn btn-soft btn-sm mt-1"
                   >
                     点击查看该项目的全部历史版本
                   </button>
                 )}
               </div>
             ) : (
-              <div className="max-h-44 overflow-y-auto rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)]">
+              <div className="well max-h-52 overflow-y-auto divide-y divide-[var(--border-subtle)]">
                 {versions.map((v) => {
                   const isPicked = chosen?.versionId === v.versionId;
                   const relClass =
                     v.releaseType === "release"
-                      ? "bg-emerald-500/15 text-emerald-500"
+                      ? "badge badge-accent"
                       : v.releaseType === "beta"
-                        ? "bg-amber-500/15 text-amber-500"
-                        : "bg-rose-500/15 text-rose-500";
+                        ? "badge badge-warning"
+                        : "badge badge-danger";
                   return (
                     <button
                       key={v.versionId}
                       type="button"
+                      aria-pressed={isPicked}
                       onClick={() => setSelectedVersionId(v.versionId)}
-                      className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors ${
-                        isPicked ? "bg-emerald-500/12" : "hover:bg-[var(--bg-hover)]"
+                      className={`relative w-full pl-4 pr-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors ${
+                        isPicked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
                       }`}
                     >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${relClass}`}
-                          >
-                            {v.releaseType}
-                          </span>
-                          <span className="font-medium text-[var(--text-primary)] truncate">
+                      {isPicked && (
+                        <span aria-hidden="true" className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--accent)]" />
+                      )}
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className={`${relClass} uppercase shrink-0`}>{v.releaseType}</span>
+                          <span className="font-medium text-[var(--text-primary)] truncate" title={v.name}>
                             {v.name}
                           </span>
+                          {isPicked && <Check className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />}
                         </div>
-                        <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)] font-mono">
-                          <span className="truncate max-w-[260px]">{v.fileName}</span>
-                          <span>·</span>
-                          <span>{v.gameVersions.slice(0, 3).join(", ")}</span>
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] font-mono min-w-0">
+                          <span className="truncate" title={v.fileName}>
+                            {v.fileName}
+                          </span>
+                          <span aria-hidden="true" className="shrink-0">·</span>
+                          <span className="shrink-0">{v.gameVersions.slice(0, 3).join(", ")}</span>
                         </div>
                       </div>
-                      <div className="text-right shrink-0 text-[11px] text-[var(--text-muted)] tabular-nums">
-                        <div>{formatBytes(v.fileSize)}</div>
+                      <div className="text-right shrink-0 text-[11px] leading-4 text-[var(--text-muted)] tabular-nums">
+                        <div className="text-[var(--text-secondary)]">{formatBytes(v.fileSize)}</div>
                         <div className="text-[10px]">
                           {formatDateTime(v.datePublished).split(" ")[0]}
                         </div>
@@ -448,17 +484,24 @@ export function ProjectDetailModal({
                 })}
               </div>
             )}
-          </div>
+          </section>
 
           {/* Live Recursive Dependency Resolution Panel */}
           {chosen && project.projectType === "mod" && (
-            <div className="space-y-2.5 pt-2.5 border-t border-[var(--border-subtle)]">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
-                  前置模组自动检查（支持多级依赖与本地核验）
-                </span>
-                <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-secondary)]">
+            <section
+              className="space-y-2.5 pt-5 border-t border-[var(--border-subtle)]"
+              aria-labelledby="project-deps-heading"
+            >
+              <div className="flex items-center justify-between gap-x-3 gap-y-1.5 flex-wrap">
+                <h3
+                  id="project-deps-heading"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  前置模组自动检查
+                  <span className="font-normal text-[11px] text-[var(--text-muted)]">（支持多级依赖与本地核验）</span>
+                </h3>
+                <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] select-none">
                   <input
                     type="checkbox"
                     checked={installDeps}
@@ -470,28 +513,28 @@ export function ProjectDetailModal({
               </div>
 
               {resolvingDeps ? (
-                <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center gap-2 text-[var(--text-muted)]">
-                  <Loader2 className="w-4 h-4 animate-spin text-emerald-500 shrink-0" />
-                  <span>正在递归搜索所需前置模组并比对目标目录与中央仓库...</span>
+                <div className="callout" role="status">
+                  <Loader2 className="animate-spin text-[var(--accent)]" />
+                  <span className="text-[var(--text-muted)]">正在递归搜索所需前置模组并比对目标目录与中央仓库...</span>
                 </div>
               ) : depError ? (
-                <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 dark:text-rose-300 flex items-center justify-between gap-2 text-[11px]">
-                  <span className="flex items-center gap-2 min-w-0">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span className="break-all">前置依赖解析失败：{depError}</span>
+                <div className="callout callout-danger items-center" role="alert">
+                  <AlertTriangle />
+                  <span className="flex-1 min-w-0 text-[11px] break-all text-[var(--danger)]">
+                    前置依赖解析失败：{depError}
                   </span>
                   <button
                     type="button"
                     onClick={() => setDepRetryNonce((n) => n + 1)}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 font-medium shrink-0"
+                    className="btn btn-danger-soft btn-sm shrink-0"
                   >
-                    <RefreshCw className="w-3 h-3" />
+                    <RefreshCw />
                     重试
                   </button>
                 </div>
               ) : !depPlan || requiredItems.length === 0 ? (
-                <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/8 border border-emerald-500/20 text-emerald-600 dark:text-emerald-300 flex items-center gap-2 text-[11px]">
-                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                <div className="callout callout-success text-[11px]">
+                  <ShieldCheck />
                   <span>
                     该版本未在平台声明额外必需前置（下载完成后系统仍会自动扫描 .jar 内部清单复检）。
                   </span>
@@ -499,34 +542,26 @@ export function ProjectDetailModal({
               ) : (
                 <div className="space-y-2">
                   {/* Summary Strip */}
-                  <div className="flex items-center gap-2 flex-wrap text-[11px]">
-                    <span className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
-                      共需 {depPlan.totalRequired} 个前置
-                    </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="badge">共需 {depPlan.totalRequired} 个前置</span>
                     {depPlan.alreadyInstalled > 0 && (
-                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 text-emerald-500">
-                        已安装 {depPlan.alreadyInstalled}
-                      </span>
+                      <span className="badge badge-accent">已安装 {depPlan.alreadyInstalled}</span>
                     )}
                     {depPlan.reusableFromLibrary > 0 && (
-                      <span className="px-2 py-0.5 rounded-md bg-teal-500/12 text-teal-500">
-                        仓库已有免下载 {depPlan.reusableFromLibrary}
-                      </span>
+                      <span className={tealBadge}>仓库已有免下载 {depPlan.reusableFromLibrary}</span>
                     )}
                     {depPlan.toDownload > 0 && (
-                      <span className="px-2 py-0.5 rounded-md bg-sky-500/12 text-sky-500">
+                      <span className="badge badge-info">
                         需下载 {depPlan.toDownload}（{formatBytes(depPlan.downloadBytes)}）
                       </span>
                     )}
                     {depPlan.unavailable > 0 && (
-                      <span className="px-2 py-0.5 rounded-md bg-amber-500/12 text-amber-500">
-                        未找到兼容版 {depPlan.unavailable}
-                      </span>
+                      <span className="badge badge-warning">未找到兼容版 {depPlan.unavailable}</span>
                     )}
                   </div>
 
                   {/* Required Dependency Rows */}
-                  <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] max-h-44 overflow-y-auto">
+                  <div className="well divide-y divide-[var(--border-subtle)] max-h-48 overflow-y-auto">
                     {requiredItems.map((dep) => {
                       const key = `${dep.source}:${dep.projectId}`;
                       const isChecked = checkedDepKeys.has(key);
@@ -536,25 +571,34 @@ export function ProjectDetailModal({
                       return (
                         <div
                           key={key}
+                          role={canToggle ? "checkbox" : undefined}
+                          aria-checked={canToggle ? isChecked : undefined}
+                          tabIndex={canToggle ? 0 : undefined}
                           onClick={() => {
                             if (canToggle) toggleDepCheck(key);
                           }}
-                          className={`px-3 py-2 flex items-center justify-between gap-2.5 ${
+                          onKeyDown={(e) => {
+                            if (canToggle && e.target === e.currentTarget && (e.key === " " || e.key === "Enter")) {
+                              e.preventDefault();
+                              toggleDepCheck(key);
+                            }
+                          }}
+                          className={`px-3 py-2 flex items-center justify-between gap-2.5 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
                             canToggle ? "cursor-pointer hover:bg-[var(--bg-hover)]" : ""
                           }`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             {dep.status === "installed" ? (
-                              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                              <CheckCircle2 className="w-4 h-4 text-[var(--success)] shrink-0" />
                             ) : dep.status === "unavailable" ? (
-                              <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                              <AlertTriangle className="w-4 h-4 text-[var(--warning)] shrink-0" />
                             ) : (
                               <div
-                                className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                                className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
                                   isChecked && installDeps
-                                    ? "bg-emerald-500 border-emerald-500 text-white"
-                                    : "border-[var(--border-strong)]"
-                                }`}
+                                    ? "bg-[var(--accent)] border-[var(--accent)] text-white"
+                                    : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                                } ${!installDeps ? "opacity-50" : ""}`}
                               >
                                 {isChecked && installDeps && <Check className="w-3 h-3 stroke-[3]" />}
                               </div>
@@ -563,37 +607,37 @@ export function ProjectDetailModal({
                             {dep.iconUrl ? (
                               <img
                                 src={dep.iconUrl}
-                                alt={dep.name}
-                                className="w-6 h-6 rounded-md shrink-0 object-cover"
+                                alt=""
+                                className="w-6 h-6 rounded-md shrink-0 object-cover bg-[var(--bg-surface)]"
                               />
                             ) : (
-                              <Package className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+                              <div className="w-6 h-6 rounded-md shrink-0 grid place-items-center bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                                <Package className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                              </div>
                             )}
 
                             <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-semibold text-[var(--text-primary)] truncate">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-semibold text-[var(--text-primary)] truncate" title={dep.name}>
                                   {dep.name}
                                 </span>
                                 {dep.status === "missing" && (
                                   <span
-                                    className={`text-[9px] px-1.5 py-0.5 rounded font-medium border shrink-0 ${
-                                      dep.source === "modrinth"
-                                        ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25"
-                                        : "bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/25"
-                                    }`}
+                                    className={`${
+                                      dep.source === "modrinth" ? "badge badge-accent" : curseBadge
+                                    } h-4 px-1.5 text-[9px] font-medium shrink-0`}
                                   >
                                     {dep.source === "modrinth" ? "Modrinth" : "CurseForge"}
                                     {dep.source !== project.source ? " · 跨源" : ""}
                                   </span>
                                 )}
                                 {dep.depth >= 2 && (
-                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/12 text-violet-700 dark:text-violet-300 shrink-0">
+                                  <span className="badge h-4 px-1.5 text-[9px] font-medium bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/25 shrink-0">
                                     {dep.depth}级传递依赖
                                   </span>
                                 )}
                               </div>
-                              <div className="text-[10px] text-[var(--text-muted)] truncate font-mono">
+                              <div className="text-[10px] leading-4 text-[var(--text-muted)] truncate font-mono">
                                 {dep.matchedVersionNumber
                                   ? `${dep.matchedVersionNumber} · ${formatBytes(dep.matchedFileSize)}`
                                   : `由 ${dep.requiredBy} 需要`}
@@ -603,33 +647,29 @@ export function ProjectDetailModal({
 
                           <div className="shrink-0 flex items-center gap-1.5">
                             {dep.status === "installed" ? (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500 font-medium">
-                                已安装
-                              </span>
+                              <span className="badge badge-accent rounded-full">已安装</span>
                             ) : dep.status === "in_library" ? (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-500 font-medium">
-                                仓库已有·免下载
-                              </span>
+                              <span className={`${tealBadge} rounded-full`}>仓库已有·免下载</span>
                             ) : dep.status === "missing" ? (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-500 font-medium">
+                              <span className={`${isChecked && installDeps ? "badge badge-info" : "badge"} rounded-full`}>
                                 {isChecked && installDeps ? "将自动下载" : "已取消"}
                               </span>
                             ) : dep.pageUrl ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openExternalSafe(dep.pageUrl!);
-                                }}
-                                className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-500 hover:underline flex items-center gap-0.5"
-                              >
-                                未找到兼容版
-                                <ExternalLink className="w-2.5 h-2.5" />
-                              </button>
+                              <Tooltip content="在浏览器中打开该前置的项目页面手动下载">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openExternalSafe(dep.pageUrl!);
+                                  }}
+                                  className="badge badge-warning rounded-full hover:underline"
+                                >
+                                  未找到兼容版
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </button>
+                              </Tooltip>
                             ) : (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-500">
-                                未找到兼容版
-                              </span>
+                              <span className="badge badge-warning rounded-full">未找到兼容版</span>
                             )}
                           </div>
                         </div>
@@ -644,13 +684,17 @@ export function ProjectDetailModal({
                 <div className="space-y-1.5">
                   <button
                     type="button"
+                    aria-expanded={showOptionalDeps}
                     onClick={() => setShowOptionalDeps((v) => !v)}
-                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] underline"
+                    className="btn btn-ghost btn-sm -ml-2 text-[var(--text-muted)]"
                   >
+                    <ChevronDown
+                      className={`transition-transform ${showOptionalDeps ? "rotate-180" : ""}`}
+                    />
                     {showOptionalDeps ? "收起" : "展开"}可选联动模组 ({optionalItems.length})
                   </button>
                   {showOptionalDeps && (
-                    <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] max-h-32 overflow-y-auto">
+                    <div className="well divide-y divide-[var(--border-subtle)] max-h-36 overflow-y-auto animate-fade-in">
                       {optionalItems.map((dep) => {
                         const key = `${dep.source}:${dep.projectId}`;
                         const isChecked = checkedDepKeys.has(key);
@@ -659,22 +703,33 @@ export function ProjectDetailModal({
                         return (
                           <div
                             key={key}
+                            role={canToggle ? "checkbox" : undefined}
+                            aria-checked={canToggle ? isChecked : undefined}
+                            tabIndex={canToggle ? 0 : undefined}
                             onClick={() => {
                               if (canToggle) toggleDepCheck(key);
                             }}
-                            className={`px-3 py-1.5 flex items-center justify-between gap-2 ${
+                            onKeyDown={(e) => {
+                              if (canToggle && e.target === e.currentTarget && (e.key === " " || e.key === "Enter")) {
+                                e.preventDefault();
+                                toggleDepCheck(key);
+                              }
+                            }}
+                            className={`px-3 py-1.5 flex items-center justify-between gap-2 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
                               canToggle ? "cursor-pointer hover:bg-[var(--bg-hover)]" : ""
                             }`}
                           >
                             <div className="flex items-center gap-2 min-w-0">
                               <input
                                 type="checkbox"
+                                tabIndex={-1}
+                                aria-hidden="true"
                                 checked={dep.status === "installed" || (isChecked && installDeps)}
                                 disabled={!canToggle}
                                 readOnly
                                 className="accent-emerald-500"
                               />
-                              <span className="truncate text-[var(--text-secondary)]">
+                              <span className="truncate text-[var(--text-secondary)]" title={dep.name}>
                                 {dep.name}
                               </span>
                             </div>
@@ -692,56 +747,56 @@ export function ProjectDetailModal({
                   )}
                 </div>
               )}
-            </div>
+            </section>
           )}
 
           {/* Auto Sync Option */}
           {isTargetPresetActive && project.projectType === "mod" && (
-            <label className="flex items-center gap-2 p-3 rounded-xl bg-emerald-500/8 border border-emerald-500/20 cursor-pointer text-[var(--text-secondary)]">
+            <label className="callout callout-success items-center cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={autoSync}
                 onChange={(e) => setAutoSync(e.target.checked)}
                 className="accent-emerald-500"
               />
-              目标预设当前正在生效：下载入库后立即自动同步到游戏 mods 目录
+              <span>目标预设当前正在生效：下载入库后立即自动同步到游戏 mods 目录</span>
             </label>
           )}
         </div>
 
         {/* Footer */}
-        <div className="shrink-0 px-5 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 bg-[var(--bg-elevated)]">
-          <div className="text-[11px] text-[var(--text-muted)]">
+        <div className="modal-footer">
+          <span className="mr-auto min-w-0 truncate text-[11px] text-[var(--text-muted)]">
             {chosen && project.projectType === "mod" && installDeps && selectedDepObjects.length > 0
               ? `本次将安装主模组 + ${selectedDepObjects.length} 个勾选的前置模组`
               : ""}
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-            >
-              关闭
-            </button>
-            <button
-              type="button"
-              disabled={loading || installing || !chosen || missingVersionDirForPack || resolvingDeps}
-              onClick={() => void handleInstall()}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white shadow-sm disabled:opacity-45 transition-colors"
-            >
-              {installing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
-              {installing
-                ? "正在下载安装..."
-                : selectedDepObjects.length > 0
-                  ? `下载并安装 (含 ${selectedDepObjects.length} 前置)`
-                  : "立即下载并安装"}
-            </button>
-          </div>
+          </span>
+          <button type="button" onClick={onClose} className="btn btn-ghost">
+            关闭
+          </button>
+          <Tooltip
+            content={
+              missingVersionDirForPack && !installing
+                ? "请先在市场顶部将「安装目标」切换为具体的游戏版本"
+                : null
+            }
+          >
+            <span className="inline-flex">
+              <button
+                type="button"
+                disabled={loading || installing || !chosen || missingVersionDirForPack || resolvingDeps}
+                onClick={() => void handleInstall()}
+                className="btn btn-primary"
+              >
+                {installing ? <Loader2 className="animate-spin" /> : <Download />}
+                {installing
+                  ? "正在下载安装..."
+                  : selectedDepObjects.length > 0
+                    ? `下载并安装 (含 ${selectedDepObjects.length} 前置)`
+                    : "立即下载并安装"}
+              </button>
+            </span>
+          </Tooltip>
         </div>
       </div>
     </div>

@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Box, FolderUp, Gamepad2, Plus, Sparkles } from "lucide-react";
+import { ArrowRight, Box, FolderUp, Gamepad2, Loader2, Plus, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api/tauri";
 import { DiscoverView } from "./components/DiscoverView";
@@ -199,8 +199,17 @@ export default function App() {
         {/* Main Stage */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
           {!initialized ? (
-            <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-muted)]">
-              正在加载 CraftShelf...
+            <div
+              role="status"
+              className="flex-1 flex flex-col items-center justify-center gap-3 text-xs text-[var(--text-muted)] animate-fade-in"
+            >
+              <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/25">
+                <Box className="w-5 h-5 text-white" />
+              </div>
+              <span className="flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                正在加载 CraftShelf...
+              </span>
             </div>
           ) : activeView === "discover" ? (
             <DiscoverView />
@@ -227,67 +236,79 @@ export default function App() {
             </>
           ) : (
             /* Welcome Onboarding View */
-            <div className="flex-1 flex items-center justify-center p-8">
-              <div className="max-w-lg w-full text-center space-y-6 animate-fade-in">
-                <div className="w-16 h-16 rounded-3xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center mx-auto shadow-xl shadow-emerald-500/25">
-                  <Box className="w-8 h-8 text-white" />
+            <div className="flex-1 min-h-0 overflow-y-auto flex p-8">
+              <div className="m-auto max-w-2xl w-full text-center animate-fade-in">
+                <div className="relative w-16 h-16 mx-auto">
+                  <div className="absolute inset-0 rounded-3xl bg-emerald-500/30 blur-xl" aria-hidden="true" />
+                  <div className="relative w-16 h-16 rounded-3xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-xl shadow-emerald-500/25 ring-1 ring-inset ring-white/20">
+                    <Box className="w-8 h-8 text-white" />
+                  </div>
                 </div>
-                <div className="space-y-2">
+                <div className="mt-6 space-y-2">
                   <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
                     欢迎使用 CraftShelf
                   </h1>
-                  <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                  <p className="max-w-md mx-auto text-sm text-[var(--text-secondary)] leading-relaxed">
                     极速、安全的 Minecraft 本地 Mod 管理器。按整合包构建多套预设，一键无损切换游戏目录，并可打包分享完整预设给好友。
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setActiveView("versions")}
-                    className="p-4 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-emerald-500/40 transition-all text-left space-y-2"
-                  >
-                    <Gamepad2 className="w-5 h-5 text-emerald-500" />
-                    <div className="text-xs font-semibold text-[var(--text-primary)]">
-                      1. 管理游戏版本
-                    </div>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      自动识别已有版本，或安装 Forge / Fabric / OptiFine
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateModal(true)}
-                    className="p-4 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-emerald-500/40 transition-all text-left space-y-2"
-                  >
-                    <Plus className="w-5 h-5 text-sky-500" />
-                    <div className="text-xs font-semibold text-[var(--text-primary)]">
-                      2. 新建空白预设
-                    </div>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      按游戏版本与加载器自由搭配模组
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleImportPresetClick()}
-                    className="p-4 rounded-2xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-emerald-500/40 transition-all text-left space-y-2"
-                  >
-                    <FolderUp className="w-5 h-5 text-violet-400" />
-                    <div className="text-xs font-semibold text-[var(--text-primary)]">
-                      3. 导入分享包
-                    </div>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      选择或直接拖入 .mcpreset.zip 还原
-                    </p>
-                  </button>
+                <div className="mt-8 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {[
+                    {
+                      step: 1,
+                      title: "管理游戏版本",
+                      desc: "自动识别已有版本，或安装 Forge / Fabric / OptiFine",
+                      icon: <Gamepad2 className="w-4.5 h-4.5" />,
+                      tile: "bg-emerald-500/12 text-emerald-500",
+                      onClick: () => setActiveView("versions"),
+                    },
+                    {
+                      step: 2,
+                      title: "新建空白预设",
+                      desc: "按游戏版本与加载器自由搭配模组",
+                      icon: <Plus className="w-4.5 h-4.5" />,
+                      tile: "bg-sky-500/12 text-sky-500",
+                      onClick: () => setShowCreateModal(true),
+                    },
+                    {
+                      step: 3,
+                      title: "导入分享包",
+                      desc: "选择或直接拖入 .mcpreset.zip 还原",
+                      icon: <FolderUp className="w-4.5 h-4.5" />,
+                      tile: "bg-violet-500/12 text-violet-500",
+                      onClick: () => void handleImportPresetClick(),
+                    },
+                  ].map((card) => (
+                    <button
+                      key={card.step}
+                      type="button"
+                      onClick={card.onClick}
+                      className="group card card-interactive p-4 text-left flex flex-col gap-3 hover:-translate-y-0.5"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className={`w-9 h-9 rounded-xl grid place-items-center ${card.tile}`}>
+                          {card.icon}
+                        </span>
+                        <span className="text-[10px] font-semibold tabular-nums text-[var(--text-faint)]">
+                          STEP {card.step}
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1 text-[13px] font-semibold text-[var(--text-primary)]">
+                          {card.title}
+                          <ArrowRight className="w-3.5 h-3.5 text-[var(--text-faint)] opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all" />
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">{card.desc}</p>
+                      </div>
+                    </button>
+                  ))}
                 </div>
 
-                <div className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] bg-[var(--bg-surface)] px-3 py-1.5 rounded-full border border-[var(--border-subtle)]">
+                <div className="mt-6 inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] bg-[var(--bg-surface)] px-3 py-1.5 rounded-full border border-[var(--border-subtle)]">
                   <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
-                  提示：随时可以将 .jar 或 .mcpreset.zip 直接拖入窗口导入
+                  提示：随时可以将 <code className="text-[var(--text-secondary)]">.jar</code> 或{" "}
+                  <code className="text-[var(--text-secondary)]">.mcpreset.zip</code> 直接拖入窗口导入
                 </div>
               </div>
             </div>

@@ -1,10 +1,11 @@
-import { Download, FolderOpen, Loader2, Search, Sparkles, X } from "lucide-react";
+import { Download, FolderOpen, HardDrive, Info, Loader2, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { RemoteAddonsBundle, RemoteMcVersion } from "../../types";
 import { joinPath } from "../../utils/format";
+import { Tooltip } from "../ui/Tooltip";
 
 interface InstallVersionModalProps {
   rootPath: string;
@@ -191,58 +192,87 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
     }
   };
 
+  const stepBadge = (n: number) => (
+    <span className="w-4 h-4 rounded-full grid place-items-center shrink-0 bg-emerald-500/15 text-[var(--accent-text)] text-[10px] font-bold tabular-nums">
+      {n}
+    </span>
+  );
+
+  const selectClass =
+    "input font-mono";
+
   return (
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="install-version-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !installing) onClose();
       }}
-      className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="modal-backdrop"
     >
-      <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden animate-fade-in">
-        <div className="shrink-0 px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h2 className="text-sm font-bold text-[var(--text-primary)]">
-              安装新 Minecraft 游戏版本（含加载器与 OptiFine）
-            </h2>
-            <div className="flex items-center gap-2 mt-1 flex-wrap">
-              <span className="text-[11px] text-[var(--text-muted)] font-mono truncate max-w-sm">
-                安装位置：{targetRoot}
-              </span>
-              <button
-                type="button"
-                onClick={() => void handlePickTargetRoot()}
-                className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline flex items-center gap-0.5 shrink-0"
-              >
-                <FolderOpen className="w-3 h-3" />
-                换到其他盘
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleUsePortableRoot()}
-                className="text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline shrink-0"
-              >
-                放当前程序目录
-              </button>
+      <div className="modal-panel max-w-2xl">
+        {/* Header */}
+        <div className="modal-header">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="modal-icon">
+              <Download className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 id="install-version-title" className="modal-title">
+                <span className="truncate">安装新 Minecraft 游戏版本（含加载器与 OptiFine）</span>
+              </h2>
+              <div className="mt-1 flex items-center gap-1.5 min-w-0 text-[11px]">
+                <span className="text-[var(--text-muted)] shrink-0">安装位置</span>
+                <Tooltip content={targetRoot} side="bottom">
+                  <span className="min-w-0 truncate font-mono text-[var(--text-secondary)]">
+                    {targetRoot}
+                  </span>
+                </Tooltip>
+                <Tooltip content="选择其他 .minecraft 根目录（可放 D:/E: 盘）" side="bottom">
+                  <button
+                    type="button"
+                    onClick={() => void handlePickTargetRoot()}
+                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-sky-600 dark:text-sky-400 hover:bg-sky-500/12 transition-colors"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    换到其他盘
+                  </button>
+                </Tooltip>
+                <Tooltip content="在本程序所在目录下创建便携 .minecraft" side="bottom">
+                  <button
+                    type="button"
+                    onClick={() => void handleUsePortableRoot()}
+                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--accent-text)] hover:bg-[var(--accent-soft)] transition-colors"
+                  >
+                    <HardDrive className="w-3 h-3" />
+                    放当前程序目录
+                  </button>
+                </Tooltip>
+              </div>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <Tooltip content="关闭 (Esc)" side="bottom">
+            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+              <X />
+            </button>
+          </Tooltip>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 md:grid-cols-12 gap-5 text-xs">
+        {/* Body */}
+        <div className="modal-body grid grid-cols-1 md:grid-cols-12 gap-5">
           {/* Left 5 cols: MC Version Picker */}
-          <div className="md:col-span-5 space-y-2.5 flex flex-col">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-[var(--text-primary)]">1. 选择 MC 版本</span>
-              <div className="flex items-center gap-1 text-[11px]">
+          <section className="md:col-span-5 flex flex-col gap-2.5 min-w-0">
+            <div className="flex items-center justify-between gap-2 h-6">
+              <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                {stepBadge(1)}
+                选择 MC 版本
+              </span>
+              <div
+                role="group"
+                aria-label="版本类型筛选"
+                className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]"
+              >
                 {(
                   [
                     ["release", "正式"],
@@ -253,11 +283,12 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                   <button
                     key={t}
                     type="button"
+                    aria-pressed={mcTypeFilter === t}
                     onClick={() => setMcTypeFilter(t)}
-                    className={`px-2 py-0.5 rounded-md ${
+                    className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
                       mcTypeFilter === t
-                        ? "bg-emerald-500 text-white"
-                        : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                        ? "bg-emerald-500 text-white shadow-xs"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {label}
@@ -267,53 +298,76 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
             </div>
 
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={mcSearch}
                 onChange={(e) => setMcSearch(e.target.value)}
                 placeholder="筛选如 1.21.1 / 1.20.1 / 1.12.2"
-                className="w-full pl-8 pr-2.5 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-emerald-500"
+                aria-label="筛选 MC 版本"
+                className="input pl-8 font-mono placeholder:font-sans"
               />
             </div>
 
-            <div className="flex-1 min-h-[240px] max-h-[300px] overflow-y-auto rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)]">
+            <div
+              aria-label="MC 版本列表"
+              className="flex-1 min-h-[240px] max-h-[320px] overflow-y-auto well divide-y divide-[var(--border-subtle)]"
+            >
               {loadingMc ? (
                 <div className="py-12 flex flex-col items-center gap-2 text-[var(--text-muted)]">
                   <Loader2 className="w-5 h-5 animate-spin text-emerald-500" />
                   <span>正在拉取版本列表...</span>
+                </div>
+              ) : filteredMc.length === 0 ? (
+                <div className="py-12 px-4 flex flex-col items-center gap-1.5 text-center text-[var(--text-muted)]">
+                  <Search className="w-5 h-5 opacity-60" />
+                  <span>
+                    {mcVersions.length === 0 ? "暂未获取到在线版本清单" : "没有匹配的版本"}
+                  </span>
+                  {mcVersions.length > 0 && (
+                    <span className="text-[11px]">尝试切换「全部」或修改筛选关键词</span>
+                  )}
                 </div>
               ) : (
                 filteredMc.map((v) => (
                   <button
                     key={v.id}
                     type="button"
+                    aria-pressed={selectedMc === v.id}
                     onClick={() => setSelectedMc(v.id)}
-                    className={`w-full px-3 py-2 flex items-center justify-between text-left transition-colors ${
+                    className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors focus-visible:-outline-offset-2 ${
                       selectedMc === v.id
-                        ? "bg-emerald-500/15 text-emerald-500 font-semibold"
+                        ? "bg-emerald-500/15 text-[var(--accent-text)] font-semibold"
                         : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     }`}
                   >
-                    <span className="font-mono">{v.id}</span>
-                    <span className="text-[10px] text-[var(--text-muted)]">
+                    <span className="font-mono truncate">{v.id}</span>
+                    <span
+                      className={`shrink-0 text-[10px] ${
+                        v.versionType === "release"
+                          ? "text-[var(--text-muted)]"
+                          : "px-1.5 py-px rounded bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
                       {v.versionType === "release" ? "正式版" : v.versionType}
                     </span>
                   </button>
                 ))
               )}
             </div>
-          </div>
+          </section>
 
           {/* Right 7 cols: Loader, OptiFine, and Options */}
-          <div className="md:col-span-7 space-y-4">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-primary)]">
-                  2. 叠加模组加载器（可选）
+          <div className="md:col-span-7 flex flex-col gap-5 min-w-0">
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 h-6">
+                <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                  {stepBadge(2)}
+                  叠加模组加载器
+                  <span className="font-normal text-[var(--text-muted)]">（可选）</span>
                 </span>
                 {loadingAddons && (
-                  <span className="flex items-center gap-1 text-[11px] text-emerald-500">
+                  <span className="flex items-center gap-1 text-[11px] text-[var(--accent-text)]">
                     <Loader2 className="w-3 h-3 animate-spin" />
                     查询可用版本...
                   </span>
@@ -330,19 +384,32 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                     ["quilt", "Quilt", (addons?.quilt.length ?? 0) > 0],
                   ] as [LoaderChoice, string, boolean][]
                 ).map(([k, label, available]) => (
-                  <button
+                  <Tooltip
                     key={k}
-                    type="button"
-                    disabled={!available && k !== "none"}
-                    onClick={() => handleSelectLoaderKind(k)}
-                    className={`py-1.5 rounded-xl font-medium border transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
-                      loaderKind === k
-                        ? "bg-emerald-500 text-white border-emerald-500"
-                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
+                    content={
+                      !available && k !== "none"
+                        ? loadingAddons
+                          ? "正在查询可用版本..."
+                          : `MC ${selectedMc || "-"} 暂无可用的 ${label}`
+                        : null
+                    }
                   >
-                    {label}
-                  </button>
+                    <span className="flex min-w-0">
+                      <button
+                        type="button"
+                        disabled={!available && k !== "none"}
+                        aria-pressed={loaderKind === k}
+                        onClick={() => handleSelectLoaderKind(k)}
+                        className={`w-full h-8 px-1 rounded-xl font-medium border truncate transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                          loaderKind === k
+                            ? "bg-emerald-500 text-white border-emerald-500 shadow-sm shadow-emerald-500/20"
+                            : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] enabled:hover:text-[var(--text-primary)] enabled:hover:border-[var(--border-strong)]"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    </span>
+                  </Tooltip>
                 ))}
               </div>
 
@@ -350,7 +417,8 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                 <select
                   value={loaderVersion}
                   onChange={(e) => setLoaderVersion(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)]"
+                  aria-label="加载器版本"
+                  className={selectClass}
                 >
                   {currentLoaderList.map((opt) => (
                     <option key={opt.rawId} value={opt.version}>
@@ -359,24 +427,29 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                   ))}
                 </select>
               )}
-            </div>
+            </section>
 
             {/* OptiFine */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
-                  3. 附加 OptiFine 高清修复（可选）
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 h-6">
+                <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                  {stepBadge(3)}
+                  附加 OptiFine 高清修复
+                  <span className="font-normal text-[var(--text-muted)]">（可选）</span>
                 </span>
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  {addons ? `${addons.optifine.length} 个可用` : ""}
-                </span>
+                {addons && (
+                  <span className="flex items-center gap-1 text-[11px] text-[var(--text-muted)] tabular-nums">
+                    <Sparkles className="w-3 h-3 text-emerald-500" />
+                    {addons.optifine.length} 个可用
+                  </span>
+                )}
               </div>
               <select
                 value={optifineVersion}
                 onChange={(e) => setOptifineVersion(e.target.value)}
                 disabled={!addons || addons.optifine.length === 0}
-                className="w-full px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)] disabled:opacity-45"
+                aria-label="OptiFine 版本"
+                className={selectClass}
               >
                 <option value="">
                   {!addons
@@ -392,18 +465,28 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                 ))}
               </select>
               {optifineVersion && (
-                <p className="text-[11px] text-emerald-600 dark:text-emerald-300">
-                  {loaderKind === "forge" || loaderKind === "neoforge"
-                    ? "检测到 Forge/NeoForge：将自动以 mods/ 插件形式安装 OptiFine 以获得最佳兼容性。"
-                    : "将作为独立优化补丁集成至版本配置，兼容 PCL2 / HMCL / 官方启动器。"}
-                </p>
+                <div className="callout callout-success text-[11px] leading-relaxed">
+                  <Info />
+                  <span>
+                    {loaderKind === "forge" || loaderKind === "neoforge"
+                      ? "检测到 Forge/NeoForge：将自动以 mods/ 插件形式安装 OptiFine 以获得最佳兼容性。"
+                      : "将作为独立优化补丁集成至版本配置，兼容 PCL2 / HMCL / 官方启动器。"}
+                  </span>
+                </div>
               )}
-            </div>
+            </section>
 
             {/* Custom Name & Toggles */}
-            <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
-              <label className="font-semibold text-[var(--text-primary)]">4. 版本名称与联动设置</label>
+            <section className="space-y-2.5 pt-4 border-t border-[var(--border-subtle)]">
+              <label
+                htmlFor="install-version-name"
+                className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5"
+              >
+                {stepBadge(4)}
+                版本名称与联动设置
+              </label>
               <input
+                id="install-version-name"
                 type="text"
                 value={versionName}
                 onChange={(e) => {
@@ -412,51 +495,67 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                   setIsCustomName(val.trim().length > 0);
                 }}
                 placeholder="自定义版本文件夹名称"
-                className="w-full px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-mono focus:outline-none focus:border-emerald-500"
+                className="input font-mono placeholder:font-sans"
               />
-              <label className="flex items-center gap-2 pt-1 cursor-pointer text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={isolated}
-                  onChange={(e) => setIsolated(e.target.checked)}
-                  className="accent-emerald-500"
-                />
-                开启版本隔离（在该版本目录下创建独立 mods 文件夹）
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={createPreset}
-                  onChange={(e) => setCreatePreset(e.target.checked)}
-                  className="accent-emerald-500"
-                />
-                安装完成后自动创建并绑定对应的 CraftShelf Mod 预设
-              </label>
-            </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {isCustomName ? "已使用自定义名称；清空后将恢复自动命名" : "根据所选版本与组件自动生成，可直接修改"}
+              </p>
+              <div className="space-y-1 pt-1">
+                <label className="flex items-start gap-2 px-2 py-1.5 -mx-2 rounded-lg cursor-pointer text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={isolated}
+                    onChange={(e) => setIsolated(e.target.checked)}
+                    className="mt-px w-3.5 h-3.5 shrink-0 accent-emerald-500"
+                  />
+                  <span>开启版本隔离（在该版本目录下创建独立 mods 文件夹）</span>
+                </label>
+                <label className="flex items-start gap-2 px-2 py-1.5 -mx-2 rounded-lg cursor-pointer text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={createPreset}
+                    onChange={(e) => setCreatePreset(e.target.checked)}
+                    className="mt-px w-3.5 h-3.5 shrink-0 accent-emerald-500"
+                  />
+                  <span>安装完成后自动创建并绑定对应的 CraftShelf Mod 预设</span>
+                </label>
+              </div>
+            </section>
           </div>
         </div>
 
-        <div className="shrink-0 px-5 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2 bg-[var(--bg-elevated)]">
+        {/* Footer */}
+        <div className="modal-footer">
+          {versionName.trim() && (
+            <span className="mr-auto min-w-0 truncate text-[11px] text-[var(--text-muted)]">
+              将安装为{" "}
+              <span className="font-mono text-[var(--text-secondary)]">{versionName.trim()}</span>
+            </span>
+          )}
           <button
             type="button"
             onClick={onClose}
-            className="px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            className="btn btn-ghost shrink-0"
           >
             取消
           </button>
-          <button
-            type="button"
-            disabled={installing || !selectedMc || !versionName.trim()}
-            onClick={() => void handleInstall()}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white disabled:opacity-50 transition-colors"
+          <Tooltip
+            content={
+              installing ? null : !selectedMc ? "请先选择 MC 版本" : !versionName.trim() ? "请填写版本名称" : null
+            }
           >
-            {installing ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            {installing ? "正在下载安装..." : "开始安装"}
-          </button>
+            <span className="inline-flex shrink-0">
+              <button
+                type="button"
+                disabled={installing || !selectedMc || !versionName.trim()}
+                onClick={() => void handleInstall()}
+                className="btn btn-primary"
+              >
+                {installing ? <Loader2 className="animate-spin" /> : <Download />}
+                {installing ? "正在下载安装..." : "开始安装"}
+              </button>
+            </span>
+          </Tooltip>
         </div>
       </div>
     </div>

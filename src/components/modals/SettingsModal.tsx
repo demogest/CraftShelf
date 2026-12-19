@@ -1,11 +1,19 @@
 import {
   AlertTriangle,
+  Check,
+  CheckCircle2,
   ExternalLink,
+  FolderInput,
   FolderOpen,
   HardDrive,
+  Loader2,
+  Package,
   Radar,
   RefreshCw,
+  RotateCcw,
   ScanSearch,
+  Settings2,
+  ToggleRight,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -14,6 +22,7 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { DetectedMcDir } from "../../types";
 import { normalizePathForCompare } from "../../utils/format";
+import { Tooltip } from "../ui/Tooltip";
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -121,102 +130,108 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
     }
   };
 
+  const busy = scanning || migrating;
+  const currentMode = config?.disabledMode ?? "omit";
+
   return (
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="settings-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !scanning && !migrating) onClose();
       }}
-      className="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+      className="modal-backdrop"
     >
-      <div className="w-full max-w-xl max-h-[88vh] flex flex-col rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden animate-fade-in">
-        <div className="shrink-0 px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between">
-          <h2 className="text-sm font-bold text-[var(--text-primary)]">游戏目录与偏好设置</h2>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-          >
-            <X className="w-4 h-4" />
-          </button>
+      <div className="modal-panel max-w-xl">
+        <div className="modal-header">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="modal-icon">
+              <Settings2 />
+            </div>
+            <div className="min-w-0">
+              <h2 id="settings-title" className="modal-title">
+                <span className="truncate">游戏目录与偏好设置</span>
+              </h2>
+              <p className="modal-subtitle">绑定同步目标目录、选择禁用策略，并管理本地数据仓库位置</p>
+            </div>
+          </div>
+          <Tooltip content="关闭 (Esc)" side="bottom">
+            <button type="button" aria-label="关闭" onClick={onClose} className="modal-close">
+              <X />
+            </button>
+          </Tooltip>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-5 text-xs">
-          {/* Game mods dir */}
-          <div className="space-y-2.5">
-            <label className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-              <FolderOpen className="w-4 h-4 text-emerald-500" />
-              目标游戏 mods 目录
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={dirInput}
-                onChange={(e) => setDirInput(e.target.value)}
-                placeholder="例如：C:\Users\...\AppData\Roaming\.minecraft\mods"
-                className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-emerald-500"
-              />
-              <button
-                type="button"
-                onClick={() => void handleBrowse()}
-                className="px-3 py-2 rounded-xl bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-medium shrink-0"
+        <div className="modal-body space-y-6">
+          {/* ── Section: Game mods dir ── */}
+          <section className="space-y-3" aria-labelledby="settings-dir-heading">
+            <div className="space-y-0.5">
+              <h3
+                id="settings-dir-heading"
+                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
               >
-                浏览...
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSaveManual()}
-                className="px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white font-semibold shrink-0"
-              >
-                保存
-              </button>
+                <FolderOpen className="w-4 h-4 text-[var(--accent)]" />
+                目标游戏 mods 目录
+              </h3>
+              <p className="field-hint pl-5.5">切换预设时，模组文件会同步写入此目录。</p>
             </div>
 
-            {/* One-click scan */}
-            <div className="flex items-center justify-between p-3 rounded-xl bg-emerald-500/8 border border-emerald-500/25">
-              <div className="space-y-0.5">
-                <div className="font-medium text-[var(--text-primary)]">
-                  一键接管现有 mods 文件夹
-                </div>
-                <div className="text-[11px] text-[var(--text-secondary)]">
-                  并行扫描目录内全部现有 .jar，自动去重入库并生成一个「目录快照」预设
-                </div>
+            <div className="field">
+              <label htmlFor="settings-mods-dir" className="sr-only">
+                目标游戏 mods 目录路径
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="settings-mods-dir"
+                  type="text"
+                  value={dirInput}
+                  onChange={(e) => setDirInput(e.target.value)}
+                  placeholder="例如：C:\Users\...\AppData\Roaming\.minecraft\mods"
+                  className="input flex-1 min-w-0 font-mono text-[11px]"
+                />
+                <button type="button" onClick={() => void handleBrowse()} className="btn btn-secondary h-9">
+                  <FolderOpen />
+                  浏览...
+                </button>
+                <button
+                  type="button"
+                  disabled={!dirInput.trim()}
+                  onClick={() => void handleSaveManual()}
+                  className="btn btn-primary h-9"
+                >
+                  保存
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={scanning || !dirInput.trim()}
-                onClick={() => void handleScanIntoPreset()}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold bg-emerald-500 hover:bg-emerald-400 text-white disabled:opacity-45 shrink-0"
-              >
-                <ScanSearch className="w-3.5 h-3.5" />
-                {scanning ? "扫描中..." : "扫描并建预设"}
-              </button>
+              <p className="field-hint">手动输入的路径需点击「保存」生效；通过「浏览...」或下方探测结果选择则立即绑定。</p>
             </div>
-
-            {/* Auto-detected paths */}
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                <span className="flex items-center gap-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="section-label">
                   <Radar className="w-3.5 h-3.5" />
-                  自动探测到的本机 Minecraft 目录
+                  自动探测到的本机目录
                 </span>
                 <button
                   type="button"
                   onClick={() => setDetectNonce((n) => n + 1)}
-                  className="flex items-center gap-1 hover:text-[var(--text-primary)]"
+                  className="btn btn-ghost btn-sm -mr-2"
                 >
-                  <RefreshCw className={`w-3 h-3 ${detecting ? "animate-spin" : ""}`} />
-                  重新探测
+                  <RefreshCw className={detecting ? "animate-spin" : ""} />
+                  {detecting ? "探测中..." : "重新探测"}
                 </button>
               </div>
-              {detected.length === 0 ? (
-                <div className="p-3 rounded-xl bg-[var(--bg-elevated)] text-[var(--text-muted)] text-[11px]">
-                  未在常见位置自动发现 .minecraft/mods 目录，请点击上方「浏览...」手动选择。
+              {detecting && detected.length === 0 ? (
+                <div className="space-y-1.5" role="status" aria-label="正在探测">
+                  <div className="skeleton h-11 w-full rounded-xl" />
+                  <div className="skeleton h-11 w-full rounded-xl" />
+                </div>
+              ) : detected.length === 0 ? (
+                <div className="callout text-[11px] leading-relaxed">
+                  <Radar />
+                  <span>未在常见位置自动发现 .minecraft/mods 目录，请点击上方「浏览...」手动选择。</span>
                 </div>
               ) : (
-                <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
                   {detected.map((item) => {
                     const isSelectedDir =
                       config?.gameModsDir != null &&
@@ -226,82 +241,149 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
                       <button
                         key={item.path}
                         type="button"
+                        aria-pressed={isSelectedDir}
                         onClick={async () => {
                           const ok = await setGameDir(item.path);
                           if (ok) setDirInput(item.path);
                         }}
-                        className={`w-full text-left px-3 py-2 rounded-xl border transition-colors flex items-center justify-between gap-2 ${
+                        className={`w-full text-left px-3 py-2 rounded-xl border transition-colors flex items-center justify-between gap-3 ${
                           isSelectedDir
-                            ? "bg-emerald-500/12 border-emerald-500/40"
-                            : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+                            ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                            : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
                         }`}
                       >
                         <div className="min-w-0">
-                          <div className="font-medium text-[var(--text-primary)] truncate">
-                            {item.label}
+                          <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                            <span className="truncate">{item.label}</span>
+                            {isSelectedDir && (
+                              <span className="badge badge-accent shrink-0">
+                                <Check />
+                                当前
+                              </span>
+                            )}
                           </div>
-                          <div className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                          <div className="font-mono text-[10px] leading-4 text-[var(--text-muted)] truncate" title={item.path}>
                             {item.path}
                           </div>
                         </div>
-                        <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-secondary)] shrink-0">
-                          {item.jarCount} 个 .jar
-                        </span>
+                        <span className="badge shrink-0 tabular-nums">{item.jarCount} 个 .jar</span>
                       </button>
                     );
                   })}
                 </div>
               )}
             </div>
-          </div>
 
-          {/* Disabled mod sync strategy */}
-          <div className="space-y-2 pt-3 border-t border-[var(--border-subtle)]">
-            <div className="font-semibold text-[var(--text-primary)]">
-              已禁用模组的同步策略
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => void setDisabledMode("omit")}
-                className={`p-3 rounded-xl border text-left space-y-1 transition-colors ${
-                  (config?.disabledMode ?? "omit") === "omit"
-                    ? "bg-emerald-500/12 border-emerald-500/45"
-                    : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
-                }`}
-              >
-                <div className="font-semibold text-[var(--text-primary)]">干净模式（推荐）</div>
-                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                  已禁用的模组不放入游戏目录，仅保存在预设清单与仓库中。
-                </p>
-              </button>
-              <button
-                type="button"
-                onClick={() => void setDisabledMode("rename_disabled")}
-                className={`p-3 rounded-xl border text-left space-y-1 transition-colors ${
-                  config?.disabledMode === "rename_disabled"
-                    ? "bg-emerald-500/12 border-emerald-500/45"
-                    : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
-                }`}
-              >
-                <div className="font-semibold text-[var(--text-primary)]">.disabled 后缀模式</div>
-                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                  已禁用模组保留在游戏目录中，并自动重命名为 <code>.jar.disabled</code>。
-                </p>
-              </button>
-            </div>
-          </div>
-
-          {/* Local Data Vault Location (Portable / Custom Drive Migration) */}
-          {config?.dataDir && (
-            <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                    <HardDrive className="w-3.5 h-3.5 text-emerald-500" />
-                    中央模组仓库与数据库位置（支持迁出 C 盘 / 便携模式）
+            {/* One-click scan */}
+            <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)]">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <ScanSearch className="w-4 h-4 mt-0.5 shrink-0 text-[var(--accent)]" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-medium text-[var(--text-primary)]">一键接管现有 mods 文件夹</div>
+                  <div className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                    并行扫描目录内全部现有 .jar，自动去重入库并生成一个「目录快照」预设
                   </div>
-                  <div className="font-mono text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                </div>
+              </div>
+              <Tooltip content={!dirInput.trim() && !scanning ? "请先填写或选择 mods 目录" : null}>
+                <span className="inline-flex shrink-0">
+                  <button
+                    type="button"
+                    disabled={scanning || !dirInput.trim()}
+                    onClick={() => void handleScanIntoPreset()}
+                    className="btn btn-primary"
+                  >
+                    {scanning ? <Loader2 className="animate-spin" /> : <ScanSearch />}
+                    {scanning ? "扫描中..." : "扫描并建预设"}
+                  </button>
+                </span>
+              </Tooltip>
+            </div>
+          </section>
+
+          {/* ── Section: Disabled mod sync strategy ── */}
+          <section className="space-y-3 pt-5 border-t border-[var(--border-subtle)]" aria-labelledby="settings-mode-heading">
+            <div className="space-y-0.5">
+              <h3
+                id="settings-mode-heading"
+                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+              >
+                <ToggleRight className="w-4 h-4 text-[var(--accent)]" />
+                已禁用模组的同步策略
+              </h3>
+              <p className="field-hint pl-5.5">决定预设中被禁用的模组如何出现在游戏目录里，修改后下次同步生效。</p>
+            </div>
+            <div role="group" aria-labelledby="settings-mode-heading" className="grid grid-cols-2 gap-2.5">
+              {(
+                [
+                  {
+                    id: "omit",
+                    title: "干净模式（推荐）",
+                    desc: <>已禁用的模组不放入游戏目录，仅保存在预设清单与仓库中。</>,
+                  },
+                  {
+                    id: "rename_disabled",
+                    title: ".disabled 后缀模式",
+                    desc: (
+                      <>
+                        已禁用模组保留在游戏目录中，并自动重命名为{" "}
+                        <code className="px-1 rounded bg-[var(--bg-hover)] text-[10px]">.jar.disabled</code>。
+                      </>
+                    ),
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = currentMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => void setDisabledMode(opt.id)}
+                    className={`p-3 rounded-xl border text-left flex items-start gap-2.5 transition-colors ${
+                      active
+                        ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`mt-0.5 w-3.5 h-3.5 rounded-full border-2 shrink-0 grid place-items-center transition-colors ${
+                        active ? "border-[var(--accent)]" : "border-[var(--border-strong)]"
+                      }`}
+                    >
+                      {active && <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />}
+                    </span>
+                    <span className="min-w-0 space-y-1">
+                      <span className="block font-semibold text-[var(--text-primary)]">{opt.title}</span>
+                      <span className="block text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                        {opt.desc}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* ── Section: Local Data Vault Location (Portable / Custom Drive Migration) ── */}
+          {config?.dataDir && (
+            <section className="space-y-3 pt-5 border-t border-[var(--border-subtle)]" aria-labelledby="settings-data-heading">
+              <div className="space-y-0.5">
+                <h3
+                  id="settings-data-heading"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+                >
+                  <HardDrive className="w-4 h-4 text-[var(--accent)]" />
+                  中央模组仓库与数据库位置
+                </h3>
+                <p className="field-hint pl-5.5">支持迁出 C 盘或切换为便携模式，迁移完成后需重启应用生效。</p>
+              </div>
+
+              <div className="well px-3 py-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[var(--text-muted)]">当前位置</div>
+                  <div className="font-mono text-[11px] text-[var(--text-primary)] truncate" title={config.dataDir}>
                     {config.dataDir}
                   </div>
                 </div>
@@ -312,51 +394,59 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
                       .openFolderInExplorer(config.dataDir)
                       .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
                   }
-                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] shrink-0"
+                  className="btn btn-secondary btn-sm shrink-0"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" />
+                  <ExternalLink />
                   打开
                 </button>
               </div>
+
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
                   disabled={migrating}
                   onClick={() => void handleMigrateDataDir(true)}
-                  className="px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] hover:bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-300 font-medium disabled:opacity-50"
+                  className="btn btn-soft"
                 >
+                  {migrating ? <Loader2 className="animate-spin" /> : <Package />}
                   {migrating ? "正在迁移..." : "迁至当前程序目录（便携模式）"}
                 </button>
                 <button
                   type="button"
                   disabled={migrating}
                   onClick={() => void handleMigrateDataDir(false)}
-                  className="px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-medium disabled:opacity-50"
+                  className="btn btn-secondary"
                 >
+                  <FolderInput />
                   迁移到其他磁盘目录...
                 </button>
               </div>
+
               {migratedPath && (
-                <div className="p-2.5 rounded-xl bg-emerald-500/12 border border-emerald-500/35 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-emerald-600 dark:text-emerald-300 truncate">
-                      已迁至：{migratedPath}（重启后切换生效）
+                <div className="callout callout-success flex-col gap-2" role="status">
+                  <div className="w-full flex items-center justify-between gap-3">
+                    <span className="flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--accent-text)]">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span className="truncate" title={migratedPath}>
+                        已迁至：{migratedPath}（重启后切换生效）
+                      </span>
                     </span>
                     <button
                       type="button"
                       onClick={() => void handleRestartApp()}
-                      className={`px-3 py-1 rounded-lg text-white font-semibold shrink-0 transition-colors ${
+                      className={`btn btn-sm shrink-0 ${
                         confirmRestartWithGames
-                          ? "bg-amber-500 hover:bg-amber-400"
-                          : "bg-emerald-500 hover:bg-emerald-400"
+                          ? "text-white font-semibold bg-amber-500 hover:bg-amber-400"
+                          : "btn-primary"
                       }`}
                     >
+                      <RotateCcw />
                       {confirmRestartWithGames ? "确认强制重启" : "立即重启生效"}
                     </button>
                   </div>
                   {runningGames.length > 0 && (
-                    <div className="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-300">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <div className="w-full flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300">
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                       <span>
                         当前有 {runningGames.length} 个游戏实例正在运行，重启将中断游戏日志监控，建议先关闭游戏后再重启。
                       </span>
@@ -364,8 +454,14 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
                   )}
                 </div>
               )}
-            </div>
+            </section>
           )}
+        </div>
+
+        <div className="modal-footer">
+          <button type="button" disabled={busy} onClick={onClose} className="btn btn-ghost">
+            关闭
+          </button>
         </div>
       </div>
     </div>

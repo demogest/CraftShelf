@@ -15,6 +15,7 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { DependencyPlan, PresetSummary } from "../../types";
 import { formatBytes } from "../../utils/format";
+import { Tooltip } from "../ui/Tooltip";
 
 interface MissingDepsModalProps {
   preset: PresetSummary;
@@ -119,57 +120,68 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="missing-deps-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !installing) onClose();
       }}
-      className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="modal-backdrop"
     >
-      <div className="w-full max-w-lg max-h-[88vh] flex flex-col rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden animate-fade-in">
-        <div className="shrink-0 px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h2 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-emerald-500 shrink-0" />
-              <span className="truncate">自动搜索并补全缺失前置 · {preset.name}</span>
-            </h2>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              优先复用本地中央仓库，未缓存的前置自动从 Modrinth / CurseForge 匹配下载
-            </p>
+      <div className="modal-panel max-w-lg">
+        {/* Header */}
+        <div className="modal-header">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="modal-icon">
+              <Sparkles />
+            </div>
+            <div className="min-w-0">
+              <h2 id="missing-deps-title" className="modal-title">
+                <span className="truncate">自动搜索并补全缺失前置 · {preset.name}</span>
+              </h2>
+              <p className="modal-subtitle">
+                优先复用本地中央仓库，未缓存的前置自动从 Modrinth / CurseForge 匹配下载
+              </p>
+            </div>
           </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <Tooltip content="关闭 (Esc)" side="bottom">
+            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+              <X />
+            </button>
+          </Tooltip>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 text-xs">
+        {/* Body */}
+        <div className="modal-body">
           {loading ? (
-            <div className="py-12 flex flex-col items-center gap-2.5 text-[var(--text-muted)]">
+            <div className="empty-state py-12">
               <Loader2 className="w-6 h-6 animate-spin text-emerald-500" />
               <span>正在为缺失前置自动检索匹配版本...</span>
             </div>
           ) : !plan || plan.items.length === 0 ? (
-            <div className="py-10 text-center space-y-2">
-              <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
-              <div className="text-sm font-semibold text-[var(--text-primary)]">
-                当前预设未发现缺失的前置依赖！
+            <div className="empty-state py-12">
+              <div className="empty-state-icon bg-[var(--accent-soft)] border-[var(--accent-border)] text-emerald-500">
+                <CheckCircle2 />
               </div>
+              <div className="empty-state-title">当前预设未发现缺失的前置依赖！</div>
+              <div className="text-[11px]">所有模组的前置条件均已满足，无需额外操作</div>
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               {unresolvedWarnings.length > 0 && (
-                <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/35 text-amber-600 dark:text-amber-300 space-y-1">
-                  <div className="font-semibold flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    部分前置未能自动补全（{unresolvedWarnings.length} 项）
+                <div className="callout callout-warning">
+                  <AlertTriangle />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-[var(--text-primary)]">
+                      部分前置未能自动补全（{unresolvedWarnings.length} 项）
+                    </div>
+                    <div className="text-[11px] break-all">{unresolvedWarnings.join("、")}</div>
                   </div>
-                  <div className="text-[11px] break-all">{unresolvedWarnings.join("、")}</div>
                 </div>
               )}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] divide-y divide-[var(--border-subtle)]">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                <span>共 {plan.items.length} 个待处理前置</span>
+                <span className="tabular-nums">已勾选 {selectedItems.length} 项</span>
+              </div>
+              <div className="well overflow-hidden divide-y divide-[var(--border-subtle)]">
                 {plan.items.map((dep) => {
                   const key = `${dep.source}:${dep.projectId}`;
                   const isChecked = checked.has(key);
@@ -177,42 +189,60 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
                   return (
                     <div
                       key={key}
+                      role={canPick ? "checkbox" : undefined}
+                      aria-checked={canPick ? isChecked : undefined}
+                      tabIndex={canPick ? 0 : undefined}
                       onClick={() => {
                         if (canPick) toggle(key);
                       }}
-                      className={`p-3 flex items-center justify-between gap-2.5 ${
-                        canPick ? "cursor-pointer hover:bg-[var(--bg-hover)]" : ""
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (canPick && (e.key === " " || e.key === "Enter")) {
+                          e.preventDefault();
+                          toggle(key);
+                        }
+                      }}
+                      className={`px-3 py-2.5 flex items-center justify-between gap-3 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
+                        canPick
+                          ? `cursor-pointer ${isChecked ? "bg-emerald-500/8 hover:bg-emerald-500/12" : "hover:bg-[var(--bg-hover)]"}`
+                          : ""
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         {canPick ? (
-                          <div
-                            className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                          <span
+                            className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
                               isChecked
                                 ? "bg-emerald-500 border-emerald-500 text-white"
-                                : "border-[var(--border-strong)]"
+                                : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
                             }`}
                           >
                             {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
-                          </div>
+                          </span>
                         ) : (
                           <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
                         )}
                         {dep.iconUrl ? (
-                          <img src={dep.iconUrl} alt={dep.name} className="w-7 h-7 rounded-lg shrink-0" />
+                          <img
+                            src={dep.iconUrl}
+                            alt={dep.name}
+                            className="w-8 h-8 rounded-lg shrink-0 object-cover bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                          />
                         ) : (
-                          <Package className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+                          <span className="w-8 h-8 rounded-lg shrink-0 grid place-items-center bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+                            <Package className="w-4 h-4" />
+                          </span>
                         )}
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
+                          <div className="flex items-center gap-1.5 min-w-0">
                             <span className="font-semibold text-[var(--text-primary)] truncate">
                               {dep.name}
                             </span>
                             {dep.status === "missing" && (
                               <span
-                                className={`text-[9px] px-1.5 py-0.5 rounded font-medium border shrink-0 ${
+                                className={`badge shrink-0 ${
                                   dep.source === "modrinth"
-                                    ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25"
+                                    ? "badge-accent"
                                     : "bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/25"
                                 }`}
                               >
@@ -228,31 +258,27 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
                         </div>
                       </div>
                       {dep.status === "in_library" ? (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-500 shrink-0">
-                          仓库已有·免下载
-                        </span>
+                        <span className="badge badge-accent shrink-0">仓库已有·免下载</span>
                       ) : dep.status === "missing" ? (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-500 shrink-0">
-                          自动下载
-                        </span>
+                        <span className="badge badge-info shrink-0">自动下载</span>
                       ) : dep.pageUrl ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void api
-                              .openExternalUrl(dep.pageUrl!)
-                              .catch((err) => pushToast("error", `无法打开链接: ${String(err)}`));
-                          }}
-                          className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-500 hover:underline flex items-center gap-0.5 shrink-0"
-                        >
-                          需手动查找
-                          <ExternalLink className="w-2.5 h-2.5" />
-                        </button>
+                        <Tooltip content="在浏览器中打开项目页面">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void api
+                                .openExternalUrl(dep.pageUrl!)
+                                .catch((err) => pushToast("error", `无法打开链接: ${String(err)}`));
+                            }}
+                            className="badge badge-warning shrink-0 hover:underline"
+                          >
+                            需手动查找
+                            <ExternalLink />
+                          </button>
+                        </Tooltip>
                       ) : (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-500 shrink-0">
-                          需手动查找
-                        </span>
+                        <span className="badge badge-warning shrink-0">需手动查找</span>
                       )}
                     </div>
                   );
@@ -262,12 +288,9 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
           )}
         </div>
 
-        <div className="shrink-0 px-5 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2 bg-[var(--bg-elevated)]">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-          >
+        {/* Footer */}
+        <div className="modal-footer">
+          <button type="button" onClick={onClose} className="btn btn-ghost">
             关闭
           </button>
           {selectedItems.length > 0 && (
@@ -275,13 +298,9 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
               type="button"
               disabled={installing}
               onClick={() => void handleInstall()}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white disabled:opacity-45"
+              className="btn btn-primary"
             >
-              {installing ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
+              {installing ? <Loader2 className="animate-spin" /> : <Download />}
               {installing ? "正在补全..." : `一键补全选中前置 (${selectedItems.length})`}
             </button>
           )}

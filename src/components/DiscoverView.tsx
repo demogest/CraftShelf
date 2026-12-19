@@ -10,6 +10,7 @@ import {
   Heart,
   KeyRound,
   Loader2,
+  RefreshCw,
   Search,
   Sparkles,
   X,
@@ -20,6 +21,7 @@ import { useAppStore } from "../store/useAppStore";
 import type { MarketProject, MarketSearchResult } from "../types";
 import { formatCount, getAvatarGradient } from "../utils/format";
 import { ProjectDetailModal } from "./modals/ProjectDetailModal";
+import { Tooltip } from "./ui/Tooltip";
 
 const HOT_CHIPS = [
   "机械动力",
@@ -34,6 +36,18 @@ const HOT_CHIPS = [
 ];
 
 const QUICK_MC = ["", "1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.2", "1.18.2", "1.12.2"];
+
+/** Shared look for compact filter selects so every control in the toolbar shares .input styling at 32px height. */
+const FILTER_CONTROL = "input h-8 w-auto pr-2";
+
+const SEGMENT_GROUP =
+  "h-8 flex items-center gap-0.5 p-0.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs";
+
+const SEGMENT_BTN =
+  "h-full px-2.5 rounded-lg font-medium transition-colors whitespace-nowrap";
+
+const SEGMENT_IDLE =
+  "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]";
 
 function normalizeMarketLoader(raw: string): string {
   const lower = raw.trim().toLowerCase();
@@ -223,66 +237,88 @@ export function DiscoverView() {
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Header + Install Target Bar */}
-      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <div className="flex items-center gap-2">
-              <Compass className="w-5 h-5 text-emerald-500" />
-              <h1 className="text-lg font-bold text-[var(--text-primary)]">
-                在线资源市场（搜索 · 下载 · 安装一体化）
-              </h1>
+      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 pt-4 pb-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+          <div className="min-w-0 flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+              <Compass className="w-5 h-5" />
             </div>
-            <p className="text-xs text-[var(--text-secondary)]">
-              聚合 Modrinth 与 CurseForge，支持中文模组名智能联想、必需前置依赖自动解析与一键直装。
-            </p>
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-bold tracking-tight leading-6 text-[var(--text-primary)]">在线资源市场</h1>
+                <span className="badge hidden sm:inline-flex">搜索 · 下载 · 安装一体化</span>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                聚合 Modrinth 与 CurseForge，支持中文模组名智能联想、必需前置依赖自动解析与一键直装。
+              </p>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
             {/* Install Target Selector */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[var(--bg-elevated)] border border-emerald-500/35 text-xs">
-              <span className="text-[var(--text-muted)] shrink-0">安装目标：</span>
-              <select
-                value={targetValue}
-                onChange={(e) => handleTargetChange(e.target.value)}
-                className="bg-transparent text-[var(--text-primary)] font-medium focus:outline-none max-w-[230px]"
-              >
-                {targetOptions.map((opt) => (
-                  <option
-                    key={opt.value}
-                    value={opt.value}
-                    className="bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                  >
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <Tooltip
+              content={activeTarget ? `下载的资源将安装到：${activeTarget.label}` : null}
+              side="bottom"
+            >
+              <label className="h-8 flex items-center gap-1.5 pl-2.5 pr-1.5 rounded-xl bg-[var(--bg-elevated)] border border-emerald-500/35 hover:border-emerald-500/60 focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] text-xs transition-all min-w-0">
+                <Download className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span className="text-[var(--text-muted)] shrink-0">安装到</span>
+                <select
+                  value={targetValue}
+                  onChange={(e) => handleTargetChange(e.target.value)}
+                  aria-label="安装目标"
+                  className="min-w-0 bg-transparent text-[var(--text-primary)] font-medium focus:outline-none focus-visible:outline-none max-w-[240px] truncate"
+                >
+                  {targetOptions.map((opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      className="bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </Tooltip>
 
             {/* CurseForge API Key Quick Button */}
-            <button
-              type="button"
-              onClick={() => {
-                setKeyInput(config?.curseforgeApiKey ?? "");
-                setShowKeyBox((v) => !v);
-              }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+            <Tooltip
+              content={
                 hasCfKey
-                  ? "bg-orange-500/12 border-orange-500/30 text-orange-500"
-                  : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-orange-500/40 hover:text-orange-400"
-              }`}
+                  ? "CurseForge API Key 已配置，点击修改或清除"
+                  : "配置 CurseForge API Key 以解锁 CurseForge 搜索结果"
+              }
+              side="bottom"
             >
-              <KeyRound className="w-3.5 h-3.5" />
-              {hasCfKey ? "CurseForge 已连接" : "配置 CurseForge Key"}
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setKeyInput(config?.curseforgeApiKey ?? "");
+                  setShowKeyBox((v) => !v);
+                }}
+                aria-expanded={showKeyBox}
+                className={`h-8 flex items-center gap-1.5 px-3 rounded-xl text-xs font-medium border transition-colors whitespace-nowrap ${
+                  hasCfKey
+                    ? "bg-orange-500/12 border-orange-500/30 text-orange-600 dark:text-orange-400 hover:bg-orange-500/20"
+                    : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-orange-500/40 hover:text-orange-500"
+                } ${showKeyBox ? "ring-2 ring-orange-500/25" : ""}`}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {hasCfKey ? "CurseForge 已连接" : "配置 CurseForge Key"}
+                {hasCfKey && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden />}
+              </button>
+            </Tooltip>
           </div>
         </div>
 
         {/* Inline CurseForge Key Config Drawer */}
         {showKeyBox && (
-          <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-orange-500/35 space-y-2 text-xs animate-fade-in">
+          <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-orange-500/35 space-y-2.5 text-xs animate-fade-in">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[var(--text-secondary)] font-medium shrink-0">
-                CurseForge Core API Key：
+              <span className="flex items-center gap-1.5 text-[var(--text-primary)] font-semibold shrink-0">
+                <KeyRound className="w-3.5 h-3.5 text-orange-500" />
+                CurseForge Core API Key
               </span>
               <div className="relative flex-1 min-w-[240px]">
                 <input
@@ -293,16 +329,20 @@ export function DiscoverView() {
                     setKeyError(null);
                   }}
                   placeholder="粘贴以 $2a$10$ 开头的 60 位 Core API Key..."
-                  className="w-full pl-2.5 pr-8 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-orange-500"
+                  aria-label="CurseForge Core API Key"
+                  aria-invalid={keyError ? true : undefined}
+                  className="input h-8 pr-8 font-mono text-[11px] bg-[var(--bg-surface)]"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowKeyText((v) => !v)}
-                  title={showKeyText ? "隐藏密钥" : "明文查看粘贴内容"}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  {showKeyText ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
+                <Tooltip content={showKeyText ? "隐藏密钥" : "明文查看粘贴内容"}>
+                  <button
+                    type="button"
+                    onClick={() => setShowKeyText((v) => !v)}
+                    aria-label={showKeyText ? "隐藏密钥" : "明文查看粘贴内容"}
+                    className="btn-icon btn-icon-sm absolute right-1 top-1/2 -translate-y-1/2"
+                  >
+                    {showKeyText ? <EyeOff /> : <Eye />}
+                  </button>
+                </Tooltip>
               </div>
               <button
                 type="button"
@@ -319,9 +359,9 @@ export function DiscoverView() {
                     setKeyError(res.error ?? "验证失败");
                   }
                 }}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white font-semibold disabled:opacity-50"
+                className="btn bg-orange-500 hover:bg-orange-400 text-white font-semibold"
               >
-                {savingKey && <Loader2 className="w-3 h-3 animate-spin" />}
+                {savingKey && <Loader2 className="animate-spin" />}
                 {savingKey ? "验证中..." : "验证并保存"}
               </button>
               {config?.curseforgeApiKey && (
@@ -332,7 +372,7 @@ export function DiscoverView() {
                     setKeyInput("");
                     setKeyError(null);
                   }}
-                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] hover:bg-rose-500/15 text-[var(--text-muted)] hover:text-rose-500"
+                  className="btn btn-danger-soft"
                 >
                   清除
                 </button>
@@ -340,27 +380,31 @@ export function DiscoverView() {
               <button
                 type="button"
                 onClick={() => openExternalSafe("https://console.curseforge.com/")}
-                className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-sky-500 hover:underline"
+                className="btn btn-ghost px-2 text-sky-600 dark:text-sky-400"
               >
                 前往 Console 申请
-                <ExternalLink className="w-3 h-3" />
+                <ExternalLink />
               </button>
-              <button
-                type="button"
-                onClick={() => setShowKeyBox(false)}
-                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              <Tooltip content="收起">
+                <button
+                  type="button"
+                  onClick={() => setShowKeyBox(false)}
+                  aria-label="收起 CurseForge Key 配置"
+                  className="btn-icon ml-auto"
+                >
+                  <X />
+                </button>
+              </Tooltip>
             </div>
-            <p className="text-[11px] text-[var(--text-muted)]">
+            <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
               提示：请使用 <code className="text-orange-400">console.curseforge.com → API Keys</code>{" "}
               中以 <code className="text-orange-400">$2a$10$</code> 开头的 60 位 Core API Key（注意不是{" "}
               <code>curseforge.com/account/api-tokens</code> 的 UUID 上传 Token）。
             </p>
             {keyError && (
-              <div className="p-2.5 rounded-lg bg-rose-500/12 border border-rose-500/30 text-rose-500 dark:text-rose-300 text-[11px] leading-relaxed select-text">
-                {keyError}
+              <div role="alert" className="callout callout-danger text-[11px] leading-relaxed select-text">
+                <AlertCircle />
+                <span className="min-w-0 break-words">{keyError}</span>
               </div>
             )}
           </div>
@@ -369,7 +413,7 @@ export function DiscoverView() {
         {/* Search + Filter Controls */}
         <div className="flex flex-wrap items-center gap-2">
           {/* Project Type */}
-          <div className="flex items-center p-0.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+          <div className={SEGMENT_GROUP} role="group" aria-label="资源类型">
             {(
               [
                 ["mod", "模组"],
@@ -384,10 +428,9 @@ export function DiscoverView() {
                   setProjectType(t);
                   setPage(1);
                 }}
-                className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
-                  projectType === t
-                    ? "bg-emerald-500 text-white"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                aria-pressed={projectType === t}
+                className={`${SEGMENT_BTN} ${
+                  projectType === t ? "bg-emerald-500 text-white shadow-sm" : SEGMENT_IDLE
                 }`}
               >
                 {label}
@@ -396,7 +439,7 @@ export function DiscoverView() {
           </div>
 
           {/* Platform Source */}
-          <div className="flex items-center p-0.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+          <div className={SEGMENT_GROUP} role="group" aria-label="资源平台">
             {(
               [
                 ["all", "全部源"],
@@ -404,40 +447,51 @@ export function DiscoverView() {
                 ["curseforge", "CurseForge"],
               ] as const
             ).map(([s, label]) => (
-              <button
+              <Tooltip
                 key={s}
-                type="button"
-                onClick={() => {
-                  setSource(s);
-                  setPage(1);
-                }}
-                className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
-                  source === s
-                    ? s === "curseforge"
-                      ? "bg-orange-500 text-white"
-                      : "bg-emerald-500 text-white"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
+                content={
+                  s === "curseforge" && !hasCfKey
+                    ? "CurseForge 需要先配置 API Key 才能返回结果"
+                    : null
+                }
               >
-                {label}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSource(s);
+                    setPage(1);
+                  }}
+                  aria-pressed={source === s}
+                  className={`${SEGMENT_BTN} ${
+                    source === s
+                      ? s === "curseforge"
+                        ? "bg-orange-500 text-white shadow-sm"
+                        : "bg-emerald-500 text-white shadow-sm"
+                      : SEGMENT_IDLE
+                  }`}
+                >
+                  {label}
+                </button>
+              </Tooltip>
             ))}
           </div>
 
           {/* Search Form */}
-          <form onSubmit={handleSearchSubmit} className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+          <form onSubmit={handleSearchSubmit} role="search" className="relative flex-1 min-w-[220px]">
+            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入英文或中文名搜索（如：机械动力 / Sodium / 光影）回车搜索..."
-              className="w-full pl-8 pr-16 py-1.5 rounded-xl text-xs bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:outline-none focus:border-emerald-500"
+              placeholder="输入中文或英文名（如：机械动力 / Sodium / 光影），回车搜索"
+              aria-label="搜索在线资源"
+              className="input h-8 pl-8 pr-16"
             />
             <button
               type="submit"
-              className="absolute right-1 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-white"
+              className="absolute right-1 top-1/2 -translate-y-1/2 h-6 flex items-center gap-1 px-2.5 rounded-lg text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-white transition-colors"
             >
+              {searching ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
               搜索
             </button>
           </form>
@@ -449,7 +503,8 @@ export function DiscoverView() {
               setMcVersion(e.target.value);
               setPage(1);
             }}
-            className="px-2.5 py-1.5 rounded-xl text-xs bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] font-mono"
+            aria-label="MC 版本筛选"
+            className={`${FILTER_CONTROL} font-mono`}
           >
             <option value="">全部 MC 版本</option>
             {QUICK_MC.filter(Boolean).map((v) => (
@@ -470,7 +525,8 @@ export function DiscoverView() {
                 setLoader(e.target.value);
                 setPage(1);
               }}
-              className="px-2.5 py-1.5 rounded-xl text-xs bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+              aria-label="加载器筛选"
+              className={FILTER_CONTROL}
             >
               <option value="all">全部加载器</option>
               <option value="fabric">Fabric</option>
@@ -487,7 +543,8 @@ export function DiscoverView() {
               setSortBy(e.target.value as typeof sortBy);
               setPage(1);
             }}
-            className="px-2.5 py-1.5 rounded-xl text-xs bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+            aria-label="排序方式"
+            className={FILTER_CONTROL}
           >
             <option value="downloads">下载量最高</option>
             <option value="relevance">综合相关性</option>
@@ -498,29 +555,42 @@ export function DiscoverView() {
 
         {/* Hot Chinese Quick Chips */}
         <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-          <span className="text-[var(--text-muted)]">热门速搜：</span>
-          {HOT_CHIPS.map((chip) => (
-            <button
-              key={chip}
-              type="button"
-              onClick={() => handleChipClick(chip)}
-              className="px-2 py-0.5 rounded-full bg-[var(--bg-elevated)] hover:bg-emerald-500/15 border border-[var(--border-subtle)] hover:border-emerald-500/35 text-[var(--text-secondary)] hover:text-emerald-500 transition-colors"
-            >
-              {chip}
-            </button>
-          ))}
+          <span className="flex items-center gap-1 text-[var(--text-muted)] mr-0.5">
+            <Sparkles className="w-3 h-3 text-emerald-500" />
+            热门速搜
+          </span>
+          {HOT_CHIPS.map((chip) => {
+            const isActive = committedQuery === chip;
+            return (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => handleChipClick(chip)}
+                aria-pressed={isActive}
+                className={`h-6 px-2.5 rounded-full border transition-colors ${
+                  isActive
+                    ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] font-medium"
+                    : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                }`}
+              >
+                {chip}
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {/* Results Area */}
-      <div className="@container flex-1 overflow-y-auto px-6 py-4 space-y-3">
+      <div className="@container flex-1 overflow-y-auto px-6 py-4 space-y-3" aria-busy={searching}>
         {/* Smart Chinese Expansion / Warnings */}
         {result?.expandedQuery && (
-          <div className="px-3.5 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-600 dark:text-emerald-300 flex items-center justify-between">
-            <span className="flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              中文搜索智能增强：已自动联想英文关键词{" "}
-              <strong className="font-mono">"{result.expandedQuery}"</strong> 进行跨平台检索
+          <div className="callout callout-success items-center justify-between gap-x-3 gap-y-1.5 flex-wrap">
+            <span className="flex items-center gap-1.5 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[var(--accent-text)]" />
+              <span className="min-w-0">
+                中文搜索智能增强：已自动联想英文关键词{" "}
+                <strong className="font-mono break-all text-[var(--accent-text)]">"{result.expandedQuery}"</strong> 进行跨平台检索
+              </span>
             </span>
             <button
               type="button"
@@ -529,10 +599,10 @@ export function DiscoverView() {
                   `https://search.mcmod.cn/s?key=${encodeURIComponent(committedQuery.trim() || query.trim())}`,
                 )
               }
-              className="text-[11px] underline flex items-center gap-0.5 shrink-0"
+              className="btn btn-sm btn-ghost text-[var(--accent-text)] shrink-0"
             >
               前往 MC 百科
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink />
             </button>
           </div>
         )}
@@ -540,17 +610,19 @@ export function DiscoverView() {
         {result?.warnings.map((w, i) => (
           <div
             key={i}
-            className="px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-600 dark:text-amber-300 flex items-center justify-between gap-2"
+            role="alert"
+            className="callout callout-warning items-center justify-between gap-3"
           >
-            <span className="flex items-center gap-2 min-w-0">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span className="select-text break-all">{w}</span>
+            <span className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--warning)]" />
+              <span className="select-text break-all leading-relaxed">{w}</span>
             </span>
             <button
               type="button"
               onClick={() => setSearchNonce((n) => n + 1)}
-              className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 font-medium shrink-0"
+              className="btn btn-sm btn-secondary shrink-0"
             >
+              <RefreshCw />
               重试
             </button>
           </div>
@@ -558,7 +630,7 @@ export function DiscoverView() {
 
         {searching ? (
           <div className="space-y-3">
-            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]" role="status">
               <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
               <span>正在实时检索在线资源库...</span>
             </div>
@@ -566,29 +638,38 @@ export function DiscoverView() {
               {Array.from({ length: 6 }).map((_, idx) => (
                 <div
                   key={idx}
-                  className="rounded-2xl p-3.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3 animate-pulse"
+                  aria-hidden
+                  className="card p-3.5 flex flex-col gap-2.5"
                 >
                   <div className="flex items-start gap-3">
-                    <div className="w-12 h-12 rounded-xl bg-[var(--bg-elevated)] shrink-0" />
-                    <div className="flex-1 space-y-2">
-                      <div className="h-4 w-3/4 rounded bg-[var(--bg-elevated)]" />
-                      <div className="h-3 w-1/3 rounded bg-[var(--bg-elevated)]" />
-                      <div className="h-3 w-full rounded bg-[var(--bg-elevated)]" />
+                    <div className="skeleton w-12 h-12 rounded-xl shrink-0" />
+                    <div className="flex-1 space-y-2 pt-0.5">
+                      <div className="flex justify-between gap-2">
+                        <div className="skeleton h-4 w-1/2" />
+                        <div className="skeleton h-4 w-14" />
+                      </div>
+                      <div className="skeleton h-3 w-1/4" />
+                      <div className="skeleton h-3 w-full" />
+                      <div className="skeleton h-3 w-2/3" />
                     </div>
                   </div>
                   <div className="pt-2 border-t border-[var(--border-subtle)] flex justify-between">
-                    <div className="h-3 w-20 rounded bg-[var(--bg-elevated)]" />
-                    <div className="h-3 w-16 rounded bg-[var(--bg-elevated)]" />
+                    <div className="skeleton h-3 w-20" />
+                    <div className="skeleton h-3 w-16" />
                   </div>
                 </div>
               ))}
             </div>
           </div>
         ) : !result || result.items.length === 0 ? (
-          <div className="py-16 text-center space-y-2.5 text-xs text-[var(--text-muted)]">
-            <Compass className="w-9 h-9 mx-auto opacity-35" />
-            <p className="text-sm font-medium text-[var(--text-secondary)]">未找到符合条件的资源</p>
-            <p>试试清空版本号筛选、更换关键词，或点击右上角配置 CurseForge API Key 扩展结果源。</p>
+          <div className="empty-state py-16">
+            <div className="empty-state-icon">
+              <Compass />
+            </div>
+            <p className="empty-state-title">未找到符合条件的资源</p>
+            <p className="max-w-sm">
+              试试清空版本号筛选、更换关键词，或点击右上角配置 CurseForge API Key 扩展结果源。
+            </p>
           </div>
         ) : (
           <>
@@ -607,7 +688,8 @@ export function DiscoverView() {
                         setSelectedProject(proj);
                       }
                     }}
-                    className="group rounded-2xl p-3.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-emerald-500/50 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between gap-2.5 animate-fade-in"
+                    aria-label={`查看「${proj.name}」详情与可安装版本`}
+                    className="group card card-interactive p-3.5 hover:-translate-y-px cursor-pointer flex flex-col justify-between gap-2.5 animate-fade-in"
                   >
                     <div className="flex items-start gap-3">
                       {proj.iconUrl ? (
@@ -628,17 +710,11 @@ export function DiscoverView() {
                       )}
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-start justify-between gap-1.5">
-                          <h3 className="text-sm font-bold text-[var(--text-primary)] truncate group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 title={proj.name} className="min-w-0 text-sm font-bold leading-snug text-[var(--text-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors">
                             {proj.name}
                           </h3>
-                          <span
-                            className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
-                              isMr
-                                ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25"
-                                : "bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/25"
-                            }`}
-                          >
+                          <span className={`badge shrink-0 ${isMr ? "badge-accent" : "bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/25"}`}>
                             {isMr ? "Modrinth" : "CurseForge"}
                           </span>
                         </div>
@@ -653,24 +729,26 @@ export function DiscoverView() {
 
                     <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
                       <div className="flex items-center gap-2.5 shrink-0">
-                        <span className="flex items-center gap-1 tabular-nums">
+                        <span className="flex items-center gap-1 tabular-nums" title={`下载量 ${proj.downloads}`}>
                           <Download className="w-3 h-3" />
                           {formatCount(proj.downloads)}
                         </span>
-                        <span className="flex items-center gap-1 tabular-nums">
+                        <span className="flex items-center gap-1 tabular-nums" title={`收藏数 ${proj.follows}`}>
                           <Heart className="w-3 h-3" />
                           {formatCount(proj.follows)}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1 truncate">
+                      <div className="flex items-center gap-1 min-w-0 overflow-hidden" title={proj.loaders.join(" / ")}>
                         {proj.loaders.slice(0, 3).map((l) => (
-                          <span
-                            key={l}
-                            className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[10px] capitalize"
-                          >
+                          <span key={l} className="badge font-medium capitalize">
                             {l}
                           </span>
                         ))}
+                        {proj.loaders.length > 3 && (
+                          <span className="text-[10px] text-[var(--text-muted)] whitespace-nowrap">
+                            +{proj.loaders.length - 3}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -679,28 +757,28 @@ export function DiscoverView() {
             </div>
 
             {/* Pagination */}
-            <div className="pt-2 pb-4 flex items-center justify-between text-xs text-[var(--text-secondary)]">
-              <span>
-                共匹配约 {formatCount(result.totalHits)} 项结果 · 第 {page} / {totalPages} 页
+            <div className="pt-2 pb-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-secondary)]">
+              <span className="tabular-nums">
+                共匹配约 <strong className="font-semibold text-[var(--text-primary)]">{formatCount(result.totalHits)}</strong> 项结果 · 第 {page} / {totalPages} 页
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   disabled={page <= 1}
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  className="btn btn-secondary"
                 >
-                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <ChevronLeft />
                   上一页
                 </button>
                 <button
                   type="button"
                   disabled={page >= totalPages}
                   onClick={() => setPage((p) => p + 1)}
-                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  className="btn btn-secondary"
                 >
                   下一页
-                  <ChevronRight className="w-3.5 h-3.5" />
+                  <ChevronRight />
                 </button>
               </div>
             </div>

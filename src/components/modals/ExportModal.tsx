@@ -1,10 +1,11 @@
-import { Check, Copy, Download, FileText, Package, X } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, FileText, Loader2, Package, Share2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { PresetSummary } from "../../types";
 import { formatBytes } from "../../utils/format";
+import { Tooltip } from "../ui/Tooltip";
 
 interface ExportModalProps {
   preset: PresetSummary;
@@ -89,156 +90,195 @@ export function ExportModal({ preset, onClose }: ExportModalProps) {
       });
   };
 
+  const tabBtnClass = (active: boolean) =>
+    `flex items-center justify-center gap-1.5 min-w-0 px-2 py-2 rounded-lg font-medium transition-colors ${
+      active
+        ? "bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs"
+        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+    }`;
+
+  const formatBtnClass = (active: boolean) =>
+    `px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+      active
+        ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
+        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+    }`;
+
+  const disabledCount = preset.totalMods - preset.enabledMods;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="export-modal-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !exporting) onClose();
       }}
-      className="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+      className="modal-backdrop"
     >
-      <div className="w-full max-w-lg max-h-[88vh] flex flex-col rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden animate-fade-in">
-        <div className="shrink-0 px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-bold text-[var(--text-primary)]">
-              导出与分享 · {preset.name}
-            </h2>
-            <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-              打包完整预设发给好友，或一键复制文本模组清单
-            </p>
+      <div className="modal-panel max-w-lg">
+        {/* Header */}
+        <div className="modal-header">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="modal-icon">
+              <Share2 className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 id="export-modal-title" className="modal-title">
+                <span className="truncate">导出与分享 · {preset.name}</span>
+              </h2>
+              <p className="modal-subtitle">
+                打包完整预设发给好友，或一键复制文本模组清单
+              </p>
+            </div>
           </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <Tooltip content="关闭 (Esc)" side="bottom">
+            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+              <X />
+            </button>
+          </Tooltip>
         </div>
 
         {/* Tabs */}
         <div className="shrink-0 px-5 pt-4">
-          <div className="grid grid-cols-2 p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs">
+          <div
+            role="tablist"
+            aria-label="导出方式"
+            className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "zip"}
               onClick={() => setTab("zip")}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-lg font-medium transition-colors ${
-                tab === "zip"
-                  ? "bg-[var(--bg-surface)] text-emerald-500 shadow-xs"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
+              className={tabBtnClass(tab === "zip")}
             >
-              <Package className="w-3.5 h-3.5" />
-              完整预设包 (.mcpreset.zip)
+              <Package className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">完整预设包 (.mcpreset.zip)</span>
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "text"}
               onClick={() => setTab("text")}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-lg font-medium transition-colors ${
-                tab === "text"
-                  ? "bg-[var(--bg-surface)] text-emerald-500 shadow-xs"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
+              className={tabBtnClass(tab === "text")}
             >
-              <FileText className="w-3.5 h-3.5" />
-              文本 / Markdown 清单
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">文本 / Markdown 清单</span>
             </button>
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 text-xs">
+        {/* Body */}
+        <div role="tabpanel" className="modal-body">
           {tab === "zip" ? (
-            <div className="space-y-4">
-              <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2 leading-relaxed text-[var(--text-secondary)]">
-                <div className="font-semibold text-[var(--text-primary)]">分享包包含内容：</div>
-                <ul className="list-disc pl-4 space-y-1">
-                  <li>
-                    <code className="text-emerald-500">mods/*.jar</code> — 预设中的全部模组实体文件（零重压缩极速流式打包）
+            <div className="space-y-3">
+              <div className="well p-3.5 space-y-2 leading-relaxed text-[var(--text-secondary)]">
+                <div className="font-semibold text-[var(--text-primary)]">分享包包含内容</div>
+                <ul className="space-y-1.5">
+                  <li className="flex gap-2">
+                    <code className="shrink-0 h-fit px-1.5 py-px rounded bg-emerald-500/12 text-[var(--accent-text)] font-mono text-[11px]">
+                      mods/*.jar
+                    </code>
+                    <span>预设中的全部模组实体文件（零重压缩极速流式打包）</span>
                   </li>
-                  <li>
-                    <code className="text-sky-500">manifest.json</code> — 预设元数据、启用状态与 SHA-256 校验值（支持好友拖入 CraftShelf 一键还原）
+                  <li className="flex gap-2">
+                    <code className="shrink-0 h-fit px-1.5 py-px rounded bg-sky-500/12 text-sky-600 dark:text-sky-400 font-mono text-[11px]">
+                      manifest.json
+                    </code>
+                    <span>预设元数据、启用状态与 SHA-256 校验值（支持好友拖入 CraftShelf 一键还原）</span>
                   </li>
-                  <li>
-                    <code className="text-amber-500">README.txt</code> — 中文使用说明与完整清单（即使好友没装本工具，也能直接解压游玩）
+                  <li className="flex gap-2">
+                    <code className="shrink-0 h-fit px-1.5 py-px rounded bg-amber-500/12 text-amber-600 dark:text-amber-400 font-mono text-[11px]">
+                      README.txt
+                    </code>
+                    <span>中文使用说明与完整清单（即使好友没装本工具，也能直接解压游玩）</span>
                   </li>
                 </ul>
               </div>
 
-              <label className="flex items-center justify-between p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] cursor-pointer">
-                <div>
-                  <div className="font-medium text-[var(--text-primary)]">
-                    同时打包当前已禁用的模组
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    当前共 {preset.totalMods} 个模组（其中 {preset.enabledMods} 个启用，
-                    {preset.totalMods - preset.enabledMods} 个禁用）
+              <label className="well flex items-center justify-between gap-3 p-3 hover:border-[var(--border-strong)] transition-colors cursor-pointer">
+                <div className="min-w-0">
+                  <div className="font-medium text-[var(--text-primary)]">同时打包当前已禁用的模组</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+                    当前共 {preset.totalMods} 个模组（其中 {preset.enabledMods} 个启用，{disabledCount} 个禁用）
                   </div>
                 </div>
                 <input
                   type="checkbox"
                   checked={includeDisabled}
                   onChange={(e) => setIncludeDisabled(e.target.checked)}
-                  className="w-4 h-4 accent-emerald-500"
+                  className="w-4 h-4 shrink-0 accent-emerald-500"
                 />
               </label>
 
-              <button
-                type="button"
-                disabled={exporting || preset.totalMods === 0}
-                onClick={() => void handleExportZip()}
-                className="w-full py-2.5 rounded-xl font-semibold bg-emerald-500 hover:bg-emerald-400 text-white shadow-md shadow-emerald-500/20 disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
-              >
-                <Download className="w-4 h-4" />
-                {exporting ? "正在流式打包..." : "选择保存位置并导出完整预设包"}
-              </button>
+              {preset.totalMods === 0 && (
+                <div className="callout callout-warning">
+                  <AlertTriangle />
+                  <span>当前预设还没有任何模组，暂无可导出的内容。</span>
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">清单格式</span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    aria-pressed={textFormat === "markdown"}
                     onClick={() => setTextFormat("markdown")}
-                    className={`px-2.5 py-1 rounded-lg font-medium border ${
-                      textFormat === "markdown"
-                        ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-500"
-                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                    }`}
+                    className={formatBtnClass(textFormat === "markdown")}
                   >
                     Markdown 表格
                   </button>
                   <button
                     type="button"
+                    aria-pressed={textFormat === "text"}
                     onClick={() => setTextFormat("text")}
-                    className={`px-2.5 py-1 rounded-lg font-medium border ${
-                      textFormat === "text"
-                        ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-500"
-                        : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                    }`}
+                    className={formatBtnClass(textFormat === "text")}
                   >
                     纯文本清单
                   </button>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={handleCopyText}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium bg-emerald-500 hover:bg-emerald-400 text-white"
-                >
-                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copied ? "已复制" : "一键复制"}
-                </button>
               </div>
 
               <textarea
                 readOnly
                 value={previewText}
-                rows={11}
-                className="w-full p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)] resize-none focus:outline-none"
+                rows={12}
+                placeholder="正在生成清单..."
+                aria-label="模组清单预览"
+                className="input p-3 font-mono text-[11px] leading-relaxed"
               />
             </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="modal-footer">
+          <button type="button" onClick={onClose} disabled={exporting} className="btn btn-ghost">
+            关闭
+          </button>
+          {tab === "zip" ? (
+            <button
+              type="button"
+              disabled={exporting || preset.totalMods === 0}
+              onClick={() => void handleExportZip()}
+              className="btn btn-primary"
+            >
+              {exporting ? <Loader2 className="animate-spin" /> : <Download />}
+              {exporting ? "正在流式打包..." : "选择保存位置并导出"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleCopyText}
+              className="btn btn-primary"
+            >
+              {copied ? <Check /> : <Copy />}
+              {copied ? "已复制" : "一键复制"}
+            </button>
           )}
         </div>
       </div>

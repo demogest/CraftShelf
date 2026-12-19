@@ -28,13 +28,14 @@ export function ModIcon({ hash, name, hasIcon, size = "md", dimmed = false }: Mo
   if (hasIcon && !failed) {
     return (
       <div
-        className={`${SIZE_CLASSES[size]} shrink-0 overflow-hidden bg-black/15 border border-[var(--border-subtle)] flex items-center justify-center ${
+        className={`${SIZE_CLASSES[size]} shrink-0 overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-center transition-[opacity,filter] ${
           dimmed ? "opacity-50 grayscale" : ""
         }`}
       >
         <img
           src={getModIconUrl(hash)}
-          alt={name}
+          alt=""
+          draggable={false}
           loading="lazy"
           onError={() => setFailed(true)}
           className="w-full h-full object-cover [image-rendering:pixelated]"
@@ -45,7 +46,8 @@ export function ModIcon({ hash, name, hasIcon, size = "md", dimmed = false }: Mo
 
   return (
     <div
-      className={`${SIZE_CLASSES[size]} shrink-0 bg-gradient-to-br ${gradient} text-white font-bold flex items-center justify-center shadow-inner select-none ${
+      aria-hidden="true"
+      className={`${SIZE_CLASSES[size]} shrink-0 bg-gradient-to-br ${gradient} text-white font-bold tracking-tight flex items-center justify-center shadow-inner ring-1 ring-inset ring-white/15 [text-shadow:0_1px_2px_rgba(0,0,0,0.25)] select-none transition-[opacity,filter] ${
         dimmed ? "opacity-45 grayscale" : ""
       }`}
     >

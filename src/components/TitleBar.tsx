@@ -12,10 +12,16 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useAppStore } from "../store/useAppStore";
+import { Tooltip } from "./ui/Tooltip";
 
 interface TitleBarProps {
   onOpenSettings: () => void;
 }
+
+const toolBtn =
+  "w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors";
+const winBtn =
+  "h-full w-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-offset-[-2px]";
 
 export function TitleBar({ onOpenSettings }: TitleBarProps) {
   const config = useAppStore((s) => s.config);
@@ -63,86 +69,110 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
   return (
     <header
       data-tauri-drag-region
-      className="h-11 shrink-0 flex items-center justify-between gap-2 px-3 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] select-none"
+      className="h-11 shrink-0 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 pl-3 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] select-none"
     >
       {/* Left: Brand */}
-      <div data-tauri-drag-region className="flex items-center gap-2.5 pl-1 shrink-0">
-        <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-sm shadow-emerald-500/30">
+      <div data-tauri-drag-region className="flex items-center gap-2.5 pl-1 min-w-0">
+        <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-sm shadow-emerald-500/30 shrink-0 pointer-events-none">
           <Box className="w-3.5 h-3.5 text-white stroke-[2.5]" />
         </div>
-        <div data-tauri-drag-region className="flex items-baseline gap-2">
-          <span className="font-semibold text-sm tracking-tight text-[var(--text-primary)]">
+        <div data-tauri-drag-region className="flex items-baseline gap-2 min-w-0">
+          <span
+            data-tauri-drag-region
+            className="font-semibold text-[13px] tracking-tight text-[var(--text-primary)] shrink-0"
+          >
             CraftShelf
           </span>
-          <span className="text-[11px] text-[var(--text-muted)] hidden lg:inline">
+          <span
+            data-tauri-drag-region
+            className="text-[11px] text-[var(--text-muted)] hidden lg:inline truncate"
+          >
             我的世界本地 Mod 管理器
           </span>
         </div>
       </div>
 
       {/* Center: Bound Game Dir Pill */}
-      <button
-        type="button"
-        onClick={onOpenSettings}
-        title={config?.gameModsDir ?? "点击绑定 Minecraft mods 目录"}
-        className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors min-w-0 max-w-[320px] xl:max-w-[380px]"
+      <Tooltip
+        side="bottom"
+        content={
+          config?.gameModsDir ? `游戏 mods 目录\n${config.gameModsDir}` : "点击绑定 Minecraft mods 目录"
+        }
       >
-        <FolderOpen
-          className={`w-3.5 h-3.5 shrink-0 ${
-            shortDir ? "text-emerald-500" : "text-amber-500"
-          }`}
-        />
-        <span className="truncate font-mono text-[11px]">
-          {shortDir ? shortDir : "未绑定游戏 mods 目录 · 点击设置"}
-        </span>
-      </button>
-
-      {/* Right: Theme + Settings + Native Window Controls */}
-      <div className="flex items-center gap-1 shrink-0">
-        <button
-          type="button"
-          onClick={() => void toggleTheme()}
-          title={isDark ? "切换为浅色白桦主题" : "切换为暗黑曜石主题"}
-          className="w-8 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-        >
-          {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
-
         <button
           type="button"
           onClick={onOpenSettings}
-          title="设置与目录管理"
-          className="w-8 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          className={`flex items-center gap-1.5 h-7 px-3 rounded-full text-xs border transition-colors min-w-0 max-w-[min(380px,38vw)] ${
+            shortDir
+              ? "bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              : "bg-amber-500/10 hover:bg-amber-500/15 border-amber-500/35 text-amber-700 dark:text-amber-300"
+          }`}
         >
-          <Settings className="w-4 h-4" />
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              shortDir ? "bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.18)]" : "bg-amber-500"
+            }`}
+            aria-hidden="true"
+          />
+          <FolderOpen className="w-3.5 h-3.5 shrink-0 opacity-70" />
+          <span className="truncate font-mono text-[11px]">
+            {shortDir ? shortDir : "未绑定游戏 mods 目录 · 点击设置"}
+          </span>
         </button>
+      </Tooltip>
 
-        <div className="w-px h-4 bg-[var(--border-subtle)] mx-1" />
+      {/* Right: Theme + Settings + Native Window Controls */}
+      <div data-tauri-drag-region className="h-full flex items-center justify-end gap-0.5 min-w-0">
+        <Tooltip side="bottom" content={isDark ? "切换为浅色白桦主题" : "切换为暗黑曜石主题"}>
+          <button
+            type="button"
+            onClick={() => void toggleTheme()}
+            aria-label={isDark ? "切换为浅色主题" : "切换为深色主题"}
+            className={toolBtn}
+          >
+            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </Tooltip>
 
-        <button
-          type="button"
-          onClick={() => void win.minimize()}
-          aria-label="最小化"
-          className="w-8 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-        >
-          <Minus className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => void win.toggleMaximize()}
-          aria-label="最大化"
-          className="w-8 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-        >
-          {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-        </button>
-        <button
-          type="button"
-          onClick={() => void win.close()}
-          aria-label="关闭"
-          className="w-8 h-7 rounded-md flex items-center justify-center text-[var(--text-secondary)] hover:text-white hover:bg-rose-500 transition-colors"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <Tooltip side="bottom" content="设置与目录管理">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="设置与目录管理"
+            className={toolBtn}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </Tooltip>
+
+        <div data-tauri-drag-region className="w-px h-4 bg-[var(--border-strong)] mx-2 shrink-0" />
+
+        <div className="h-full flex items-stretch shrink-0">
+          <button
+            type="button"
+            onClick={() => void win.minimize()}
+            aria-label="最小化"
+            className={winBtn}
+          >
+            <Minus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void win.toggleMaximize()}
+            aria-label={maximized ? "向下还原" : "最大化"}
+            className={winBtn}
+          >
+            {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => void win.close()}
+            aria-label="关闭"
+            className="h-full w-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-white hover:bg-rose-600 active:bg-rose-700 transition-colors focus-visible:outline-offset-[-2px]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </header>
   );
