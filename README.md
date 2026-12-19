@@ -1,92 +1,305 @@
-# CraftShelf — 我的世界（Minecraft）原生本地 Mod 管理器
+<div align="center">
 
-基于 **Tauri v2 + Rust 并发内核（Rayon）+ SQLite (WAL) + CAS 内容寻址去重仓库 + React 19 / Tailwind CSS v4** 构建的轻量级原生桌面 Minecraft 本地模组管理器（当前主要支持 **Windows x64**）。
+# CraftShelf
+
+**轻量、原生、本地优先的 Minecraft 模组、预设与版本桌面管理器**
+
+简体中文 | [English](README_EN.md)
+
+[![Release](https://img.shields.io/github/v/release/demogest/CraftShelf?style=flat-square&color=10b981)](https://github.com/demogest/CraftShelf/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078d6?style=flat-square)](#安装与使用)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-FFC131?style=flat-square)](https://v2.tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square)](https://www.rust-lang.org/)
+[![React 19](https://img.shields.io/badge/React-19-61DAFB?style=flat-square)](https://react.dev/)
+
+</div>
+
+---
+
+**CraftShelf** 是基于 **Tauri v2 + Rust 并发内核（Rayon）+ SQLite (WAL) + CAS 内容寻址去重仓库 + React 19 / Tailwind CSS v4** 构建的原生桌面 Minecraft 模组管理器与启动器（当前主要面向 **Windows x64**）。
+
+它致力于解决多整合包与多版本共存时的典型痛点：同一模组在不同版本目录反复复制占空间、手动开关 `.jar` 易出错、前置依赖难以排查、加载器冲突难发现，以及下载与更新慢等问题——以**低内存占用、零遥测、本地优先**的方式，提供一站式模组库、预设切换、版本安装、运行环境诊断与游戏启动体验。
+
+## 目录
+
+- [核心特性](#核心特性)
+- [安装与使用](#安装与使用)
+- [快速上手与效率技巧](#快速上手与效率技巧)
+- [架构与技术栈](#架构与技术栈)
+- [数据存储与便携模式](#数据存储与便携模式)
+- [项目结构](#项目结构)
+- [本地开发与构建](#本地开发与构建)
+- [版本升级与 CI/CD 发布](#版本升级与-cicd-发布)
+- [安全、隐私与代码签名](#安全隐私与代码签名)
+- [开源许可](#开源许可)
+
+---
 
 ## 核心特性
 
-- **应用内自动更新与国内加速镜像**：支持启动静默检测、标题栏新版本提示、基于 Git Commit 自动生成的中文分组更新日志展示与流式进度下载（支持随时取消与运行中游戏保护）；内置「自动加速（公益镜像优先 + 官方回退）」「GitHub 官方直连」「自定义加速镜像站（支持前缀与 `{url}` / `{path}` 模板及实时测速）」三种策略；统一覆盖 **Windows NSIS 安装版**与**便携版原地无损替换**（保留 `CraftShelfData/` 与 `craftshelf_data_dir.txt`，失败自动回滚），所有更新清单均强制执行 **Ed25519 数字签名 + SHA-256** 双重防篡改校验。
-- **在线资源市场（CurseForge + Modrinth 聚合一体）**：支持模组、光影包、材质包聚合搜索与下载，内置 100+ 热门模组中文搜索智能联想与 MC 百科直达；支持按目标预设或游戏版本自动匹配 MC 版本/加载器、自动解析并批量安装必需前置依赖、下载后自动入库并可选即时同步游戏目录，以及基于 Modrinth SHA-512 的预设一键检查更新。CurseForge API Key 在本地采用 Windows DPAPI 加密存储，前端不暴露明文。
-- **运行环境与启动器自动识别**：自动探测本机全部 Java 运行时（`JAVA_HOME` / `PATH` / 注册表 / 厂商目录 / PCL2 内置）、系统内存建议与 MC-Java 兼容性诊断；支持内置 Java 运行时自动下载与托管安装；自动发现 **PCL2、HMCL、官方 `.minecraft`、PrismLauncher / MultiMC、Modrinth App** 多游戏根目录。
-- **游戏版本与额外插件管理**：深度解析已安装游戏版本与组件栈（**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**）、版本隔离与资源计数；内置 **BMCLAPI 国内加速镜像 / 官方源** 切换，支持在线新建版本、为已有版本安装/升级/移除加载器与 OptiFine（含离线本地 `.jar` 安装包附加），并与 Mod 预设一键联动。
-- **多加载器 `.jar` 元数据并行解析**：支持 Fabric、Quilt、NeoForge、Forge 1.13+（自动解析 `${file.jarVersion}`）、旧版 Forge (`mcmod.info`) 及无清单文件兜底；自动提取 Mod 原生图标并通过 `modicon://` 协议零拷贝展示。
-- **多预设构建与无损切换**：中央 CAS 仓库按 SHA-256 自动去重存储，多个预设共享同一模组不占双倍空间；切换前展示精准差异预览，同盘优先 NTFS 硬链接秒级同步，并自动保护收入用户手动放入游戏目录的未收录 `.jar`。
-- **完整预设打包导出与分享**：支持流式导出 `.mcpreset.zip`（含 `mods/*.jar`、`manifest.json` 校验清单与中文 `README.txt`），拖入窗口即可预览复用率并一键还原；亦支持一键复制 Markdown / 纯文本模组清单。
-- **智能体检与现代双主题**：自动检测同预设重复 `modId`、加载器与预设不匹配及缺失前置依赖；支持暗黑曜石与浅色白桦双主题、卡片/列表双视图、原生窗口拖拽导入与分步引导。
+### 1. 中央 CAS 去重模组库与无损预设切换
+- **SHA-256 内容寻址去重（CAS）**：所有导入与下载的 `.jar` 均按内容哈希唯一存储在本地中央仓库，多个预设引用同一模组不占双倍磁盘空间。
+- **精准差异预览与秒级同步**：切换或应用预设前展示将新增、保留、禁用/移除的完整变更清单；同盘优先使用 **NTFS 硬链接**实现秒级无拷贝同步，跨盘自动安全回退为文件复制。
+- **未收录模组自动保护**：同步前自动检测并收入用户手动放入游戏 `mods/` 目录的 `.jar` 文件，防止意外丢失。
+- **灵活禁用策略与孤儿清理**：支持「重命名为 `.disabled`」或「从游戏目录移出」两种禁用方式；模组库支持按字段排序、点击查看每个模组的预设引用关系，并提供带预览二次确认的安全**孤儿模组垃圾回收（GC）**。
+
+### 2. 在线资源市场与跨搜索批量安装
+- **Modrinth + CurseForge 聚合搜索**：一站式浏览与下载**模组（Mods）、光影包（Shaders）、材质包（Resource Packs）**；内置 **100+ 热门模组中文词典智能联想**与 MC 百科直达。
+- **跨搜索、跨分页批量安装队列**：在资源市场中连续勾选多个项目加入批量队列，系统自动按目标预设或游戏版本匹配最合适的 MC 版本与加载器，支持逐项覆写版本、自动解析并合并必需前置依赖、统一进度安装与随时取消，批量结束后仅执行一次目录同步。
+- **预设一键检查更新与依赖补齐**：基于 Modrinth **SHA-512** 精准匹配已安装文件，一键检测并应用模组更新；发现缺失前置依赖时可直接从市场解析并批量补齐。
+- **安全凭证托管**：CurseForge API Key 仅在本地通过 **Windows DPAPI (`CryptProtectData`)** 加密后存入 SQLite，前端不持有、不回显明文。
+
+### 3. 多加载器 `.jar` 并行解析与智能体检
+- **Rayon 多线程并行解析**：原生解析 **Fabric** (`fabric.mod.json`)、**Quilt** (`quilt.mod.json`)、**NeoForge** (`META-INF/neoforge.mods.toml`)、**Forge 1.13+** (`META-INF/mods.toml`，自动解析 `${file.jarVersion}`)、**Legacy Forge** (`mcmod.info`) 以及 **Jar-in-Jar 嵌套主模组**（如 `GAMELIBRARY` 封装的 NeoForge 模组，自动穿透 `META-INF/jarjar/metadata.json` 避免误判为旧版 Forge），并带无清单兜底与启动后台元数据缓存自动升级机制。
+- **零拷贝原图标渲染**：自动提取 `.jar` 内置模组图标并通过自定义 `modicon://` 协议零拷贝高速渲染。
+- **自动问题诊断**：实时检测当前预设中的**重复 `modId`**、**模组加载器与预设不匹配**以及**缺失必需前置依赖**，在预设顶栏与模组详情抽屉中给出清晰提示与修复入口。
+
+### 4. 游戏版本、加载器插件与运行环境管理
+- **多启动器目录自动发现**：自动扫描并兼容 **PCL2、HMCL、官方 `.minecraft`、PrismLauncher / MultiMC、Modrinth App** 等游戏根目录，支持多根目录自由切换与管理。
+- **完整版本与组件栈管理**：深度识别已安装版本的组件构成（**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**）与版本隔离状态；内置 **BMCLAPI 国内加速镜像 / 官方源** 切换，支持在线安装全新 MC 版本、为现有版本附加/升级/移除加载器或 OptiFine（含离线本地 `.jar` 安装包），并与 Mod 预设无重复联动。
+- **Java 运行时探测与一键托管安装**：自动探测本机全部 Java（`JAVA_HOME`、`PATH`、Windows 注册表、主流发行商目录及 PCL2 内置 Java），提供系统内存建议与 MC–Java 版本兼容性诊断；支持从 **Adoptium / 清华 TUNA 镜像**在线下载、安装、取消与卸载内置托管 Java。
+
+### 5. 账号管理与游戏直接启动
+- **内置启动与实时控制台**：支持为版本配置独立或全局 Java、JVM 内存与启动参数，直接从 CraftShelf 启动游戏并跟踪运行进程，支持实时查看日志的**游戏控制台抽屉**与一键终止进程。
+- **离线账号与微软正版登录（可选编译启用）**：内置多离线账号管理与皮肤头像缓存（`mcskin://` 协议）；通过编译期配置可开启微软官方 OAuth Device Code 登录，刷新令牌与访问令牌均经 Windows DPAPI 加密存储。
+
+### 6. 预设打包导出与分享
+- **`.mcpreset.zip` 便携分享包**：流式打包导出完整预设（包含 `mods/*.jar`、`manifest.json` 校验清单与中文 `README.txt`）；接收方直接拖入窗口即可预览本地 CAS 仓库复用率并一键还原，避免重复下载或拷贝。
+- **文本清单导出**：支持一键复制 **Markdown 表格**或**纯文本**模组清单，便于整合包文档编写与社区分享。
+
+### 7. 精炼现代的原生桌面体验
+- **跟随系统三态主题**：支持**跟随系统（默认）/ 浅色白桦 / 暗黑曜石**三态主题，内置首帧防闪烁主题脚本与满足 WCAG AA 对比度规范的视觉层级。
+- **高密度工作区与浮层详情**：默认 44px 紧凑列表视图（可切换卡片视图并持久化），右侧 352px 浮层模组详情抽屉打开时列表零位移，支持 `Esc` 关闭与 `↑` / `↓` 按当前筛选排序连续浏览。
+- **应用原生右键菜单**：屏蔽浏览器默认调试菜单与快捷键，在侧边栏预设、模组行、模组库、游戏版本、资源卡片、文本选区与输入框全面提供一致的定制右键操作菜单。
+- **6 分页设置中心与新手引导**：将「外观 / 启动 / 同步 / 下载 / 存储 / 更新」收纳至统一设置弹窗；支持窗口级拖拽导入 `.jar` / `.mcpreset.zip`，并内置首次使用配置向导与 5 步功能导览。
+
+### 8. 应用内安全自动更新与国内加速镜像
+- **Ed25519 + SHA-256 双重强校验**：所有更新清单（`update-manifest.json`）均强制经过 **Ed25519 非对称数字签名**与产物 **SHA-256 完整性校验**，防止中间人劫持与文件损坏。
+- **三种下载加速策略**：支持「自动加速（公益镜像优先 + GitHub 官方回退）」「GitHub 官方直连」「自定义加速镜像站（支持前缀或 `{url}` / `{path}` 模板及实时测速）」。
+- **双发行形态原地升级**：统一覆盖 **Windows NSIS 安装版**与**便携版原地原子替换**（保留 `CraftShelfData/` 与 `craftshelf_data_dir.txt`，失败自动回滚）；升级前自动检测是否有游戏正在运行，并提供基于 Conventional Commits 生成的中文分组更新日志。
+
+---
+
+## 安装与使用
+
+前往 [GitHub Releases](https://github.com/demogest/CraftShelf/releases) 下载最新 Windows x64 发行版：
+
+| 发行形态 | 文件名示例 | 适用场景 | 数据存储位置 | 自动更新方式 |
+|---|---|---|---|---|
+| **Windows 安装版（NSIS）** | `CraftShelf_0.3.0_x64-setup.exe` | 常规桌面使用，需要开始菜单快捷方式与系统卸载项 | `%APPDATA%\CraftShelf`（可在设置中迁移） | 应用内下载安装包并自动拉起覆盖更新 |
+| **绿色便携版（Portable ZIP）** | `CraftShelf-Portable-v0.3.0-win-x64.zip` | U 盘随身携带、多机同步、不想写入系统盘 | 同目录 `CraftShelfData/`（由 `craftshelf_data_dir.txt` 指示） | 应用内原地原子替换可执行文件并自动重启 |
+
+> **系统要求**：Windows 10 / 11 (x64)，内置 WebView2 运行时（Windows 11 默认自带，Windows 10 若缺失可从微软官网安装 Evergreen WebView2 Runtime）。
+
+### 首次运行提示（Windows SmartScreen）
+在 SignPath Foundation 开源代码签名审核通过并正式启用前，首次运行从 GitHub Releases 下载的可执行文件时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」提示。你可以点击「更多信息」核对文件来源后选择「仍要运行」，并建议通过发布页附带的 `SHA256SUMS.txt` 核验本地文件哈希：
+
+```powershell
+Get-FileHash .\CraftShelf_0.3.0_x64-setup.exe -Algorithm SHA256
+```
+
+---
+
+## 快速上手与效率技巧
+
+1. **首次配置**：启动后按照引导向导自动探测本机 `.minecraft` / 启动器目录与 Java 运行时，或直接从已有 `mods/` 目录扫描生成第一个预设。
+2. **拖拽导入**：将任意 `.jar` 模组文件或 `.mcpreset.zip` 分享包直接拖入应用窗口即可快速入库或预览导入。
+3. **右键快捷操作**：
+   - 侧边栏预设项：切换/同步、编辑、克隆、导出分享包、打开目录、删除。
+   - 模组列表行：启用/禁用、查看详情、打开所在位置、从预设移除。
+   - 资源市场卡片：查看版本、快速加入批量安装队列。
+   - 游戏版本 / 模组库行：管理加载器、关联预设、打开文件夹或清理。
+4. **键盘导航**：在模组列表或模组库打开右侧详情抽屉时，使用 `↑` / `↓` 键可在当前筛选排序后的列表中无缝切换模组，按 `Esc` 键关闭抽屉或弹窗。
+
+---
+
+## 架构与技术栈
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                   Frontend (React 19 + TypeScript)                   │
+│  Zustand Store · Tailwind CSS v4 · Motion · Lucide · Driver.js       │
+│  Custom Protocols: modicon://<sha256>.png  |  mcskin://<uuid>.png    │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                │ Tauri v2 IPC (invoke / events)
+┌───────────────────────────────▼──────────────────────────────────────┐
+│                   Backend (Rust + Tauri v2 Core)                     │
+│  commands/  → auth · config · env · launch · market · mods           │
+│               presets · share · updater · versions                   │
+│  core/      → mod_parser (Rayon) · sync_engine (NTFS Hardlink)       │
+│               marketplace (Modrinth/CF) · dep_resolver · analyzer    │
+│               version_installer (BMCLAPI) · java_installer (TUNA)    │
+│               game_launcher · ms_auth · auth_crypto (DPAPI)          │
+│               app_updater (Ed25519 + SHA-256) · share_engine         │
+└───────────────────┬───────────────────────────────┬──────────────────┘
+                    │                               │
+       ┌────────────▼────────────┐     ┌────────────▼────────────┐
+       │  SQLite (rusqlite WAL)  │     │  CAS Storage (SHA-256)  │
+       │  presets / mods / auth  │     │  objects / icons / skin │
+       └─────────────────────────┘     └─────────────────────────┘
+```
+
+| 层次 | 技术选型 | 核心用途 |
+|---|---|---|
+| **桌面框架** | Tauri v2 (`tauri`, `plugin-dialog`, `plugin-opener`) | 原生 Windows 窗口、自定义协议、低内存 WebView2 容器 |
+| **后端语言与并发** | Rust (Edition 2021) + `rayon` | 并行 `.jar` 扫描解析、SHA-256 哈希与同步引擎 |
+| **数据库与存储** | `rusqlite` (bundled SQLite WAL) + 自研 CAS 目录 | 事务性元数据索引、SHA-256 去重文件仓库与图标缓存 |
+| **网络与加密校验** | `reqwest` (`rustls-tls`, HTTP/2) · `ed25519-dalek` · `sha2` · Windows DPAPI (`windows-sys`) | 市场/版本/Java 流式下载、更新包验签、本地敏感密钥加密 |
+| **前端框架与状态** | React 19 + TypeScript + Vite 8 + Zustand 5 | 声明式桌面 UI、响应式全局状态与持久化视图偏好 |
+| **样式与交互** | Tailwind CSS v4 + `lucide-react` + `motion` + `driver.js` | 双主题 Token 系统、紧凑数据视图、动效与新手导览 |
+
+---
+
+## 数据存储与便携模式
+
+CraftShelf 支持三种灵活的数据目录模式，并可在「设置 → 存储」中一键无损迁移现有数据：
+
+1. **标准安装模式**：默认存放于 `%APPDATA%\CraftShelf\`。
+2. **绿色便携模式**：当可执行文件同级目录存在 `craftshelf_data_dir.txt` 且内容为 `PORTABLE` 时，自动在同级目录创建并使用 `CraftShelfData/`。
+3. **自定义目录模式**：在 `craftshelf_data_dir.txt` 中写入目标绝对路径（或通过应用内迁移功能自动生成）。
+
+数据目录内部结构：
+
+```text
+<DataDir>/
+├── craftshelf.db           # SQLite (WAL) 主数据库（预设、模组元数据、账号与设置）
+├── objects/                # CAS 内容寻址仓库（按 SHA-256 去重存储的 .jar 文件）
+├── icons/                  # 提取缓存的模组图标（供 modicon:// 协议直接读取）
+└── avatars/                # 玩家皮肤头像缓存（供 mcskin:// 协议直接读取）
+```
+
+---
 
 ## 项目结构
 
 ```text
 CraftShelf/
 ├── .github/
-│   └── workflows/windows.yml     # Windows CI 门禁与 Tag 自动构建发布流水线
+│   └── workflows/windows.yml          # Windows CI 门禁、签名接入与 Tag 自动发布流水线
 ├── docs/
-│   ├── code-signing-policy.md    # SignPath Foundation 开源代码签名与隐私策略
-│   ├── configuration.md          # 配置解耦、本地环境与 CI/CD 说明
-│   └── superpowers/              # 特性设计规格与实施计划
-├── LICENSE                       # MIT 开源许可证
+│   ├── code-signing-policy.md         # SignPath Foundation 开源代码签名与零遥测隐私策略
+│   ├── configuration.md               # 三层配置解耦、本地环境与 CI/CD 完整指南
+│   └── superpowers/                   # 特性技术规格与实施计划归档
+├── LICENSE                            # MIT 开源许可证
+├── README.md                          # 中文项目文档（本文档）
+├── README_EN.md                       # 英文项目文档
 ├── scripts/
-│   ├── common.ps1                     # 公共工具链探测与本地环境加载
+│   ├── common.ps1                     # 工具链探测（MSVC / Windows SDK / Rust）与环境加载
 │   ├── dev.ps1                        # 本地开发热重载入口
 │   ├── build.ps1                      # 发布编译入口（支持 -Bundle / -Portable）
-│   ├── bump-version.ps1               # 一键升级版本号（支持 -DryRun / -Commit / -Tag / -Push）
-│   ├── bump-version.mjs               # 多文件版本更新核心脚本（UTF-8 无 BOM + 失败回滚）
-│   ├── check-version.ps1              # 多文件与发布标签版本号一致性校验
-│   ├── generate-updater-keypair.mjs   # Ed25519 自动更新签名密钥对生成
-│   ├── generate-changelog.mjs         # 基于 Conventional Commits 生成中文更新日志
-│   ├── generate-update-manifest.mjs   # 生成并签名 update-manifest.json
-│   ├── package-portable.ps1           # 白名单纯净便携包打包与 ZIP 校验
-│   └── .env.local.ps1.example         # 本地可选编译配置模板（不入库真实覆盖）
-├── src/                          # React 19 + TypeScript + Tailwind CSS v4 前端
-│   ├── api/                      # Tauri IPC 调用封装
-│   ├── components/               # 视图、弹窗与引导组件
-│   ├── config/                   # 静态前端配置
-│   ├── hooks/                    # 自定义 Hooks
-│   ├── store/                    # Zustand 全局状态
-│   └── types/                    # TypeScript 契约类型
-└── src-tauri/                    # Tauri v2 + Rust 后端
-    ├── capabilities/             # Tauri 权限声明
-    ├── icons/                    # 应用图标资源
+│   ├── bump-version.ps1               # 一键升版（支持 -DryRun / -Commit / -Tag / -Push）
+│   ├── bump-version.mjs               # 5 文件原子版本同步核心（UTF-8 无 BOM + 失败回滚）
+│   ├── check-version.ps1              # 多文件与发布标签版本号及 Cargo --locked 一致性校验
+│   ├── generate-updater-keypair.mjs   # Ed25519 自动更新签名密钥对生成工具
+│   ├── generate-changelog.mjs         # 基于 Conventional Commits 自动生成分组更新日志
+│   ├── generate-update-manifest.mjs   # 生成并自验签 update-manifest.json
+│   ├── package-portable.ps1           # 白名单纯净便携包打包与 ZIP 二次校验
+│   └── .env.local.ps1.example         # 本地可选编译配置模板（不入库真实凭据）
+├── src/                               # React 19 + TypeScript + Tailwind CSS v4 前端
+│   ├── api/                           # Tauri IPC 类型安全调用封装
+│   ├── components/
+│   │   ├── layout/                    # PageHeader 等共享布局原语
+│   │   ├── modals/                    # 批量安装、设置中心、版本/Java 安装、导入导出等弹窗
+│   │   ├── onboarding/                # 首次配置向导与功能导览
+│   │   ├── settings/                  # 设置页复用表单组件
+│   │   ├── ui/                        # ActionMenu、ContextMenu、Tooltip 等基础原语
+│   │   └── *View.tsx                  # 资源市场、游戏版本、模组库、运行环境与预设工作区
+│   ├── config/                        # Java 推荐配置与导览步骤
+│   ├── hooks/                         # 自定义 React Hooks
+│   ├── store/                         # Zustand 全局状态管理
+│   ├── types/                         # 前后端 TypeScript 类型契约
+│   └── utils/                         # 格式化与通用工具
+└── src-tauri/                         # Tauri v2 + Rust 后端
+    ├── capabilities/                  # Tauri v2 最小化权限声明
+    ├── icons/                         # 应用图标资源
     └── src/
-        ├── commands/             # Tauri IPC 命令适配层
-        ├── core/                 # 核心业务（配置/加密/市场/安装/启动/存储）
-        ├── db/                   # SQLite (WAL) 数据访问层
-        ├── models.rs             # 前后端共享数据模型
-        └── tests.rs              # 后端单元测试
+        ├── commands/                  # Tauri IPC 命令层（10 个领域模块）
+        ├── core/                      # 业务引擎（解析/同步/市场/依赖/安装/启动/更新/加密）
+        ├── db/                        # SQLite (WAL) Schema 与查询层
+        ├── error.rs                   # 统一结构化错误类型
+        ├── models.rs                  # 前后端共享序列化模型
+        └── tests.rs                   # 后端单元测试
 ```
 
-## 快速运行与构建
+---
+
+## 本地开发与构建
 
 ### 环境要求（Windows x64）
-
-- **Node.js 22+** 与 **Rust stable** 工具链
+- **Node.js 22+**（含 `npm`）
+- **Rust stable** 工具链（建议通过 `rustup` 安装）
 - **Visual Studio 2022 Build Tools**（勾选「使用 C++ 的桌面开发」与 Windows 10/11 SDK）
+- **PowerShell 7+**（`pwsh`）
 
-### 本地配置（可选）
-
-如需在本地覆盖微软登录编译期开关或指定工具链路径，可复制模板文件（已被 `.gitignore` 忽略，留空即可离线构建）：
+### 安装依赖与可选本地配置
 
 ```powershell
+# 1. 安装前端依赖
+npm ci
+
+# 2. （可选）复制本地编译期配置模板（已被 .gitignore 忽略，留空即可离线开发与构建）
 Copy-Item scripts/.env.local.ps1.example scripts/.env.local.ps1
 ```
 
-详细配置分层与 GitHub Actions Secrets/Variables 说明见 [docs/configuration.md](docs/configuration.md)。
+> 详细的三层配置解耦、微软登录编译开关以及 GitHub Actions Secrets/Variables 说明，请查阅 [docs/configuration.md](docs/configuration.md)。
 
-### 常用命令
+### 常用开发与构建命令
 
-- **开发模式热重载**：`pwsh -File scripts/dev.ps1`
-- **仅前端类型检查与构建**：`npm run build`
-- **一键升级版本号（预览 / 提交打标签 / 推送触发 CI 发布）**：
-  - 预览变更与 Commit 更新日志：`pwsh -File scripts/bump-version.ps1 minor -DryRun`
-  - 升版并本地提交打标签：`pwsh -File scripts/bump-version.ps1 minor -Tag`
-  - 升版、提交、打标签并推送触发自动发版：`pwsh -File scripts/bump-version.ps1 minor -Push`
-- **校验版本号一致性**：`pwsh -File scripts/check-version.ps1`
-- **编译发布版可执行文件**：`pwsh -File scripts/build.ps1`
-- **编译并生成纯净便携 ZIP**：`pwsh -File scripts/build.ps1 -Portable`
-- **生成 Windows NSIS 安装包**：`pwsh -File scripts/build.ps1 -Bundle`
+```powershell
+# 开发模式热重载（自动探测 MSVC / Windows SDK 并启动 Vite + Tauri）
+pwsh -File scripts/dev.ps1
 
-## 开源许可与代码签名
+# 仅执行前端 TypeScript 类型检查与 Vite 生产构建
+npm run build
 
-- **开源许可证**：本项目采用 [MIT License](LICENSE) 开源发布。
+# 运行 Rust 单元测试（在加载构建环境后）
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+# 仅编译 Release 可执行文件（快速构建，不打包安装包）
+pwsh -File scripts/build.ps1
+
+# 编译并生成白名单纯净便携 ZIP（输出至 dist-portable/）
+pwsh -File scripts/build.ps1 -Portable
+
+# 生成 Windows NSIS 安装包（输出至 src-tauri/target/release/bundle/nsis/）
+pwsh -File scripts/build.ps1 -Bundle -Bundles nsis
+```
+
+---
+
+## 版本升级与 CI/CD 发布
+
+CraftShelf 提供零依赖的一键版本管理脚本，可原子同步更新全部 5 个版本声明文件（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`），并在失败时自动回滚：
+
+```powershell
+# 预览目标版本、5 个待改文件与基于 Commit 生成的更新日志（不写入任何文件）
+pwsh -File scripts/bump-version.ps1 minor -DryRun
+
+# 校验当前仓库版本号一致性与 Cargo --locked 状态
+pwsh -File scripts/check-version.ps1
+
+# 升版、提交版本变更并创建附注标签（支持 patch / minor / major / 具体 SemVer）
+pwsh -File scripts/bump-version.ps1 minor -Commit -Tag
+
+# 升版、提交、打标签并推送至 origin（自动触发 GitHub Actions 构建与发布）
+pwsh -File scripts/bump-version.ps1 minor -Push
+```
+
+推送 `v*` 标签后，[`.github/workflows/windows.yml`](.github/workflows/windows.yml) 会自动完成：版本一致性校验 → 前后端测试与 Clippy 门禁 → 编译 Windows NSIS 安装包与纯净 Portable ZIP → 生成中文分组 Release Notes、Ed25519 签名的 `update-manifest.json` 与 `SHA256SUMS.txt` → 自动发布 GitHub Release。
+
+---
+
+## 安全、隐私与代码签名
+
+- **零遥测与本地优先**：CraftShelf 不收集任何遥测、统计、崩溃报告或广告标识，不运营任何自有后端服务器；所有模组库、预设和数据库完全保存在你的本地设备上。
+- **最小化外网连接**：仅在你主动发起搜索、安装、更新检测或开启对应功能时访问必要的第三方源（Modrinth、CurseForge、Mojang/BMCLAPI、Adoptium/TUNA、可选微软官方登录、GitHub Releases 或你配置的加速镜像）。
+- **凭证本地加密**：CurseForge API Key 与微软 OAuth 令牌均通过 Windows DPAPI 加密落盘，绝不以明文暴露给前端或写入仓库。
 - **代码签名与隐私策略**：详见 [docs/code-signing-policy.md](docs/code-signing-policy.md)。
   > Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-- **Windows SmartScreen 提示说明**：在 SignPath Foundation 开源代码签名审核通过并正式启用前，首次运行从 GitHub Releases 下载的安装包或便携版时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」未知发布者提示。你可以在展开「更多信息」确认文件来源后选择「仍要运行」，并可随时通过发布页附带的 `SHA256SUMS.txt` 与应用内 Ed25519 签名清单核验二进制完整性。
+
+---
+
+## 开源许可
+
+本项目基于 [MIT License](LICENSE) 开源发布。欢迎通过 Issue 反馈问题或提交 Pull Request 共同完善 CraftShelf。
