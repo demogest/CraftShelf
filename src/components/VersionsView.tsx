@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Cpu,
   Download,
   Edit3,
@@ -18,7 +19,6 @@ import {
   Sparkles,
   Square,
   Trash2,
-  User,
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -29,6 +29,7 @@ import type { InstalledVersion, VersionAddon } from "../types";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
 import { InstallVersionModal } from "./modals/InstallVersionModal";
 import { ManageAddonsModal } from "./modals/ManageAddonsModal";
+import { PlayerAvatar } from "./PlayerAvatar";
 import { Tooltip } from "./ui/Tooltip";
 
 function getAddonBadgeClass(kind: string): string {
@@ -92,6 +93,9 @@ export function VersionsView() {
   const stopRunningGame = useAppStore((s) => s.stopRunningGame);
   const runningGames = useAppStore((s) => s.runningGames);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
+  const accounts = useAppStore((s) => s.accounts);
+  const avatarVersion = useAppStore((s) => s.avatarVersion);
+  const openAccountModal = useAppStore((s) => s.openAccountModal);
 
   const [query, setQuery] = useState("");
   const [showInstallModal, setShowInstallModal] = useState(false);
@@ -99,12 +103,15 @@ export function VersionsView() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameInput, setRenameInput] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [playerNameInput, setPlayerNameInput] = useState(launchProfile?.playerName ?? "Player");
   const [maxMemInput, setMaxMemInput] = useState(launchProfile?.maxMemoryMb ?? 4096);
+
+  const activeAccount = useMemo(
+    () => accounts.find((a) => a.isActive) ?? accounts[0] ?? null,
+    [accounts],
+  );
 
   useEffect(() => {
     if (launchProfile) {
-      setPlayerNameInput(launchProfile.playerName);
       setMaxMemInput(launchProfile.maxMemoryMb);
     }
   }, [launchProfile]);
@@ -144,31 +151,6 @@ export function VersionsView() {
     } catch (e) {
       pushToast("error", `创建便携游戏目录失败: ${String(e)}`);
     }
-  };
-
-  const handleSaveQuickLaunch = async () => {
-    const nextPlayer = playerNameInput.trim() || "Player";
-    const nextMaxMem = Number(maxMemInput) || 4096;
-    const prevPlayer = launchProfile?.playerName ?? "Player";
-    const prevMaxMem = launchProfile?.maxMemoryMb ?? 4096;
-    if (nextPlayer === prevPlayer && nextMaxMem === prevMaxMem) {
-      if (playerNameInput !== nextPlayer) setPlayerNameInput(nextPlayer);
-      return;
-    }
-    const base = launchProfile ?? {
-      playerName: "Player",
-      maxMemoryMb: 4096,
-      minMemoryMb: 512,
-      javaPath: null,
-      windowWidth: 1280,
-      windowHeight: 720,
-      extraJvmArgs: "",
-    };
-    await saveLaunchProfile({
-      ...base,
-      playerName: nextPlayer,
-      maxMemoryMb: nextMaxMem,
-    });
   };
 
   const handleOpenSubDir = async (base: string, sub?: string) => {
@@ -291,18 +273,50 @@ export function VersionsView() {
               />
             </div>
 
-            {/* Quick Launch Player & Memory Bar */}
-            <div className="h-8 flex items-center gap-2 px-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] text-xs transition-all">
-              <User className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-              <input
-                type="text"
-                value={playerNameInput}
-                onChange={(e) => setPlayerNameInput(e.target.value)}
-                onBlur={() => void handleSaveQuickLaunch()}
-                placeholder="离线玩家名"
-                aria-label="离线玩家名"
-                className="w-24 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:outline-none font-medium"
-              />
+            {/* Quick Launch Account & Memory Bar */}
+            <div className="h-8 flex items-center gap-2 pl-1.5 pr-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-xs transition-all">
+              <Tooltip
+                content={
+                  activeAccount
+                    ? `当前账号：${activeAccount.username}（${activeAccount.accountType === "microsoft" ? "微软正版" : "离线模式"}）\n点击切换或登录微软正版账号`
+                    : "点击配置启动账号或登录微软正版"
+                }
+                side="bottom"
+              >
+                <button
+                  type="button"
+                  onClick={() => openAccountModal()}
+                  className="h-6 px-1.5 rounded-lg flex items-center gap-1.5 hover:bg-[var(--bg-hover)] transition-colors max-w-[190px]"
+                >
+                  <PlayerAvatar
+                    uuid={activeAccount?.uuid ?? ""}
+                    username={activeAccount?.username ?? launchProfile?.playerName ?? "Player"}
+                    accountType={activeAccount?.accountType ?? "offline"}
+                    hasAvatar={activeAccount?.hasAvatar ?? false}
+                    size="xs"
+                    cacheKey={avatarVersion}
+                  />
+                  <span className="font-medium text-[var(--text-primary)] truncate">
+                    {activeAccount?.username ?? launchProfile?.playerName ?? "Player"}
+                  </span>
+                  <span
+                    className={`shrink-0 px-1 py-0.2 rounded text-[10px] font-semibold ${
+                      activeAccount?.accountType === "microsoft"
+                        ? activeAccount.tokenStatus === "relogin_required"
+                          ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                          : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {activeAccount?.accountType === "microsoft"
+                      ? activeAccount.tokenStatus === "relogin_required"
+                        ? "需重登"
+                        : "正版"
+                      : "离线"}
+                  </span>
+                  <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+                </button>
+              </Tooltip>
               <span className="w-px h-4 bg-[var(--border-strong)] shrink-0" aria-hidden />
               <MemoryStick className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
               <span className="sr-only">最大内存</span>
@@ -311,9 +325,9 @@ export function VersionsView() {
                 onChange={(e) => {
                   const val = Number(e.target.value);
                   setMaxMemInput(val);
-                  const trimmedPlayer = playerNameInput.trim() || "Player";
+                  const fallbackName = activeAccount?.username ?? launchProfile?.playerName ?? "Player";
                   const base = launchProfile ?? {
-                    playerName: trimmedPlayer,
+                    playerName: fallbackName,
                     maxMemoryMb: val,
                     minMemoryMb: 512,
                     javaPath: null,
@@ -321,7 +335,7 @@ export function VersionsView() {
                     windowHeight: 720,
                     extraJvmArgs: "",
                   };
-                  void saveLaunchProfile({ ...base, playerName: trimmedPlayer, maxMemoryMb: val });
+                  void saveLaunchProfile({ ...base, maxMemoryMb: val });
                 }}
                 aria-label="最大内存"
                 className="bg-transparent text-[var(--text-primary)] font-mono text-[11px] focus:outline-none focus-visible:outline-none"
@@ -689,7 +703,7 @@ export function VersionsView() {
                                   void launchGameVersion({
                                     rootPath: ver.rootPath,
                                     versionId: ver.id,
-                                    playerName: playerNameInput.trim() || "Player",
+                                    accountId: activeAccount?.id ?? null,
                                     maxMemoryMb: Number(maxMemInput) || 4096,
                                   })
                                 }

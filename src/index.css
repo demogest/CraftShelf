@@ -924,3 +924,222 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ==========================================================================
+   Driver.js Spotlight Feature Tour (CraftShelf Obsidian / Birch Theme)
+   ========================================================================== */
+.driver-popover.craftshelf-tour-popover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-xl);
+  padding: 1.125rem 1.25rem;
+  min-width: 300px;
+  max-width: 380px;
+  font-family: var(--font-sans);
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-title {
+  font-family: var(--font-sans);
+  font-size: 0.9375rem;
+  line-height: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  padding-right: 1.5rem;
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-description {
+  font-family: var(--font-sans);
+  margin-top: 0.5rem;
+  font-size: 0.78125rem;
+  line-height: 1.45rem;
+  color: var(--text-secondary);
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-close-btn {
+  top: 0.75rem;
+  right: 0.75rem;
+  width: 1.625rem;
+  height: 1.625rem;
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: 1.125rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-close-btn:hover,
+.driver-popover.craftshelf-tour-popover .driver-popover-close-btn:focus {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-footer {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-progress-text {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-navigation-btns {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn,
+.driver-popover.craftshelf-tour-popover button.driver-popover-next-btn {
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 600;
+  text-shadow: none;
+  height: 1.875rem;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-md);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.driver-popover.craftshelf-tour-popover button.driver-popover-prev-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.driver-popover.craftshelf-tour-popover button.driver-popover-next-btn {
+  background: var(--accent);
+  border: 1px solid transparent;
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgba(5, 150, 105, 0.25);
+}
+
+.driver-popover.craftshelf-tour-popover button.driver-popover-next-btn:hover {
+  background: #0ea371;
+  box-shadow: 0 4px 12px -2px rgba(16, 185, 129, 0.35);
+}
+
+.dark .driver-popover.craftshelf-tour-popover button.driver-popover-next-btn:hover {
+  background: #19c28a;
+}
+
+.driver-popover.craftshelf-tour-popover .driver-popover-arrow-side-left.driver-popover-arrow {
+  border-left-color: var(--bg-surface);
+}
+.driver-popover.craftshelf-tour-popover .driver-popover-arrow-side-right.driver-popover-arrow {
+  border-right-color: var(--bg-surface);
+}
+.driver-popover.craftshelf-tour-popover .driver-popover-arrow-side-top.driver-popover-arrow {
+  border-top-color: var(--bg-surface);
+}
+.driver-popover.craftshelf-tour-popover .driver-popover-arrow-side-bottom.driver-popover-arrow {
+  border-bottom-color: var(--bg-surface);
+}
+
+.craftshelf-tour-wizard-cta {
+  margin-top: 0.875rem;
+}
+
+.craftshelf-tour-wizard-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5625rem 0.75rem;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.1s ease;
+}
+
+.craftshelf-tour-wizard-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.craftshelf-tour-wizard-btn:active {
+  transform: scale(0.99);
+}
+
+.craftshelf-tour-wizard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.craftshelf-tour-wizard-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.125rem;
+}
+
+.craftshelf-tour-wizard-sub {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  line-height: 1rem;
+}
+
+.craftshelf-tour-wizard-arrow {
+  font-size: 1.125rem;
+  line-height: 1;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.craftshelf-tour-wizard-btn:hover .craftshelf-tour-wizard-arrow {
+  color: var(--text-primary);
+  transform: translateX(2px);
+}
+
+.craftshelf-tour-skip-btn {
+  all: unset;
+  box-sizing: border-box;
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 0.25rem 0.375rem;
+  margin-left: -0.375rem;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.craftshelf-tour-skip-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.craftshelf-tour-skip-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}

@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' modicon: http://modicon.localhost https://modicon.localhost https://cdn.modrinth.com https://media.forgecdn.net https://edge.forgecdn.net data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' modicon: http://modicon.localhost https://modicon.localhost mcskin: http://mcskin.localhost https://mcskin.localhost https://cdn.modrinth.com https://media.forgecdn.net https://edge.forgecdn.net data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

@@ -1,4 +1,5 @@
 import {
+  ArrowLeftRight,
   CheckCircle2,
   Compass,
   Copy,
@@ -13,9 +14,11 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { api } from "../api/tauri";
+import { TOUR_ANCHORS } from "../config/onboarding";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetSummary } from "../types";
 import { getLoaderStyle } from "../utils/format";
+import { PlayerAvatar } from "./PlayerAvatar";
 import { Tooltip } from "./ui/Tooltip";
 
 interface SidebarProps {
@@ -30,12 +33,14 @@ interface NavItemProps {
   icon: ReactNode;
   label: string;
   trailing?: ReactNode;
+  dataTour?: string;
 }
 
-function NavItem({ active, onClick, icon, label, trailing }: NavItemProps) {
+function NavItem({ active, onClick, icon, label, trailing, dataTour }: NavItemProps) {
   return (
     <button
       type="button"
+      data-tour={dataTour}
       onClick={onClick}
       aria-current={active ? "page" : undefined}
       className={`group/nav relative w-full flex items-center justify-between gap-2 h-9 pl-3 pr-2 rounded-xl text-xs font-medium transition-colors border ${
@@ -74,10 +79,15 @@ export function Sidebar({
   const libraryCount = useAppStore((s) => s.libraryMods.length);
   const versionCount = useAppStore((s) => s.installedVersions.length);
   const javaCount = useAppStore((s) => s.javaRuntimes.length);
+  const accounts = useAppStore((s) => s.accounts);
+  const avatarVersion = useAppStore((s) => s.avatarVersion);
+  const openAccountModal = useAppStore((s) => s.openAccountModal);
   const selectPreset = useAppStore((s) => s.selectPreset);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const clonePreset = useAppStore((s) => s.clonePreset);
   const pushToast = useAppStore((s) => s.pushToast);
+
+  const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
 
   const handleOpenGameDir = async () => {
     if (!config?.gameModsDir) {
@@ -100,6 +110,7 @@ export function Sidebar({
           onClick={() => setActiveView("discover")}
           icon={<Compass className="w-4 h-4 text-emerald-500" />}
           label="在线模组市场"
+          dataTour={TOUR_ANCHORS.navDiscover}
           trailing={
             <span className="shrink-0 h-5 px-1.5 inline-flex items-center rounded-md bg-emerald-500/15 text-[10px] font-semibold text-[var(--accent-text)]">
               下载
@@ -111,6 +122,7 @@ export function Sidebar({
           onClick={() => setActiveView("versions")}
           icon={<Gamepad2 className="w-4 h-4 text-emerald-500" />}
           label="游戏版本管理"
+          dataTour={TOUR_ANCHORS.navVersions}
           trailing={<span className={countChip}>{versionCount}</span>}
         />
         <NavItem
@@ -118,12 +130,15 @@ export function Sidebar({
           onClick={() => setActiveView("environment")}
           icon={<Radar className="w-4 h-4 text-sky-500" />}
           label="运行环境与目录"
+          dataTour={TOUR_ANCHORS.navEnvironment}
           trailing={<span className={countChip}>{javaCount} Java</span>}
         />
       </nav>
 
-      {/* Presets Section Header */}
-      <div className="pl-4 pr-2.5 pt-3.5 pb-2 flex items-center justify-between">
+      {/* Presets Section (Header + List wrapped for spotlight tour anchor) */}
+      <div data-tour={TOUR_ANCHORS.sidebarPresets} className="flex-1 min-h-0 flex flex-col">
+        {/* Presets Section Header */}
+        <div className="pl-4 pr-2.5 pt-3.5 pb-2 flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
           <Layers className="w-3.5 h-3.5" />
           <span>模组预设</span>
@@ -266,14 +281,66 @@ export function Sidebar({
           })
         )}
       </div>
+      </div>
 
       {/* Bottom Actions */}
       <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-2">
+        {/* Current Account Card */}
+        <Tooltip
+          content={
+            activeAccount
+              ? `当前账号：${activeAccount.username}\n点击管理多账号或登录微软正版`
+              : "点击登录微软正版或配置离线账号"
+          }
+          side="right"
+        >
+          <button
+            type="button"
+            onClick={() => openAccountModal()}
+            className="w-full p-2 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] transition-colors flex items-center justify-between gap-2 text-left"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <PlayerAvatar
+                uuid={activeAccount?.uuid ?? ""}
+                username={activeAccount?.username ?? "Player"}
+                accountType={activeAccount?.accountType ?? "offline"}
+                hasAvatar={activeAccount?.hasAvatar ?? false}
+                size="sm"
+                cacheKey={avatarVersion}
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                  {activeAccount?.username ?? "未配置账号"}
+                </div>
+                <div className="flex items-center gap-1 text-[10px]">
+                  <span
+                    className={
+                      activeAccount?.accountType === "microsoft"
+                        ? activeAccount.tokenStatus === "relogin_required"
+                          ? "text-amber-600 dark:text-amber-300 font-medium"
+                          : "text-[var(--accent-text)] font-medium"
+                        : "text-[var(--text-muted)]"
+                    }
+                  >
+                    {activeAccount?.accountType === "microsoft"
+                      ? activeAccount.tokenStatus === "relogin_required"
+                        ? "微软正版 · 需重登"
+                        : "微软正版"
+                      : "离线模式"}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+          </button>
+        </Tooltip>
+
         <NavItem
           active={activeView === "library"}
           onClick={() => setActiveView("library")}
           icon={<Package className="w-4 h-4 text-violet-600 dark:text-violet-400" />}
           label="中央模组库"
+          dataTour={TOUR_ANCHORS.navLibrary}
           trailing={<span className={countChip}>{libraryCount}</span>}
         />
 

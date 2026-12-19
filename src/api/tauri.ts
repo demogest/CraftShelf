@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  AccountSummary,
   AddonOpResult,
   AppConfig,
   ApplyUpdateItem,
@@ -12,6 +13,7 @@ import type {
   CreatePresetInput,
   DependencyPlan,
   DetectedMcDir,
+  DeviceCodeStartInfo,
   ExportResult,
   GameExitEvent,
   GameLogEvent,
@@ -35,6 +37,8 @@ import type {
   MigrateDataDirResult,
   ModInfo,
   ModUpdateItem,
+  MsAuthConfigStatus,
+  MsAuthStageEvent,
   PresetDetail,
   PresetSummary,
   ProgressEvent,
@@ -56,11 +60,32 @@ export const api = {
   setGameModsDir: (path: string) => invoke<AppConfig>("set_game_mods_dir", { path }),
   setDisabledMode: (mode: string) => invoke<AppConfig>("set_disabled_mode", { mode }),
   setTheme: (theme: string) => invoke<AppConfig>("set_theme", { theme }),
+  setOnboardingCompleted: (completed: boolean) =>
+    invoke<AppConfig>("set_onboarding_completed", { completed }),
   detectMinecraftDirs: () => invoke<DetectedMcDir[]>("detect_minecraft_dirs"),
   getExeDir: () => invoke<string>("get_exe_dir"),
   migrateDataDir: (targetDir: string | null, usePortable: boolean) =>
     invoke<MigrateDataDirResult>("migrate_data_dir", { targetDir, usePortable }),
   restartApp: () => invoke<void>("restart_app"),
+
+  // Accounts & Microsoft Official Auth
+  listAccounts: () => invoke<AccountSummary[]>("list_accounts"),
+  setActiveAccount: (accountId: string) =>
+    invoke<AccountSummary[]>("set_active_account", { accountId }),
+  createOfflineAccount: (username: string) =>
+    invoke<AccountSummary>("create_offline_account", { username }),
+  updateOfflineAccount: (accountId: string, username: string) =>
+    invoke<AccountSummary>("update_offline_account", { accountId, username }),
+  deleteAccount: (accountId: string) => invoke<AccountSummary[]>("delete_account", { accountId }),
+  getMsAuthConfig: () => invoke<MsAuthConfigStatus>("get_ms_auth_config"),
+  setMsAuthClientId: (clientId: string | null) =>
+    invoke<MsAuthConfigStatus>("set_ms_auth_client_id", { clientId }),
+  startMicrosoftLogin: () => invoke<DeviceCodeStartInfo>("start_microsoft_login"),
+  pollMicrosoftLogin: (deviceCode: string, interval: number, expiresIn: number) =>
+    invoke<AccountSummary>("poll_microsoft_login", { deviceCode, interval, expiresIn }),
+  cancelMicrosoftLogin: () => invoke<boolean>("cancel_microsoft_login"),
+  refreshMicrosoftAccount: (accountId: string) =>
+    invoke<AccountSummary>("refresh_microsoft_account", { accountId }),
 
   // Game Launcher
   getLaunchProfile: () => invoke<LaunchProfileConfig>("get_launch_profile"),
@@ -233,4 +258,6 @@ export const api = {
     listen<GameLogEvent>("game-log", (e) => handler(e.payload)),
   onGameExit: (handler: (evt: GameExitEvent) => void): Promise<UnlistenFn> =>
     listen<GameExitEvent>("game-exit", (e) => handler(e.payload)),
+  onMsAuthStage: (handler: (evt: MsAuthStageEvent) => void): Promise<UnlistenFn> =>
+    listen<MsAuthStageEvent>("ms-auth-stage", (e) => handler(e.payload)),
 };

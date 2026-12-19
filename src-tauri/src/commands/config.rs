@@ -50,6 +50,18 @@ pub fn set_theme(state: State<'_, AppState>, theme: String) -> AppResult<AppConf
 }
 
 #[tauri::command]
+pub fn set_onboarding_completed(
+    state: State<'_, AppState>,
+    completed: bool,
+) -> AppResult<AppConfig> {
+    state
+        .db
+        .set_setting("onboarding_completed", Some(if completed { "1" } else { "0" }))?;
+    let dir = state.storage.data_dir().to_string_lossy().to_string();
+    state.db.get_config(&dir)
+}
+
+#[tauri::command]
 pub fn detect_minecraft_dirs() -> AppResult<Vec<DetectedMcDir>> {
     Ok(mc_locator::detect_minecraft_dirs())
 }

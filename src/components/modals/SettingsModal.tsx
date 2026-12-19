@@ -2,10 +2,12 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Compass,
   ExternalLink,
   FolderInput,
   FolderOpen,
   HardDrive,
+  HelpCircle,
   Loader2,
   Package,
   Radar,
@@ -14,6 +16,7 @@ import {
   ScanSearch,
   Settings2,
   ToggleRight,
+  Wand2,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -34,6 +37,8 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
   const setGameDir = useAppStore((s) => s.setGameDir);
   const setDisabledMode = useAppStore((s) => s.setDisabledMode);
   const scanCurrentGameDir = useAppStore((s) => s.scanCurrentGameDir);
+  const startFeatureTour = useAppStore((s) => s.startFeatureTour);
+  const startSetupWizard = useAppStore((s) => s.startSetupWizard);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [dirInput, setDirInput] = useState(config?.gameModsDir ?? "");
@@ -456,6 +461,46 @@ export function SettingsModal({ onClose }: SettingsModalProps) {
               )}
             </section>
           )}
+
+          {/* ── Section: Onboarding Guide & Setup Wizard ── */}
+          <section className="space-y-3 pt-5 border-t border-[var(--border-subtle)]" aria-labelledby="settings-guide-heading">
+            <div className="space-y-0.5">
+              <h3
+                id="settings-guide-heading"
+                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+              >
+                <HelpCircle className="w-4 h-4 text-[var(--accent)]" />
+                新手引导与初始化向导
+              </h3>
+              <p className="field-hint pl-5.5">随时重新体验界面功能导览，或重新运行 4 步配置向导。</p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  onClose();
+                  startFeatureTour();
+                }}
+                className="btn btn-secondary"
+              >
+                <Compass className="text-[var(--accent)]" />
+                重看功能导览
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  onClose();
+                  startSetupWizard();
+                }}
+                className="btn btn-soft"
+              >
+                <Wand2 />
+                打开全套配置向导
+              </button>
+            </div>
+          </section>
         </div>
 
         <div className="modal-footer">

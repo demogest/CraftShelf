@@ -1498,3 +1498,255 @@ fn test_portable_default_java_path_and_runtimes_dir_init() {
     .unwrap();
     assert!(picked.path.to_lowercase().starts_with(&new_canon));
 }
+
+#[test]
+fn test_onboarding_completed_setting_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("craftshelf.db")).unwrap();
+    let data_dir = tmp.path().to_string_lossy().to_string();
+
+    // Fresh DB defaults to false
+    let cfg0 = db.get_config(&data_dir).unwrap();
+    assert!(!cfg0.onboarding_completed);
+
+    // Persisting "1" marks onboarding completed
+    db.set_setting("onboarding_completed", Some("1")).unwrap();
+    let cfg1 = db.get_config(&data_dir).unwrap();
+    assert!(cfg1.onboarding_completed);
+
+    // Resetting to "0" clears onboarding completed
+    db.set_setting("onboarding_completed", Some("0")).unwrap();
+    let cfg2 = db.get_config(&data_dir).unwrap();
+    assert!(!cfg2.onboarding_completed);
+}
+
+#[test]
+fn test_auth_crypto_roundtrip_and_corruption() {
+    use crate::core::auth_crypto::{can_decrypt, decrypt_secret, encrypt_secret};
+
+    let secret = "M.C519_BAY.0.U.-dummy-refresh-token-value-12345";
+    let enc = encrypt_secret(secret).unwrap();
+    assert_ne!(enc, secret);
+    assert!(!enc.contains(secret));
+    assert!(can_decrypt(&enc));
+    assert_eq!(decrypt_secret(&enc).unwrap(), secret);
+
+    // Corrupted payloads fail safely without panicking
+    assert!(!can_decrypt("invalid-prefix:abc"));
+    assert!(decrypt_secret("dpapi:v1:not-valid-base64!!!").is_err());
+    assert!(decrypt_secret("dpapi:v1:AAAA").is_err());
+}
+
+#[test]
+fn test_ms_auth_helpers_uuid_jwt_xsts_and_client_id() {
+    use crate::core::ms_auth::{
+        describe_xsts_error, extract_xuid_from_jwt, format_dashed_uuid, resolve_client_id,
+        strip_uuid_dashes, validate_client_id_format,
+    };
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    // UUID formatting & stripping
+    let hex = "069a79f444e94726a5befca90e38aaf5";
+    let dashed = format_dashed_uuid(hex).unwrap();
+    assert_eq!(dashed, "069a79f4-44e9-4726-a5be-fca90e38aaf5");
+    assert_eq!(strip_uuid_dashes(&dashed).unwrap(), hex);
+    assert!(strip_uuid_dashes("not-a-uuid").is_err());
+
+    // JWT xuid extraction
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(r#"{"xuid":"2535412345678901","sub":"abc"}"#);
+    let fake_jwt = format!("{header}.{payload}.signature");
+    assert_eq!(
+        extract_xuid_from_jwt(&fake_jwt).as_deref(),
+        Some("2535412345678901")
+    );
+    assert_eq!(extract_xuid_from_jwt("invalid-jwt"), None);
+
+    // XSTS error mapping
+    assert!(describe_xsts_error(2148916233).unwrap().contains("Xbox"));
+    assert!(describe_xsts_error(2148916235).unwrap().contains("地区"));
+    assert!(describe_xsts_error(2148916236).unwrap().contains("成年人"));
+    assert!(describe_xsts_error(2148916238).unwrap().contains("儿童"));
+    assert!(describe_xsts_error(9999999).is_none());
+
+    // Client ID validation & resolution
+    let valid_id = "12345678-1234-ABCD-1234-1234567890ab";
+    assert_eq!(
+        validate_client_id_format(valid_id).unwrap(),
+        "12345678-1234-abcd-1234-1234567890ab"
+    );
+    assert!(validate_client_id_format("not-a-valid-uuid").is_err());
+
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("craftshelf.db")).unwrap();
+    db.set_ms_auth_client_id(Some("12345678-1234-abcd-1234-1234567890ab"))
+        .unwrap();
+    assert_eq!(
+        resolve_client_id(&db).unwrap(),
+        "12345678-1234-abcd-1234-1234567890ab"
+    );
+}
+
+#[test]
+fn test_accounts_db_migration_lifecycle_and_safe_summary() {
+    use crate::core::auth_crypto::encrypt_secret;
+    use crate::core::ms_auth::{account_to_summary, compute_token_status};
+    use chrono::{Duration, Utc};
+
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("craftshelf.db")).unwrap();
+
+    // Seed legacy offline player name and verify automatic migration
+    db.set_setting("launch_player_name", Some("LegacySteve")).unwrap();
+    db.ensure_default_offline_account().unwrap();
+
+    let all0 = db.list_account_records().unwrap();
+    assert_eq!(all0.len(), 1);
+    assert_eq!(all0[0].account_type, "offline");
+    assert_eq!(all0[0].username, "LegacySteve");
+    assert_eq!(
+        db.get_active_account_id().unwrap().as_deref(),
+        Some(all0[0].id.as_str())
+    );
+
+    // Rename offline account
+    let renamed = db.update_offline_account(&all0[0].id, "NewSteve").unwrap();
+    assert_eq!(renamed.username, "NewSteve");
+    assert_eq!(
+        db.get_setting("launch_player_name").unwrap().as_deref(),
+        Some("NewSteve")
+    );
+
+    // Upsert Microsoft account
+    let refresh_enc = encrypt_secret("super-secret-refresh-token").unwrap();
+    let mc_enc = encrypt_secret("super-secret-mc-jwt").unwrap();
+    let future_exp = (Utc::now() + Duration::hours(12)).to_rfc3339();
+    let ms1 = db
+        .upsert_microsoft_account(
+            "Notch",
+            "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            Some("2535400000000001"),
+            &refresh_enc,
+            &mc_enc,
+            &future_exp,
+            Some("https://textures.minecraft.net/texture/demo"),
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(ms1.account_type, "microsoft");
+    assert_eq!(
+        db.get_active_account_id().unwrap().as_deref(),
+        Some(ms1.id.as_str())
+    );
+    assert_eq!(compute_token_status(&ms1, Utc::now()), "valid");
+
+    // Upsert same Microsoft UUID updates in place rather than duplicating
+    let past_exp = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+    let ms2 = db
+        .upsert_microsoft_account(
+            "NotchRenamed",
+            "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            Some("2535400000000001"),
+            &refresh_enc,
+            &mc_enc,
+            &past_exp,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(ms2.id, ms1.id);
+    assert_eq!(ms2.username, "NotchRenamed");
+    assert!(ms2.has_avatar); // retains existing avatar flag when refresh didn't re-download
+    assert_eq!(compute_token_status(&ms2, Utc::now()), "needs_refresh");
+
+    // Verify AccountSummary JSON never leaks secrets
+    let summary = account_to_summary(&ms2, Some(&ms2.id));
+    let json = serde_json::to_string(&summary).unwrap();
+    assert!(!json.contains("super-secret-refresh-token"));
+    assert!(!json.contains("super-secret-mc-jwt"));
+    assert!(!json.contains("refreshToken"));
+    assert!(!json.contains("accessToken"));
+
+    // Undecryptable refresh token degrades to relogin_required
+    let mut broken = ms2.clone();
+    broken.ms_refresh_token_enc = Some("dpapi:v1:corrupted".to_string());
+    assert_eq!(compute_token_status(&broken, Utc::now()), "relogin_required");
+
+    // Deleting active Microsoft account falls back active_account_id to remaining offline account
+    db.delete_account(&ms2.id).unwrap();
+    assert_eq!(
+        db.get_active_account_id().unwrap().as_deref(),
+        Some(renamed.id.as_str())
+    );
+}
+
+#[test]
+fn test_launch_args_microsoft_vs_offline_auth_context() {
+    use crate::core::game_launcher::{build_jvm_and_game_args_with_auth, LaunchAuthContext};
+
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path();
+    let doc = serde_json::json!({
+        "id": "1.21.4",
+        "mainClass": "net.minecraft.client.main.Main",
+        "arguments": {
+            "jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"],
+            "game": [
+                "--username", "${auth_player_name}",
+                "--uuid", "${auth_uuid}",
+                "--accessToken", "${auth_access_token}",
+                "--userType", "${user_type}",
+                "--xuid", "${auth_xuid}",
+                "--clientId", "${clientid}"
+            ]
+        }
+    });
+
+    // Microsoft official auth context
+    let ms_auth = LaunchAuthContext::microsoft(
+        "OfficialPlayer",
+        "069a79f444e94726a5befca90e38aaf5",
+        "eyJ.real.token",
+        "2535400000000001",
+        "12345678-1234-abcd-1234-1234567890ab",
+    );
+    let (_, ms_args) = build_jvm_and_game_args_with_auth(
+        &doc, p, p, "1.21.4", p, p, "cp.jar", &ms_auth, 4096, 512, 1280, 720, "",
+    )
+    .unwrap();
+    assert!(ms_args.windows(2).any(|w| w == ["--username", "OfficialPlayer"]));
+    assert!(ms_args.windows(2).any(|w| w == ["--uuid", "069a79f444e94726a5befca90e38aaf5"]));
+    assert!(ms_args.windows(2).any(|w| w == ["--accessToken", "eyJ.real.token"]));
+    assert!(ms_args.windows(2).any(|w| w == ["--userType", "msa"]));
+    assert!(ms_args.windows(2).any(|w| w == ["--xuid", "2535400000000001"]));
+
+    // Offline auth context
+    let off_auth = LaunchAuthContext::offline("OfflineSteve", "11111111-2222-3333-4444-555555555555");
+    let (_, off_args) = build_jvm_and_game_args_with_auth(
+        &doc, p, p, "1.21.4", p, p, "cp.jar", &off_auth, 4096, 512, 1280, 720, "",
+    )
+    .unwrap();
+    assert!(off_args.windows(2).any(|w| w == ["--userType", "legacy"]));
+    assert!(off_args.windows(2).any(|w| w == ["--accessToken", "0"]));
+    assert!(off_args.windows(2).any(|w| w == ["--xuid", "0"]));
+}
+
+#[test]
+fn test_avatar_storage_validation_and_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let storage = CasStorage::new(tmp.path()).unwrap();
+
+    let uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
+    storage.store_avatar(uuid, TINY_PNG).unwrap();
+    assert_eq!(storage.read_avatar(uuid).unwrap().as_deref(), Some(TINY_PNG));
+
+    // Path traversal or invalid UUID rejected
+    assert!(storage.avatar_path("../evil").is_err());
+    assert!(storage.store_avatar("not-hex", TINY_PNG).is_err());
+
+    storage.remove_avatar(uuid);
+    assert!(storage.read_avatar(uuid).unwrap().is_none());
+}

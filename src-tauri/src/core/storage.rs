@@ -15,6 +15,7 @@ impl CasStorage {
         let root = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(root.join("vault").join("blobs"))?;
         fs::create_dir_all(root.join("vault").join("icons"))?;
+        fs::create_dir_all(root.join("vault").join("avatars"))?;
         fs::create_dir_all(root.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR))?;
         Ok(Self { root })
     }
@@ -235,6 +236,66 @@ impl CasStorage {
             return Ok(None);
         }
         Ok(Some(fs::read(path)?))
+    }
+
+    pub fn validate_uuid_hex(uuid_hex: &str) -> AppResult<String> {
+        let clean: String = uuid_hex
+            .chars()
+            .filter(|c| *c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if clean.len() != 32
+            || !clean
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(AppError::InvalidInput(format!("非法 UUID 标识: {uuid_hex}")));
+        }
+        Ok(clean)
+    }
+
+    pub fn avatar_path(&self, uuid_hex: &str) -> AppResult<PathBuf> {
+        let clean = Self::validate_uuid_hex(uuid_hex)?;
+        Ok(self
+            .root
+            .join("vault")
+            .join("avatars")
+            .join(format!("{clean}.png")))
+    }
+
+    pub fn store_avatar(&self, uuid_hex: &str, bytes: &[u8]) -> AppResult<()> {
+        let dest = self.avatar_path(uuid_hex)?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| AppError::Other("无法确定头像缓存目录".into()))?;
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!("avatar.{}.tmp", Uuid::new_v4()));
+        if let Err(e) = fs::write(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if dest.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&dest);
+        }
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn read_avatar(&self, uuid_hex: &str) -> AppResult<Option<Vec<u8>>> {
+        let path = self.avatar_path(uuid_hex)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(fs::read(path)?))
+    }
+
+    pub fn remove_avatar(&self, uuid_hex: &str) {
+        if let Ok(path) = self.avatar_path(uuid_hex) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     pub fn remove_blob_and_icon(&self, hash: &str) -> AppResult<u64> {

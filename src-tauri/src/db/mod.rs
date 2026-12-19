@@ -201,6 +201,26 @@ impl Database {
                     java_exe_path TEXT NOT NULL,
                     installed_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY,
+                    account_type TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    uuid TEXT NOT NULL,
+                    xuid TEXT,
+                    ms_refresh_token_enc TEXT,
+                    mc_access_token_enc TEXT,
+                    mc_token_expires_at TEXT,
+                    skin_url TEXT,
+                    has_avatar INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_used_at TEXT
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_ms_uuid
+                    ON accounts(account_type, uuid)
+                    WHERE account_type = 'microsoft';
                 ",
             )?;
             Ok(())

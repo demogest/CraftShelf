@@ -1,5 +1,6 @@
 use crate::core::env_detector;
 use crate::core::marketplace::detect_windows_system_proxy;
+use crate::core::ms_auth;
 use crate::core::version_installer::{
     self as installer, download, urls_for, verified, verified_cached, StagingDir, TempFile,
 };
@@ -969,6 +970,56 @@ fn substitute_vars(template: &str, vars: &HashMap<&str, String>) -> String {
     result
 }
 
+/// Resolved authentication payload passed into Minecraft JVM/game argument expansion.
+#[derive(Debug, Clone)]
+pub struct LaunchAuthContext {
+    pub player_name: String,
+    pub uuid_arg: String,
+    pub access_token: String,
+    pub auth_session: String,
+    pub user_type: String,
+    pub xuid: String,
+    pub client_id: String,
+    pub account_type: String,
+}
+
+impl LaunchAuthContext {
+    pub fn offline(player_name: impl Into<String>, player_uuid: impl Into<String>) -> Self {
+        Self {
+            player_name: player_name.into(),
+            uuid_arg: player_uuid.into(),
+            access_token: "0".to_string(),
+            auth_session: "0".to_string(),
+            user_type: "legacy".to_string(),
+            xuid: "0".to_string(),
+            client_id: "0".to_string(),
+            account_type: "offline".to_string(),
+        }
+    }
+
+    pub fn microsoft(
+        player_name: impl Into<String>,
+        uuid_hex: impl Into<String>,
+        access_token: impl Into<String>,
+        xuid: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Self {
+        let uuid_str = uuid_hex.into();
+        let token_str = access_token.into();
+        let auth_session = format!("token:{token_str}:{uuid_str}");
+        Self {
+            player_name: player_name.into(),
+            uuid_arg: uuid_str,
+            access_token: token_str,
+            auth_session,
+            user_type: "msa".to_string(),
+            xuid: xuid.into(),
+            client_id: client_id.into(),
+            account_type: "microsoft".to_string(),
+        }
+    }
+}
+
 pub fn build_jvm_and_game_args(
     doc: &Value,
     root: &Path,
@@ -985,6 +1036,40 @@ pub fn build_jvm_and_game_args(
     window_height: u32,
     extra_jvm_args: &str,
 ) -> AppResult<(String, Vec<String>)> {
+    let auth = LaunchAuthContext::offline(player_name, player_uuid);
+    build_jvm_and_game_args_with_auth(
+        doc,
+        root,
+        ver_dir,
+        version_id,
+        game_dir,
+        natives_dir,
+        classpath_str,
+        &auth,
+        max_memory_mb,
+        min_memory_mb,
+        window_width,
+        window_height,
+        extra_jvm_args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_jvm_and_game_args_with_auth(
+    doc: &Value,
+    root: &Path,
+    ver_dir: &Path,
+    version_id: &str,
+    game_dir: &Path,
+    natives_dir: &Path,
+    classpath_str: &str,
+    auth: &LaunchAuthContext,
+    max_memory_mb: u32,
+    min_memory_mb: u32,
+    window_width: u32,
+    window_height: u32,
+    extra_jvm_args: &str,
+) -> AppResult<(String, Vec<String>)> {
     build_for_arch(
         doc,
         root,
@@ -993,8 +1078,7 @@ pub fn build_jvm_and_game_args(
         game_dir,
         natives_dir,
         classpath_str,
-        player_name,
-        player_uuid,
+        auth,
         max_memory_mb,
         min_memory_mb,
         window_width,
@@ -1004,6 +1088,7 @@ pub fn build_jvm_and_game_args(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_for_arch(
     doc: &Value,
     root: &Path,
@@ -1012,8 +1097,7 @@ fn build_for_arch(
     game_dir: &Path,
     natives_dir: &Path,
     classpath_str: &str,
-    player_name: &str,
-    player_uuid: &str,
+    auth: &LaunchAuthContext,
     max_memory_mb: u32,
     min_memory_mb: u32,
     window_width: u32,
@@ -1050,21 +1134,21 @@ fn build_for_arch(
     };
 
     let mut vars: HashMap<&str, String> = HashMap::new();
-    vars.insert("auth_player_name", player_name.to_string());
+    vars.insert("auth_player_name", auth.player_name.clone());
     vars.insert("arch", arch_bits(arch).into());
     vars.insert("version_name", version_id.to_string());
     vars.insert("game_directory", game_dir.to_string_lossy().to_string());
     vars.insert("assets_root", assets_dir.to_string_lossy().to_string());
     vars.insert("game_assets", assets_dir.to_string_lossy().to_string());
     vars.insert("assets_index_name", assets_index_name);
-    vars.insert("auth_uuid", player_uuid.to_string());
-    vars.insert("auth_access_token", "0".to_string());
-    vars.insert("auth_session", "0".to_string());
-    vars.insert("user_type", "legacy".to_string());
+    vars.insert("auth_uuid", auth.uuid_arg.clone());
+    vars.insert("auth_access_token", auth.access_token.clone());
+    vars.insert("auth_session", auth.auth_session.clone());
+    vars.insert("user_type", auth.user_type.clone());
     vars.insert("version_type", version_type);
     vars.insert("user_properties", "{}".to_string());
-    vars.insert("clientid", "0".to_string());
-    vars.insert("auth_xuid", "0".to_string());
+    vars.insert("clientid", auth.client_id.clone());
+    vars.insert("auth_xuid", auth.xuid.clone());
     vars.insert(
         "natives_directory",
         natives_dir.to_string_lossy().to_string(),
@@ -1372,15 +1456,62 @@ pub async fn launch_game(
 
     let docs = resolve_versions(&client, &root, &ver_id, child_doc, &mirror).await?;
 
-    // 3. Pick best compatible Java & launch profile settings
+    // 3. Pick best compatible Java, resolve active account & launch profile settings
     let saved_profile = load_launch_profile(db);
-    let player_name = req
-        .player_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&saved_profile.player_name)
-        .to_string();
+    let _ = db.ensure_default_offline_account();
+    let resolved_account = if let Some(aid) = req.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(
+            db.get_account_record(aid)?
+                .ok_or_else(|| AppError::NotFound(format!("所选账号不存在: {aid}")))?,
+        )
+    } else {
+        db.get_active_account()?
+    };
+
+    let (auth_ctx, active_account_id) = match resolved_account {
+        Some(acc) if acc.account_type == "microsoft" => {
+            emit_prog(1, 5, format!("正在验证/刷新微软正版凭证 ({})...", acc.username));
+            let (_updated_rec, session) =
+                ms_auth::ensure_valid_mc_session(db, storage, &acc.id, false).await?;
+            let client_id = ms_auth::resolve_client_id(db).unwrap_or_else(|_| "0".to_string());
+            (
+                LaunchAuthContext::microsoft(
+                    session.username,
+                    session.uuid_hex,
+                    session.access_token,
+                    session.xuid,
+                    client_id,
+                ),
+                Some(acc.id),
+            )
+        }
+        Some(acc) => {
+            let effective_name = req
+                .player_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.username)
+                .to_string();
+            let uuid = offline_player_uuid(&effective_name);
+            (
+                LaunchAuthContext::offline(effective_name, uuid),
+                Some(acc.id),
+            )
+        }
+        None => {
+            let effective_name = req
+                .player_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&saved_profile.player_name)
+                .to_string();
+            let uuid = offline_player_uuid(&effective_name);
+            (LaunchAuthContext::offline(effective_name, uuid), None)
+        }
+    };
+    let player_name = auth_ctx.player_name.clone();
     let max_memory_mb = req
         .max_memory_mb
         .unwrap_or(saved_profile.max_memory_mb)
@@ -1690,7 +1821,6 @@ pub async fn launch_game(
         .collect::<Vec<_>>()
         .join(cp_sep);
 
-    let player_uuid = offline_player_uuid(&player_name);
     let (main_class, mut args) = build_for_arch(
         &doc,
         &root,
@@ -1699,8 +1829,7 @@ pub async fn launch_game(
         &game_dir,
         &natives_dir,
         &classpath_str,
-        &player_name,
-        &player_uuid,
+        &auth_ctx,
         max_memory_mb,
         min_memory_mb,
         window_width,
@@ -1774,12 +1903,17 @@ pub async fn launch_game(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
+    if let Some(ref aid) = active_account_id {
+        let _ = db.touch_account_last_used(aid);
+    }
+
     let info = RunningGameInfo {
         instance_id: instance_id.clone(),
         version_id: ver_id.clone(),
         root_path: root.to_string_lossy().to_string(),
         pid,
         player_name: player_name.clone(),
+        account_type: auth_ctx.account_type.clone(),
         java_path: java_exe.clone(),
         game_dir: game_dir.to_string_lossy().to_string(),
         started_at: Utc::now().to_rfc3339(),
@@ -1788,6 +1922,11 @@ pub async fn launch_game(
     let child_arc = Arc::new(Mutex::new(child));
     registry.insert(info.clone(), child_arc.clone());
 
+    let account_mode_label = if auth_ctx.account_type == "microsoft" {
+        "微软正版"
+    } else {
+        "离线模式"
+    };
     let _ = app.emit(
         "game-log",
         GameLogEvent {
@@ -1795,7 +1934,7 @@ pub async fn launch_game(
             version_id: ver_id.clone(),
             stream: "system".to_string(),
             line: format!(
-                "[CraftShelf] 启动 {ver_id} (PID {pid}) · 玩家: {player_name} · 内存: {max_memory_mb}MB · 主类: {main_class} · 目录: {}",
+                "[CraftShelf] 启动 {ver_id} (PID {pid}) · 玩家: {player_name} ({account_mode_label}) · 内存: {max_memory_mb}MB · 主类: {main_class} · 目录: {}",
                 game_dir.display()
             ),
         },

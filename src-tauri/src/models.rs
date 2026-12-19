@@ -125,6 +125,7 @@ pub struct AppConfig {
     pub java_install_dir: Option<String>,
     pub download_mirror: String,
     pub curseforge_api_key: Option<String>,
+    pub onboarding_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -716,6 +717,8 @@ pub struct LaunchProfileConfig {
 pub struct LaunchGameRequest {
     pub root_path: String,
     pub version_id: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
     pub player_name: Option<String>,
     pub max_memory_mb: Option<u32>,
     pub java_path: Option<String>,
@@ -733,9 +736,76 @@ pub struct RunningGameInfo {
     pub root_path: String,
     pub pid: u32,
     pub player_name: String,
+    pub account_type: String,
     pub java_path: String,
     pub game_dir: String,
     pub started_at: String,
+}
+
+// ============================================================
+// Account & Microsoft Official Authentication Models
+// ============================================================
+
+/// Internal database record for an account. Intentionally NOT `Serialize` so encrypted
+/// tokens can never accidentally be returned to the frontend.
+#[derive(Debug, Clone)]
+pub struct AccountRecord {
+    pub id: String,
+    pub account_type: String, // "microsoft" | "offline"
+    pub username: String,
+    pub uuid: String, // Canonical hyphenated UUID
+    pub xuid: Option<String>,
+    pub ms_refresh_token_enc: Option<String>,
+    pub mc_access_token_enc: Option<String>,
+    pub mc_token_expires_at: Option<String>,
+    pub skin_url: Option<String>,
+    pub has_avatar: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_used_at: Option<String>,
+}
+
+/// Safe account projection exposed to the React frontend (never contains secrets/tokens).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSummary {
+    pub id: String,
+    pub account_type: String, // "microsoft" | "offline"
+    pub username: String,
+    pub uuid: String,
+    pub xuid: Option<String>,
+    pub has_avatar: bool,
+    pub is_active: bool,
+    pub token_status: String, // "valid" | "needs_refresh" | "relogin_required" | "offline"
+    pub mc_token_expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MsAuthConfigStatus {
+    pub has_builtin_client_id: bool,
+    pub custom_client_id: Option<String>,
+    pub effective_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCodeStartInfo {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MsAuthStageEvent {
+    pub stage: String, // "polling" | "xbl" | "xsts" | "minecraft" | "profile" | "done"
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

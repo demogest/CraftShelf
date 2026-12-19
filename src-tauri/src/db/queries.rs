@@ -1,8 +1,8 @@
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppConfig, CreatePresetInput, ModDependency, ModInfo, ModLoader, PresetModItem, PresetSummary,
-    UpdatePresetInput,
+    AccountRecord, AppConfig, CreatePresetInput, ModDependency, ModInfo, ModLoader, PresetModItem,
+    PresetSummary, UpdatePresetInput,
 };
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
@@ -75,7 +75,7 @@ impl Database {
                 "SELECT key, value FROM settings WHERE key IN (
                     'game_mods_dir', 'active_preset_id', 'disabled_mode', 'theme',
                     'active_game_root_id', 'default_java_path', 'java_install_dir',
-                    'download_mirror', 'curseforge_api_key'
+                    'download_mirror', 'curseforge_api_key', 'onboarding_completed'
                 )",
             )?;
             let mut map: HashMap<String, String> = HashMap::new();
@@ -107,6 +107,10 @@ impl Database {
                     .remove("download_mirror")
                     .unwrap_or_else(|| "bmclapi".to_string()),
                 curseforge_api_key: map.remove("curseforge_api_key"),
+                onboarding_completed: matches!(
+                    map.remove("onboarding_completed").as_deref(),
+                    Some("1" | "true")
+                ),
             })
         })
     }
@@ -1075,5 +1079,316 @@ impl Database {
             tx.commit()?;
             Ok(removed)
         })
+    }
+
+    // ============================================================
+    // Account & Microsoft Auth Queries
+    // ============================================================
+
+    /// Seed an initial offline account from legacy `settings.launch_player_name` if the
+    /// `accounts` table is empty, ensuring seamless backward compatibility.
+    pub fn ensure_default_offline_account(&self) -> AppResult<()> {
+        let count: i64 = self.with_conn(|conn| {
+            let c: i64 = conn.query_row("SELECT COUNT(1) FROM accounts", [], |r| r.get(0))?;
+            Ok(c)
+        })?;
+        if count > 0 {
+            return Ok(());
+        }
+        let legacy_name = self
+            .get_setting("launch_player_name")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Player".to_string());
+        let created = self.create_offline_account(&legacy_name)?;
+        self.set_setting("active_account_id", Some(&created.id))?;
+        Ok(())
+    }
+
+    pub fn get_active_account_id(&self) -> AppResult<Option<String>> {
+        self.get_setting("active_account_id")
+    }
+
+    pub fn list_account_records(&self) -> AppResult<Vec<AccountRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, account_type, username, uuid, xuid,
+                        ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
+                        skin_url, has_avatar, created_at, updated_at, last_used_at
+                 FROM accounts
+                 ORDER BY CASE WHEN account_type = 'microsoft' THEN 0 ELSE 1 END,
+                          COALESCE(last_used_at, created_at) DESC,
+                          created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AccountRecord {
+                    id: r.get(0)?,
+                    account_type: r.get(1)?,
+                    username: r.get(2)?,
+                    uuid: r.get(3)?,
+                    xuid: r.get(4)?,
+                    ms_refresh_token_enc: r.get(5)?,
+                    mc_access_token_enc: r.get(6)?,
+                    mc_token_expires_at: r.get(7)?,
+                    skin_url: r.get(8)?,
+                    has_avatar: r.get::<_, i64>(9)? != 0,
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
+                    last_used_at: r.get(12)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_account_record(&self, account_id: &str) -> AppResult<Option<AccountRecord>> {
+        self.with_conn(|conn| {
+            let rec = conn
+                .query_row(
+                    "SELECT id, account_type, username, uuid, xuid,
+                            ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
+                            skin_url, has_avatar, created_at, updated_at, last_used_at
+                     FROM accounts WHERE id = ?1 LIMIT 1",
+                    params![account_id],
+                    |r| {
+                        Ok(AccountRecord {
+                            id: r.get(0)?,
+                            account_type: r.get(1)?,
+                            username: r.get(2)?,
+                            uuid: r.get(3)?,
+                            xuid: r.get(4)?,
+                            ms_refresh_token_enc: r.get(5)?,
+                            mc_access_token_enc: r.get(6)?,
+                            mc_token_expires_at: r.get(7)?,
+                            skin_url: r.get(8)?,
+                            has_avatar: r.get::<_, i64>(9)? != 0,
+                            created_at: r.get(10)?,
+                            updated_at: r.get(11)?,
+                            last_used_at: r.get(12)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(rec)
+        })
+    }
+
+    pub fn get_active_account(&self) -> AppResult<Option<AccountRecord>> {
+        if let Some(active_id) = self.get_active_account_id()? {
+            if let Some(rec) = self.get_account_record(&active_id)? {
+                return Ok(Some(rec));
+            }
+        }
+        let all = self.list_account_records()?;
+        if let Some(first) = all.into_iter().next() {
+            let _ = self.set_setting("active_account_id", Some(&first.id));
+            return Ok(Some(first));
+        }
+        Ok(None)
+    }
+
+    pub fn set_active_account(&self, account_id: &str) -> AppResult<AccountRecord> {
+        let rec = self
+            .get_account_record(account_id)?
+            .ok_or_else(|| AppError::NotFound(format!("未找到账号: {account_id}")))?;
+        self.set_setting("active_account_id", Some(&rec.id))?;
+        if rec.account_type == "offline" {
+            let _ = self.set_setting("launch_player_name", Some(&rec.username));
+        }
+        Ok(rec)
+    }
+
+    pub fn create_offline_account(&self, username: &str) -> AppResult<AccountRecord> {
+        let clean = username.trim();
+        if clean.is_empty() {
+            return Err(AppError::InvalidInput("离线玩家名称不能为空".into()));
+        }
+        if clean.chars().count() > 32 {
+            return Err(AppError::InvalidInput("玩家名称不能超过 32 个字符".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let uuid = crate::core::game_launcher::offline_player_uuid(clean);
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (
+                    id, account_type, username, uuid, xuid,
+                    ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
+                    skin_url, has_avatar, created_at, updated_at, last_used_at
+                ) VALUES (?1, 'offline', ?2, ?3, NULL, NULL, NULL, NULL, NULL, 0, ?4, ?4, NULL)",
+                params![id, clean, uuid, now],
+            )?;
+            Ok(())
+        })?;
+        self.get_account_record(&id)?
+            .ok_or_else(|| AppError::Other("创建离线账号后读取失败".into()))
+    }
+
+    pub fn update_offline_account(
+        &self,
+        account_id: &str,
+        username: &str,
+    ) -> AppResult<AccountRecord> {
+        let clean = username.trim();
+        if clean.is_empty() {
+            return Err(AppError::InvalidInput("离线玩家名称不能为空".into()));
+        }
+        if clean.chars().count() > 32 {
+            return Err(AppError::InvalidInput("玩家名称不能超过 32 个字符".into()));
+        }
+        let existing = self
+            .get_account_record(account_id)?
+            .ok_or_else(|| AppError::NotFound(format!("未找到账号: {account_id}")))?;
+        if existing.account_type != "offline" {
+            return Err(AppError::InvalidInput("仅离线账号支持本地修改名称".into()));
+        }
+        let uuid = crate::core::game_launcher::offline_player_uuid(clean);
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE accounts SET username = ?1, uuid = ?2, updated_at = ?3 WHERE id = ?4",
+                params![clean, uuid, now, account_id],
+            )?;
+            Ok(())
+        })?;
+        if self.get_active_account_id()?.as_deref() == Some(account_id) {
+            let _ = self.set_setting("launch_player_name", Some(clean));
+        }
+        self.get_account_record(account_id)?
+            .ok_or_else(|| AppError::Other("更新离线账号后读取失败".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_microsoft_account(
+        &self,
+        username: &str,
+        uuid: &str,
+        xuid: Option<&str>,
+        ms_refresh_token_enc: &str,
+        mc_access_token_enc: &str,
+        mc_token_expires_at: &str,
+        skin_url: Option<&str>,
+        has_avatar: bool,
+        set_active: bool,
+    ) -> AppResult<AccountRecord> {
+        let now = Utc::now().to_rfc3339();
+        let new_id = Uuid::new_v4().to_string();
+        let final_id = self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let existing_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM accounts WHERE account_type = 'microsoft' AND LOWER(uuid) = LOWER(?1) LIMIT 1",
+                    params![uuid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let id = if let Some(eid) = existing_id {
+                tx.execute(
+                    "UPDATE accounts
+                     SET username = ?1,
+                         uuid = ?2,
+                         xuid = ?3,
+                         ms_refresh_token_enc = ?4,
+                         mc_access_token_enc = ?5,
+                         mc_token_expires_at = ?6,
+                         skin_url = ?7,
+                         has_avatar = CASE WHEN ?8 = 1 THEN 1 ELSE has_avatar END,
+                         updated_at = ?9
+                     WHERE id = ?10",
+                    params![
+                        username,
+                        uuid,
+                        xuid,
+                        ms_refresh_token_enc,
+                        mc_access_token_enc,
+                        mc_token_expires_at,
+                        skin_url,
+                        if has_avatar { 1i64 } else { 0i64 },
+                        now,
+                        eid,
+                    ],
+                )?;
+                eid
+            } else {
+                tx.execute(
+                    "INSERT INTO accounts (
+                        id, account_type, username, uuid, xuid,
+                        ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
+                        skin_url, has_avatar, created_at, updated_at, last_used_at
+                    ) VALUES (?1, 'microsoft', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
+                    params![
+                        new_id,
+                        username,
+                        uuid,
+                        xuid,
+                        ms_refresh_token_enc,
+                        mc_access_token_enc,
+                        mc_token_expires_at,
+                        skin_url,
+                        if has_avatar { 1i64 } else { 0i64 },
+                        now,
+                    ],
+                )?;
+                new_id
+            };
+            tx.commit()?;
+            Ok(id)
+        })?;
+        if set_active {
+            self.set_setting("active_account_id", Some(&final_id))?;
+        }
+        self.get_account_record(&final_id)?
+            .ok_or_else(|| AppError::Other("保存微软账号后读取失败".into()))
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> AppResult<Option<AccountRecord>> {
+        let deleted = self.get_account_record(account_id)?;
+        let Some(rec) = deleted else {
+            return Err(AppError::NotFound(format!("未找到账号: {account_id}")));
+        };
+        let was_active = self.get_active_account_id()?.as_deref() == Some(account_id);
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+            Ok(())
+        })?;
+        if was_active {
+            let remaining = self.list_account_records()?;
+            if let Some(next) = remaining.first() {
+                self.set_setting("active_account_id", Some(&next.id))?;
+                if next.account_type == "offline" {
+                    let _ = self.set_setting("launch_player_name", Some(&next.username));
+                }
+            } else {
+                self.set_setting("active_account_id", None)?;
+            }
+        }
+        Ok(Some(rec))
+    }
+
+    pub fn touch_account_last_used(&self, account_id: &str) -> AppResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE accounts SET last_used_at = ?1 WHERE id = ?2",
+                params![now, account_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_ms_auth_client_id(&self) -> AppResult<Option<String>> {
+        Ok(self
+            .get_setting("ms_auth_client_id")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    pub fn set_ms_auth_client_id(&self, client_id: Option<&str>) -> AppResult<()> {
+        self.set_setting("ms_auth_client_id", client_id)
     }
 }

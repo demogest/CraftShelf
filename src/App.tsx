@@ -1,5 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ArrowRight, Box, FolderUp, Gamepad2, Loader2, Plus, Sparkles } from "lucide-react";
+import { ArrowRight, Box, Compass, FolderUp, Gamepad2, Loader2, Plus, Sparkles, Wand2 } from "lucide-react";
+import { AnimatePresence } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api/tauri";
 import { DiscoverView } from "./components/DiscoverView";
@@ -14,6 +15,7 @@ import { ProgressToast } from "./components/ProgressToast";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { VersionsView } from "./components/VersionsView";
+import { AccountManagerModal } from "./components/modals/AccountManagerModal";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ImportModal } from "./components/modals/ImportModal";
@@ -24,6 +26,8 @@ import { PresetFormModal } from "./components/modals/PresetFormModal";
 import { SettingsModal } from "./components/modals/SettingsModal";
 import { SwitchConfirmModal } from "./components/modals/SwitchConfirmModal";
 import { UpdateModsModal } from "./components/modals/UpdateModsModal";
+import { FeatureTour } from "./components/onboarding/FeatureTour";
+import { SetupWizardModal } from "./components/onboarding/SetupWizardModal";
 import { useAppStore } from "./store/useAppStore";
 import type { GameLogEvent, PresetSummary } from "./types";
 
@@ -48,6 +52,12 @@ export default function App() {
   const closeInstallJavaModal = useAppStore((s) => s.closeInstallJavaModal);
   const missingJavaPrompt = useAppStore((s) => s.missingJavaPrompt);
   const dismissMissingJavaPrompt = useAppStore((s) => s.dismissMissingJavaPrompt);
+  const onboardingMode = useAppStore((s) => s.onboardingMode);
+  const startFeatureTour = useAppStore((s) => s.startFeatureTour);
+  const startSetupWizard = useAppStore((s) => s.startSetupWizard);
+  const showAccountModal = useAppStore((s) => s.showAccountModal);
+  const accountModalInitialTab = useAppStore((s) => s.accountModalInitialTab);
+  const closeAccountModal = useAppStore((s) => s.closeAccountModal);
 
   const [dragging, setDragging] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -258,6 +268,24 @@ export default function App() {
                   <p className="max-w-md mx-auto text-sm text-[var(--text-secondary)] leading-relaxed">
                     极速、安全的 Minecraft 本地 Mod 管理器。按整合包构建多套预设，一键无损切换游戏目录，并可打包分享完整预设给好友。
                   </p>
+                  <div className="pt-2 flex items-center justify-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => startSetupWizard()}
+                      className="btn btn-primary"
+                    >
+                      <Wand2 />
+                      进入全套配置向导
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startFeatureTour()}
+                      className="btn btn-secondary"
+                    >
+                      <Compass className="text-[var(--accent)]" />
+                      30 秒功能导览
+                    </button>
+                  </div>
                 </div>
 
                 <div className="mt-8 grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -410,6 +438,19 @@ export default function App() {
           onClose={(suppress) => dismissMissingJavaPrompt(suppress)}
         />
       )}
+
+      {showAccountModal && (
+        <AccountManagerModal
+          initialTab={accountModalInitialTab}
+          onClose={closeAccountModal}
+        />
+      )}
+
+      <FeatureTour />
+
+      <AnimatePresence>
+        {onboardingMode === "wizard" && <SetupWizardModal key="setup-wizard" />}
+      </AnimatePresence>
     </div>
   );
 }

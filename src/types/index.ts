@@ -81,7 +81,10 @@ export interface AppConfig {
   javaInstallDir: string | null;
   downloadMirror: "bmclapi" | "official" | string;
   curseforgeApiKey: string | null;
+  onboardingCompleted: boolean;
 }
+
+export type OnboardingMode = "idle" | "tour" | "wizard";
 
 export interface CreatePresetInput {
   name: string;
@@ -541,6 +544,7 @@ export interface LaunchProfileConfig {
 export interface LaunchGameRequest {
   rootPath: string;
   versionId: string;
+  accountId?: string | null;
   playerName?: string | null;
   maxMemoryMb?: number | null;
   javaPath?: string | null;
@@ -556,9 +560,44 @@ export interface RunningGameInfo {
   rootPath: string;
   pid: number;
   playerName: string;
+  accountType?: "microsoft" | "offline" | string;
   javaPath: string;
   gameDir: string;
   startedAt: string;
+}
+
+export interface AccountSummary {
+  id: string;
+  accountType: "microsoft" | "offline" | string;
+  username: string;
+  uuid: string;
+  xuid: string | null;
+  hasAvatar: boolean;
+  isActive: boolean;
+  tokenStatus: "valid" | "needs_refresh" | "relogin_required" | "offline" | string;
+  mcTokenExpiresAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface MsAuthConfigStatus {
+  hasBuiltinClientId: boolean;
+  customClientId: string | null;
+  effectiveConfigured: boolean;
+}
+
+export interface DeviceCodeStartInfo {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+  message: string;
+}
+
+export interface MsAuthStageEvent {
+  stage: "polling" | "xbl" | "xsts" | "minecraft" | "profile" | "done" | string;
+  label: string;
 }
 
 export interface GameLogEvent {

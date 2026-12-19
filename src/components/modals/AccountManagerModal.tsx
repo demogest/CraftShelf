@@ -1,0 +1,909 @@
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Edit3,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  User,
+  UserCheck,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../../api/tauri";
+import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { useAppStore } from "../../store/useAppStore";
+import type { AccountSummary, DeviceCodeStartInfo } from "../../types";
+import { PlayerAvatar } from "../PlayerAvatar";
+import { Tooltip } from "../ui/Tooltip";
+
+interface AccountManagerModalProps {
+  initialTab?: "microsoft" | "offline";
+  onClose: () => void;
+}
+
+const AZURE_PORTAL_URL =
+  "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade";
+const MOJANG_APPROVAL_URL = "https://aka.ms/AppRegInfo";
+
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function getTokenStatusMeta(acc: AccountSummary): {
+  label: string;
+  className: string;
+} {
+  if (acc.accountType !== "microsoft") {
+    return {
+      label: "本地离线",
+      className: "bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]",
+    };
+  }
+  switch (acc.tokenStatus) {
+    case "valid":
+      return {
+        label: "凭证有效",
+        className: "bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/25",
+      };
+    case "needs_refresh":
+      return {
+        label: "启动自动续期",
+        className: "bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/25",
+      };
+    default:
+      return {
+        label: "需重新登录",
+        className: "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/30",
+      };
+  }
+}
+
+export function AccountManagerModal({
+  initialTab = "microsoft",
+  onClose,
+}: AccountManagerModalProps) {
+  const accounts = useAppStore((s) => s.accounts);
+  const msAuthConfig = useAppStore((s) => s.msAuthConfig);
+  const avatarVersion = useAppStore((s) => s.avatarVersion);
+  const loadAccounts = useAppStore((s) => s.loadAccounts);
+  const loadMsAuthConfig = useAppStore((s) => s.loadMsAuthConfig);
+  const setActiveAccount = useAppStore((s) => s.setActiveAccount);
+  const createOfflineAccount = useAppStore((s) => s.createOfflineAccount);
+  const updateOfflineAccount = useAppStore((s) => s.updateOfflineAccount);
+  const deleteAccount = useAppStore((s) => s.deleteAccount);
+  const setMsAuthClientId = useAppStore((s) => s.setMsAuthClientId);
+  const refreshMicrosoftAccount = useAppStore((s) => s.refreshMicrosoftAccount);
+  const bumpAvatarVersion = useAppStore((s) => s.bumpAvatarVersion);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [addTab, setAddTab] = useState<"microsoft" | "offline">(initialTab);
+  const [offlineNameInput, setOfflineNameInput] = useState("");
+  const [creatingOffline, setCreatingOffline] = useState(false);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editNameInput, setEditNameInput] = useState("");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+
+  // Microsoft Device Code Login state
+  const [startingLogin, setStartingLogin] = useState(false);
+  const [deviceInfo, setDeviceInfo] = useState<DeviceCodeStartInfo | null>(null);
+  const [remainingSec, setRemainingSec] = useState(0);
+  const [stageLabel, setStageLabel] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Azure Client ID settings
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [clientIdInput, setClientIdInput] = useState(msAuthConfig?.customClientId ?? "");
+  const [savingClientId, setSavingClientId] = useState(false);
+  const [clientIdError, setClientIdError] = useState<string | null>(null);
+
+  const pollingRef = useRef(false);
+
+  useEffect(() => {
+    void loadAccounts();
+    void loadMsAuthConfig();
+  }, [loadAccounts, loadMsAuthConfig]);
+
+  useEffect(() => {
+    if (msAuthConfig) {
+      setClientIdInput(msAuthConfig.customClientId ?? "");
+    }
+  }, [msAuthConfig]);
+
+  // Listen to backend auth progress stages
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .onMsAuthStage((evt) => {
+        if (!disposed) {
+          setStageLabel(evt.label);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Countdown timer for active Device Code
+  useEffect(() => {
+    if (!deviceInfo) return;
+    const timer = window.setInterval(() => {
+      setRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [deviceInfo]);
+
+  // Cancel any in-flight device-code polling if modal unmounts
+  useEffect(() => {
+    return () => {
+      if (pollingRef.current) {
+        void api.cancelMicrosoftLogin().catch(() => {});
+      }
+    };
+  }, []);
+
+  const isBusyLogin = startingLogin || deviceInfo !== null;
+
+  const handleClose = () => {
+    if (pollingRef.current) {
+      void api.cancelMicrosoftLogin().catch(() => {});
+      pollingRef.current = false;
+    }
+    onClose();
+  };
+
+  useEscapeKey(handleClose, isBusyLogin);
+
+  const offlineNameWarning = useMemo(() => {
+    const trimmed = offlineNameInput.trim();
+    if (!trimmed) return null;
+    if (!/^[A-Za-z0-9_]{3,16}$/.test(trimmed)) {
+      return "建议采用 3–16 位英文字母、数字或下划线，部分联机/模组服务器会校验标准玩家名格式。";
+    }
+    return null;
+  }, [offlineNameInput]);
+
+  const handleCreateOffline = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = offlineNameInput.trim();
+    if (!trimmed || creatingOffline) return;
+    setCreatingOffline(true);
+    try {
+      const created = await createOfflineAccount(trimmed);
+      if (created) {
+        setOfflineNameInput("");
+      }
+    } finally {
+      setCreatingOffline(false);
+    }
+  };
+
+  const handleSaveRename = async (acc: AccountSummary) => {
+    const trimmed = editNameInput.trim();
+    if (!trimmed || trimmed === acc.username) {
+      setEditingId(null);
+      return;
+    }
+    const ok = await updateOfflineAccount(acc.id, trimmed);
+    if (ok) {
+      setEditingId(null);
+    }
+  };
+
+  const handleSaveClientId = async () => {
+    setSavingClientId(true);
+    setClientIdError(null);
+    try {
+      const res = await setMsAuthClientId(clientIdInput.trim() || null);
+      if (!res.ok && res.error) {
+        setClientIdError(res.error);
+      }
+    } finally {
+      setSavingClientId(false);
+    }
+  };
+
+  const handleStartMicrosoftLogin = async () => {
+    setStartingLogin(true);
+    setLoginError(null);
+    setStageLabel("正在向微软申请登录设备码...");
+    try {
+      const info = await api.startMicrosoftLogin();
+      setDeviceInfo(info);
+      setRemainingSec(info.expiresIn);
+      setStageLabel("请在浏览器输入下方设备码并确认登录...");
+      setStartingLogin(false);
+
+      pollingRef.current = true;
+      try {
+        const account = await api.pollMicrosoftLogin(
+          info.deviceCode,
+          info.interval,
+          info.expiresIn,
+        );
+        pollingRef.current = false;
+        setDeviceInfo(null);
+        setStageLabel("");
+        await loadAccounts();
+        bumpAvatarVersion();
+        pushToast("success", `微软正版账号「${account.username}」登录成功！`);
+      } catch (pollErr) {
+        pollingRef.current = false;
+        setDeviceInfo(null);
+        setStageLabel("");
+        const msg = String(pollErr);
+        if (msg.includes("已取消")) {
+          pushToast("info", "已取消微软正版登录");
+        } else {
+          setLoginError(msg);
+        }
+      }
+    } catch (startErr) {
+      setStartingLogin(false);
+      setStageLabel("");
+      setLoginError(String(startErr));
+    }
+  };
+
+  const handleCancelMicrosoftLogin = async () => {
+    try {
+      await api.cancelMicrosoftLogin();
+    } catch {
+      // ignore
+    }
+    pollingRef.current = false;
+    setDeviceInfo(null);
+    setStageLabel("");
+  };
+
+  const handleCopyCode = async (openBrowser: boolean) => {
+    if (!deviceInfo) return;
+    try {
+      await navigator.clipboard.writeText(deviceInfo.userCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
+      if (!openBrowser) {
+        pushToast("success", `已复制设备码 ${deviceInfo.userCode}`);
+      }
+    } catch {
+      if (!openBrowser) {
+        pushToast("info", `请手动复制设备码：${deviceInfo.userCode}`);
+      }
+    }
+    if (openBrowser) {
+      try {
+        await api.openExternalUrl(deviceInfo.verificationUri);
+        pushToast("info", "已复制设备码并在浏览器中打开微软登录页，粘贴代码即可授权");
+      } catch (e) {
+        pushToast("error", `打开浏览器失败: ${String(e)}`);
+      }
+    }
+  };
+
+  const handleCopyUuid = async (uuid: string) => {
+    try {
+      await navigator.clipboard.writeText(uuid);
+      pushToast("success", "已复制玩家 UUID");
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleRefreshAccount = async (accountId: string) => {
+    if (refreshingId) return;
+    setRefreshingId(accountId);
+    try {
+      await refreshMicrosoftAccount(accountId);
+    } finally {
+      setRefreshingId(null);
+    }
+  };
+
+  const configured = msAuthConfig?.effectiveConfigured ?? false;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="account-manager-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isBusyLogin) handleClose();
+      }}
+      className="modal-backdrop"
+    >
+      <div className="modal-panel max-w-xl">
+        {/* Header */}
+        <div className="modal-header">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="modal-icon">
+              <UserCheck />
+            </div>
+            <div className="min-w-0">
+              <h2 id="account-manager-title" className="modal-title">
+                <span className="truncate">账号与登录管理</span>
+              </h2>
+              <p className="modal-subtitle">
+                管理微软正版与离线账号，启动游戏时自动验证并续期正版登录凭证
+              </p>
+            </div>
+          </div>
+          <Tooltip content={isBusyLogin ? "取消登录并关闭" : "关闭 (Esc)"} side="bottom">
+            <button type="button" aria-label="关闭" onClick={handleClose} className="modal-close">
+              <X />
+            </button>
+          </Tooltip>
+        </div>
+
+        {/* Body */}
+        <div className="modal-body space-y-5">
+          {/* ── Saved Accounts List ── */}
+          <section className="space-y-2.5" aria-labelledby="saved-accounts-heading">
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                id="saved-accounts-heading"
+                className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5"
+              >
+                <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
+                已保存账号
+                <span className="badge tabular-nums">{accounts.length}</span>
+              </h3>
+              <span className="text-[11px] text-[var(--text-muted)]">点击账号卡片即可切换当前启动身份</span>
+            </div>
+
+            {accounts.length === 0 ? (
+              <div className="callout text-xs">
+                <User />
+                <span>暂无已保存账号，请在下方登录微软正版账号或创建一个离线账号。</span>
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                {accounts.map((acc) => {
+                  const isMs = acc.accountType === "microsoft";
+                  const statusMeta = getTokenStatusMeta(acc);
+                  const isEditing = editingId === acc.id;
+                  const isDeleting = deletingId === acc.id;
+                  const isRefreshing = refreshingId === acc.id;
+
+                  return (
+                    <div
+                      key={acc.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (!isEditing && !isDeleting && !acc.isActive) {
+                          void setActiveAccount(acc.id);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if ((e.key === "Enter" || e.key === " ") && !acc.isActive) {
+                          e.preventDefault();
+                          void setActiveAccount(acc.id);
+                        }
+                      }}
+                      className={`p-3 rounded-xl border transition-colors flex items-center justify-between gap-3 cursor-pointer ${
+                        acc.isActive
+                          ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                          : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <PlayerAvatar
+                          uuid={acc.uuid}
+                          username={acc.username}
+                          accountType={acc.accountType}
+                          hasAvatar={acc.hasAvatar}
+                          size="md"
+                          cacheKey={avatarVersion}
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          {isEditing ? (
+                            <div
+                              className="flex items-center gap-1.5"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                maxLength={32}
+                                value={editNameInput}
+                                onChange={(e) => setEditNameInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") void handleSaveRename(acc);
+                                  if (e.key === "Escape") setEditingId(null);
+                                }}
+                                aria-label="修改离线玩家名"
+                                className="input input-sm flex-1 min-w-0"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveRename(acc)}
+                                className="btn btn-sm btn-primary"
+                              >
+                                保存
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingId(null)}
+                                className="btn btn-sm btn-ghost"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                              <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                                {acc.username}
+                              </span>
+                              <span
+                                className={`badge text-[10px] font-semibold ${
+                                  isMs
+                                    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-500/30"
+                                    : ""
+                                }`}
+                              >
+                                {isMs ? "微软正版" : "离线"}
+                              </span>
+                              {acc.isActive && (
+                                <span className="badge badge-accent text-[10px]">
+                                  <Check className="w-2.5 h-2.5" />
+                                  当前使用
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <div
+                            className="flex items-center gap-2 flex-wrap text-[11px] text-[var(--text-muted)]"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <Tooltip content={`点击复制完整 UUID：${acc.uuid}`}>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyUuid(acc.uuid)}
+                                className="font-mono text-[10px] hover:text-[var(--text-primary)] transition-colors inline-flex items-center gap-1"
+                              >
+                                <span>{acc.uuid.slice(0, 8)}...{acc.uuid.slice(-4)}</span>
+                                <Copy className="w-2.5 h-2.5 opacity-60" />
+                              </button>
+                            </Tooltip>
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded-md border text-[10px] font-medium ${statusMeta.className}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Account row actions */}
+                      <div
+                        className="flex items-center gap-1 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {isMs ? (
+                          <Tooltip
+                            content={
+                              acc.tokenStatus === "relogin_required"
+                                ? "凭证已失效，请在下方重新登录该微软账号"
+                                : "刷新微软登录凭证、正版昵称与皮肤"
+                            }
+                          >
+                            <button
+                              type="button"
+                              disabled={isRefreshing || isBusyLogin}
+                              aria-label="刷新微软账号凭证"
+                              onClick={() => {
+                                if (acc.tokenStatus === "relogin_required") {
+                                  setAddTab("microsoft");
+                                  if (configured) void handleStartMicrosoftLogin();
+                                } else {
+                                  void handleRefreshAccount(acc.id);
+                                }
+                              }}
+                              className="btn-icon"
+                            >
+                              <RefreshCw
+                                className={`!w-3.5 !h-3.5 ${isRefreshing ? "animate-spin text-[var(--accent)]" : ""}`}
+                              />
+                            </button>
+                          </Tooltip>
+                        ) : (
+                          !isEditing && (
+                            <Tooltip content="重命名离线玩家名">
+                              <button
+                                type="button"
+                                aria-label="重命名离线账号"
+                                onClick={() => {
+                                  setEditingId(acc.id);
+                                  setEditNameInput(acc.username);
+                                }}
+                                className="btn-icon"
+                              >
+                                <Edit3 className="!w-3.5 !h-3.5" />
+                              </button>
+                            </Tooltip>
+                          )
+                        )}
+
+                        {isDeleting ? (
+                          <div className="flex items-center gap-1 pl-2 pr-0.5 h-7 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeletingId(null);
+                                void deleteAccount(acc.id);
+                              }}
+                              className="btn btn-danger h-6 px-2 rounded-md text-[11px]"
+                            >
+                              确认移除
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeletingId(null)}
+                              className="btn btn-ghost h-6 px-2 rounded-md text-[11px]"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <Tooltip content="移除该账号">
+                            <button
+                              type="button"
+                              aria-label="移除该账号"
+                              onClick={() => setDeletingId(acc.id)}
+                              className="btn-icon hover:!text-rose-500 hover:!bg-rose-500/10"
+                            >
+                              <Trash2 className="!w-3.5 !h-3.5" />
+                            </button>
+                          </Tooltip>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* ── Add Account Section ── */}
+          <section
+            className="space-y-3 pt-4 border-t border-[var(--border-subtle)]"
+            aria-labelledby="add-account-heading"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                id="add-account-heading"
+                className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4 text-[var(--accent)]" />
+                添加新账号
+              </h3>
+              <div
+                role="tablist"
+                aria-label="账号类型"
+                className="inline-flex p-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addTab === "microsoft"}
+                  disabled={isBusyLogin}
+                  onClick={() => setAddTab("microsoft")}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    addTab === "microsoft"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  微软正版登录
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addTab === "offline"}
+                  disabled={isBusyLogin}
+                  onClick={() => setAddTab("offline")}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    addTab === "offline"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  离线模式
+                </button>
+              </div>
+            </div>
+
+            {addTab === "microsoft" ? (
+              <div className="space-y-3">
+                {!configured ? (
+                  <div className="p-3.5 rounded-xl bg-amber-500/8 border border-amber-500/25 space-y-3">
+                    <div className="flex items-start gap-2.5">
+                      <KeyRound className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1 min-w-0">
+                        <div className="text-xs font-semibold text-[var(--text-primary)]">
+                          需要先配置微软 Azure Client ID
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                          微软与 Mojang 要求第三方启动器使用通过审核的 Azure Entra ID 应用才能调用正版登录接口。
+                        </p>
+                        <ol className="text-[11px] leading-relaxed text-[var(--text-secondary)] list-decimal pl-4 space-y-0.5">
+                          <li>
+                            前往{" "}
+                            <button
+                              type="button"
+                              onClick={() => void api.openExternalUrl(AZURE_PORTAL_URL)}
+                              className="text-[var(--accent-text)] hover:underline inline-flex items-center gap-0.5"
+                            >
+                              Azure 应用注册
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </button>{" "}
+                            新建仅限个人微软账号的应用，并在「身份验证」中开启「允许公共客户端流」。
+                          </li>
+                          <li>
+                            通过{" "}
+                            <button
+                              type="button"
+                              onClick={() => void api.openExternalUrl(MOJANG_APPROVAL_URL)}
+                              className="text-[var(--accent-text)] hover:underline inline-flex items-center gap-0.5"
+                            >
+                              Mojang 应用审批表单
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </button>{" "}
+                            提交该应用 Client ID 获取 Minecraft Services 调用白名单。
+                          </li>
+                          <li>将获批的 UUID 格式 Client ID 填入下方并保存，即可使用正版登录。</li>
+                        </ol>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={clientIdInput}
+                        onChange={(e) => {
+                          setClientIdInput(e.target.value);
+                          setClientIdError(null);
+                        }}
+                        placeholder="粘贴 Azure Application (client) ID（UUID 格式）"
+                        aria-label="Azure Client ID"
+                        className="input flex-1 min-w-0 font-mono text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingClientId || !clientIdInput.trim()}
+                        onClick={() => void handleSaveClientId()}
+                        className="btn btn-primary shrink-0"
+                      >
+                        {savingClientId ? <Loader2 className="animate-spin" /> : <Check />}
+                        保存配置
+                      </button>
+                    </div>
+                    {clientIdError && (
+                      <p className="text-[11px] text-rose-500">{clientIdError}</p>
+                    )}
+                  </div>
+                ) : deviceInfo ? (
+                  <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--accent-border)] space-y-3.5 animate-fade-in">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                        微软设备码授权进行中
+                      </span>
+                      <span className="badge font-mono tabular-nums text-[11px]">
+                        剩余 {formatCountdown(remainingSec)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        请在微软登录页面输入以下 8 位一次性设备码
+                      </span>
+                      <div className="text-2xl font-mono font-bold tracking-[0.2em] text-[var(--accent-text)] select-all">
+                        {deviceInfo.userCode}
+                      </div>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                        {deviceInfo.verificationUri}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCode(true)}
+                        className="btn btn-primary flex-1"
+                      >
+                        <ExternalLink />
+                        复制代码并打开微软登录页
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCode(false)}
+                        className="btn btn-secondary shrink-0"
+                      >
+                        {copiedCode ? <Check className="text-emerald-500" /> : <Copy />}
+                        {copiedCode ? "已复制" : "仅复制"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelMicrosoftLogin()}
+                        className="btn btn-ghost shrink-0"
+                      >
+                        取消登录
+                      </button>
+                    </div>
+
+                    {stageLabel && (
+                      <div className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                        <span>{stageLabel}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        使用微软账号（OAuth 设备码）安全登录
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                        通过系统默认浏览器完成授权，凭证经 Windows DPAPI 加密存储在本地，启动游戏时自动无感续期。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={startingLogin}
+                      onClick={() => void handleStartMicrosoftLogin()}
+                      className="btn btn-primary shrink-0"
+                    >
+                      {startingLogin ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
+                      {startingLogin ? "获取设备码..." : "微软正版登录"}
+                    </button>
+                  </div>
+                )}
+
+                {loginError && (
+                  <div className="callout bg-rose-500/8 border-rose-500/25 text-rose-600 dark:text-rose-300 text-[11px] leading-relaxed items-start">
+                    <AlertTriangle className="shrink-0 mt-0.5" />
+                    <span className="flex-1 break-words">{loginError}</span>
+                  </div>
+                )}
+
+                {/* Collapsible Advanced Client ID Config */}
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+                  >
+                    {showAdvanced ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                    <span>高级设置：Azure Client ID 配置</span>
+                    <span className="badge text-[10px] ml-1">
+                      {msAuthConfig?.customClientId
+                        ? "已自定义"
+                        : msAuthConfig?.hasBuiltinClientId
+                          ? "使用内置"
+                          : "未配置"}
+                    </span>
+                  </button>
+
+                  {showAdvanced && (
+                    <div className="mt-2 p-3 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2 animate-fade-in">
+                      <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                        {msAuthConfig?.hasBuiltinClientId
+                          ? "当前构建已内置官方 Client ID。如需使用自己的 Azure 应用，可在下方覆盖；留空保存则恢复默认。"
+                          : "当前开发/自编译版本未内置 Client ID，请填入通过 Mojang 审批的 Azure Application (client) ID。"}
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={clientIdInput}
+                          onChange={(e) => {
+                            setClientIdInput(e.target.value);
+                            setClientIdError(null);
+                          }}
+                          placeholder="例如：12345678-1234-1234-1234-1234567890ab"
+                          aria-label="自定义 Azure Client ID"
+                          className="input flex-1 min-w-0 font-mono text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={savingClientId}
+                          onClick={() => void handleSaveClientId()}
+                          className="btn btn-secondary shrink-0"
+                        >
+                          {savingClientId ? <Loader2 className="animate-spin" /> : "保存"}
+                        </button>
+                        {msAuthConfig?.customClientId && (
+                          <button
+                            type="button"
+                            disabled={savingClientId}
+                            onClick={() => {
+                              setClientIdInput("");
+                              void setMsAuthClientId(null);
+                            }}
+                            className="btn btn-ghost shrink-0 text-rose-500"
+                          >
+                            清除
+                          </button>
+                        )}
+                      </div>
+                      {clientIdError && (
+                        <p className="text-[11px] text-rose-500">{clientIdError}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={(e) => void handleCreateOffline(e)} className="space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={32}
+                    value={offlineNameInput}
+                    onChange={(e) => setOfflineNameInput(e.target.value)}
+                    placeholder="输入离线玩家名（例如 Steve）"
+                    aria-label="离线玩家名"
+                    className="input flex-1 min-w-0"
+                  />
+                  <button
+                    type="submit"
+                    disabled={creatingOffline || !offlineNameInput.trim()}
+                    className="btn btn-primary shrink-0"
+                  >
+                    {creatingOffline ? <Loader2 className="animate-spin" /> : <Plus />}
+                    添加并使用
+                  </button>
+                </div>
+                {offlineNameWarning ? (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-300 flex items-center gap-1">
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>{offlineNameWarning}</span>
+                  </p>
+                ) : (
+                  <p className="field-hint">
+                    离线账号按标准 Minecraft OfflinePlayer 算法生成固定 UUID，适合单人游玩与局域网联机。
+                  </p>
+                )}
+              </form>
+            )}
+          </section>
+        </div>
+
+        {/* Footer */}
+        <div className="modal-footer">
+          <button type="button" onClick={handleClose} className="btn btn-ghost">
+            {isBusyLogin ? "取消登录并关闭" : "关闭"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

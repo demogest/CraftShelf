@@ -106,6 +106,15 @@ export function getModIconUrl(hash: string): string {
     : `modicon://localhost/${hash}.png`;
 }
 
+export function getMcSkinUrl(uuid: string, cacheKey?: number | string): string {
+  const hex = uuid.replace(/-/g, "").toLowerCase();
+  const isWindows = navigator.userAgent.toLowerCase().includes("windows");
+  const base = isWindows
+    ? `http://mcskin.localhost/${hex}.png`
+    : `mcskin://localhost/${hex}.png`;
+  return cacheKey !== undefined ? `${base}?v=${cacheKey}` : base;
+}
+
 const AVATAR_GRADIENTS = [
   "from-emerald-500/80 to-teal-600/80",
   "from-sky-500/80 to-indigo-600/80",

@@ -21,6 +21,7 @@ pub struct AppState {
     pub sync_lock: Arc<Mutex<()>>,
     pub cas_lock: Arc<RwLock<()>>,
     pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -76,6 +77,7 @@ pub fn run() {
                 sync_lock,
                 cas_lock,
                 java_install_cancel: Arc::new(Mutex::new(None)),
+                ms_login_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -98,11 +100,43 @@ pub fn run() {
                     .unwrap_or_default(),
             }
         })
+        .register_uri_scheme_protocol("mcskin", |ctx, req| {
+            let state = ctx.app_handle().state::<AppState>();
+            let raw = req.uri().path().trim_start_matches('/');
+            let uuid_hex = raw.strip_suffix(".png").unwrap_or(raw);
+            match state.storage.read_avatar(uuid_hex) {
+                Ok(Some(bytes)) => tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "image/png")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Cache-Control", "no-cache")
+                    .body(bytes)
+                    .unwrap_or_default(),
+                _ => tauri::http::Response::builder()
+                    .status(404)
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(Vec::new())
+                    .unwrap_or_default(),
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            commands::auth::list_accounts,
+            commands::auth::set_active_account,
+            commands::auth::create_offline_account,
+            commands::auth::update_offline_account,
+            commands::auth::delete_account,
+            commands::auth::get_ms_auth_config,
+            commands::auth::set_ms_auth_client_id,
+            commands::auth::start_microsoft_login,
+            commands::auth::poll_microsoft_login,
+            commands::auth::cancel_microsoft_login,
+            commands::auth::refresh_microsoft_account,
             commands::config::get_config,
             commands::config::set_game_mods_dir,
             commands::config::set_disabled_mode,
             commands::config::set_theme,
+            commands::config::set_onboarding_completed,
             commands::config::detect_minecraft_dirs,
             commands::config::open_local_path,
             commands::config::get_exe_dir,

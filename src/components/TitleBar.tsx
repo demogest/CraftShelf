@@ -1,16 +1,20 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Box,
+  Compass,
   FolderOpen,
+  HelpCircle,
   Maximize2,
   Minimize2,
   Minus,
   Moon,
   Settings,
   Sun,
+  Wand2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { TOUR_ANCHORS } from "../config/onboarding";
 import { useAppStore } from "../store/useAppStore";
 import { Tooltip } from "./ui/Tooltip";
 
@@ -26,7 +30,29 @@ const winBtn =
 export function TitleBar({ onOpenSettings }: TitleBarProps) {
   const config = useAppStore((s) => s.config);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const startFeatureTour = useAppStore((s) => s.startFeatureTour);
+  const startSetupWizard = useAppStore((s) => s.startSetupWizard);
   const [maximized, setMaximized] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const helpMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!helpOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (helpMenuRef.current && !helpMenuRef.current.contains(e.target as Node)) {
+        setHelpOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHelpOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [helpOpen]);
 
   useEffect(() => {
     let disposed = false;
@@ -101,6 +127,7 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
       >
         <button
           type="button"
+          data-tour={TOUR_ANCHORS.titlebarDir}
           onClick={onOpenSettings}
           className={`flex items-center gap-1.5 h-7 px-3 rounded-full text-xs border transition-colors min-w-0 max-w-[min(380px,38vw)] ${
             shortDir
@@ -121,8 +148,76 @@ export function TitleBar({ onOpenSettings }: TitleBarProps) {
         </button>
       </Tooltip>
 
-      {/* Right: Theme + Settings + Native Window Controls */}
+      {/* Right: Guide Menu + Theme + Settings + Native Window Controls */}
       <div data-tauri-drag-region className="h-full flex items-center justify-end gap-0.5 min-w-0">
+        <div ref={helpMenuRef} className="relative">
+          <Tooltip side="bottom" content={helpOpen ? null : "新手引导与配置向导"}>
+            <button
+              type="button"
+              data-tour={TOUR_ANCHORS.titlebarHelp}
+              aria-label="新手引导与配置向导"
+              aria-expanded={helpOpen}
+              aria-haspopup="menu"
+              onClick={() => setHelpOpen((v) => !v)}
+              className={`${toolBtn} ${helpOpen ? "bg-[var(--bg-hover)] text-[var(--text-primary)]" : ""}`}
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
+          {helpOpen && (
+            <div
+              role="menu"
+              aria-label="新手引导菜单"
+              className="absolute right-0 top-full mt-1.5 w-60 p-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-xl)] z-50 animate-fade-in"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpOpen(false);
+                  startFeatureTour();
+                }}
+                className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-[var(--bg-hover)] transition-colors flex items-start gap-2.5"
+              >
+                <span className="w-7 h-7 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] grid place-items-center shrink-0 mt-0.5">
+                  <Compass className="w-4 h-4" />
+                </span>
+                <span className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-semibold text-[var(--text-primary)]">
+                    快速功能导览
+                  </span>
+                  <span className="block text-[11px] leading-snug text-[var(--text-muted)]">
+                    30 秒聚光灯漫游核心功能区
+                  </span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpOpen(false);
+                  startSetupWizard();
+                }}
+                className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-[var(--bg-hover)] transition-colors flex items-start gap-2.5 mt-0.5"
+              >
+                <span className="w-7 h-7 rounded-lg bg-sky-500/12 text-sky-500 grid place-items-center shrink-0 mt-0.5">
+                  <Wand2 className="w-4 h-4" />
+                </span>
+                <span className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-semibold text-[var(--text-primary)]">
+                    全套配置向导
+                  </span>
+                  <span className="block text-[11px] leading-snug text-[var(--text-muted)]">
+                    分步配置 Java、游戏目录与首个预设
+                  </span>
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+
         <Tooltip side="bottom" content={isDark ? "切换为浅色白桦主题" : "切换为暗黑曜石主题"}>
           <button
             type="button"

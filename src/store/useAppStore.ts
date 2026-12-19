@@ -8,6 +8,7 @@ import {
   resolveInstallableJavaMajor,
 } from "../config/java";
 import type {
+  AccountSummary,
   AppConfig,
   CreatePresetInput,
   GameExitEvent,
@@ -23,6 +24,8 @@ import type {
   LaunchProfileConfig,
   MissingJavaPrompt,
   ModInfo,
+  MsAuthConfigStatus,
+  OnboardingMode,
   PresetDetail,
   PresetSummary,
   ProgressEvent,
@@ -68,6 +71,17 @@ interface AppStore {
   missingJavaPrompt: MissingJavaPrompt | null;
   hasCheckedInitialJava: boolean;
 
+  // Onboarding state
+  onboardingMode: OnboardingMode;
+  onboardingDeferredMissingJava: MissingJavaPrompt | null;
+
+  // Account & Microsoft Auth state
+  accounts: AccountSummary[];
+  msAuthConfig: MsAuthConfigStatus | null;
+  showAccountModal: boolean;
+  accountModalInitialTab: "microsoft" | "offline";
+  avatarVersion: number;
+
   // Game Launcher state
   launchProfile: LaunchProfileConfig | null;
   runningGames: RunningGameInfo[];
@@ -103,6 +117,10 @@ interface AppStore {
   closeInstallJavaModal: () => void;
   openMissingJavaPrompt: (prompt: MissingJavaPrompt) => void;
   dismissMissingJavaPrompt: (suppressFutureStartup?: boolean) => void;
+  startFeatureTour: () => void;
+  startSetupWizard: () => void;
+  switchTourToWizard: () => void;
+  completeOnboarding: (persistCompleted?: boolean) => Promise<void>;
   setDownloadMirror: (mirror: "bmclapi" | "official") => Promise<boolean>;
   setCurseforgeApiKey: (apiKey: string | null) => Promise<{ ok: boolean; error?: string }>;
   renameVersion: (rootPath: string, oldId: string, newId: string) => Promise<boolean>;
@@ -133,6 +151,19 @@ interface AppStore {
   openImportPreview: (zipPath: string) => Promise<void>;
   clearImportPreview: () => void;
   confirmImportZip: (zipPath: string, customName: string | null) => Promise<boolean>;
+
+  // Account & Microsoft Auth actions
+  loadAccounts: () => Promise<void>;
+  loadMsAuthConfig: () => Promise<void>;
+  setActiveAccount: (accountId: string) => Promise<boolean>;
+  createOfflineAccount: (username: string) => Promise<AccountSummary | null>;
+  updateOfflineAccount: (accountId: string, username: string) => Promise<boolean>;
+  deleteAccount: (accountId: string) => Promise<boolean>;
+  setMsAuthClientId: (clientId: string | null) => Promise<{ ok: boolean; error?: string }>;
+  refreshMicrosoftAccount: (accountId: string) => Promise<boolean>;
+  openAccountModal: (initialTab?: "microsoft" | "offline") => void;
+  closeAccountModal: () => void;
+  bumpAvatarVersion: () => void;
 
   // Game Launcher actions
   loadLaunchProfile: () => Promise<void>;
@@ -195,6 +226,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
   installJavaInitialMajor: null,
   missingJavaPrompt: null,
   hasCheckedInitialJava: false,
+  onboardingMode: "idle",
+  onboardingDeferredMissingJava: null,
+  accounts: [],
+  msAuthConfig: null,
+  showAccountModal: false,
+  accountModalInitialTab: "microsoft",
+  avatarVersion: 1,
   launchProfile: null,
   runningGames: [],
   launchingVersionId: null,
@@ -228,12 +266,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
         (config.activePresetId && presets.some((p) => p.id === config.activePresetId)
           ? config.activePresetId
           : presets[0]?.id) ?? null;
+      const shouldAutoTour = !config.onboardingCompleted;
 
       set({
         config,
         presets,
         libraryMods,
         selectedPresetId: initialId,
+        onboardingMode: shouldAutoTour ? "tour" : "idle",
         initialized: true,
         loading: false,
       });
@@ -241,9 +281,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (initialId) {
         await get().selectPreset(initialId);
       }
-      // Auto-discover Java, hardware, launchers, and installed game versions in background
+      // Auto-discover Java, hardware, launchers, accounts, and installed game versions in background
       void get().refreshEnvironment();
       void get().loadLaunchProfile();
+      void get().loadAccounts();
+      void get().loadMsAuthConfig();
     } catch (e) {
       set({ initialized: true, loading: false });
       get().pushToast("error", `初始化失败: ${String(e)}`);
@@ -314,15 +356,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
               }
             }
           }
-          set({
-            missingJavaPrompt: {
-              reason: "startup",
-              requiredMajor: recommendedMajor,
-              recommendedMajor,
-              message:
-                "未检测到本机可用的 Java 运行环境。一键安装 Eclipse Temurin 绿色版 Java 后即可直接启动 Minecraft 与加载器。",
-            },
-          });
+          const promptObj: MissingJavaPrompt = {
+            reason: "startup",
+            requiredMajor: recommendedMajor,
+            recommendedMajor,
+            message:
+              "未检测到本机可用的 Java 运行环境。一键安装 Eclipse Temurin 绿色版 Java 后即可直接启动 Minecraft 与加载器。",
+          };
+          if (get().onboardingMode !== "idle") {
+            set({ onboardingDeferredMissingJava: promptObj });
+          } else {
+            set({ missingJavaPrompt: promptObj });
+          }
         }
       }
     } catch (e) {
@@ -493,6 +538,55 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
     }
     set((s) => (s.installingJava ? s : { missingJavaPrompt: null }));
+  },
+
+  startFeatureTour: () => set({ onboardingMode: "tour" }),
+
+  startSetupWizard: () => set({ onboardingMode: "wizard" }),
+
+  switchTourToWizard: () => set({ onboardingMode: "wizard" }),
+
+  completeOnboarding: async (persistCompleted = true) => {
+    const state = get();
+    const prevMode = state.onboardingMode;
+    const deferred = state.onboardingDeferredMissingJava;
+    const currentConfig = state.config;
+
+    let suppressed = false;
+    try {
+      suppressed =
+        window.localStorage.getItem(JAVA_STORAGE_CONFIG.suppressStartupPromptStorageKey) === "1";
+    } catch {
+      suppressed = false;
+    }
+
+    const usableJavaCount = state.javaRuntimes.filter(isUsableJavaRuntime).length;
+    const shouldPromoteJavaPrompt =
+      prevMode === "tour" &&
+      deferred !== null &&
+      usableJavaCount === 0 &&
+      !suppressed &&
+      !state.missingJavaPrompt;
+
+    const needsPersist = persistCompleted && currentConfig != null && !currentConfig.onboardingCompleted;
+
+    set({
+      onboardingMode: "idle",
+      onboardingDeferredMissingJava: null,
+      ...(shouldPromoteJavaPrompt ? { missingJavaPrompt: deferred } : {}),
+      ...(needsPersist
+        ? { config: { ...currentConfig, onboardingCompleted: true } }
+        : {}),
+    });
+
+    if (needsPersist) {
+      try {
+        const updated = await api.setOnboardingCompleted(true);
+        set({ config: updated });
+      } catch {
+        // Keep optimistic state if persistence fails transiently
+      }
+    }
   },
 
   addCustomJava: async (path) => {
@@ -943,6 +1037,121 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  loadAccounts: async () => {
+    try {
+      const accounts = await api.listAccounts();
+      set({ accounts });
+    } catch {
+      // ignore on boot
+    }
+  },
+
+  loadMsAuthConfig: async () => {
+    try {
+      const msAuthConfig = await api.getMsAuthConfig();
+      set({ msAuthConfig });
+    } catch {
+      // ignore on boot
+    }
+  },
+
+  setActiveAccount: async (accountId) => {
+    try {
+      const accounts = await api.setActiveAccount(accountId);
+      set({ accounts });
+      const active = accounts.find((a) => a.isActive);
+      if (active) {
+        get().pushToast(
+          "success",
+          `已切换为${active.accountType === "microsoft" ? "微软正版" : "离线"}账号「${active.username}」`,
+        );
+      }
+      return true;
+    } catch (e) {
+      get().pushToast("error", `切换账号失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  createOfflineAccount: async (username) => {
+    try {
+      const created = await api.createOfflineAccount(username);
+      const accounts = await api.listAccounts();
+      set({ accounts });
+      get().pushToast("success", `已添加并切换至离线账号「${created.username}」`);
+      return created;
+    } catch (e) {
+      get().pushToast("error", `添加离线账号失败: ${String(e)}`);
+      return null;
+    }
+  },
+
+  updateOfflineAccount: async (accountId, username) => {
+    try {
+      const updated = await api.updateOfflineAccount(accountId, username);
+      const accounts = await api.listAccounts();
+      set({ accounts });
+      get().pushToast("success", `已将离线账号重命名为「${updated.username}」`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `修改离线账号失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  deleteAccount: async (accountId) => {
+    try {
+      const accounts = await api.deleteAccount(accountId);
+      set((s) => ({ accounts, avatarVersion: s.avatarVersion + 1 }));
+      get().pushToast("info", "已移除该账号");
+      return true;
+    } catch (e) {
+      get().pushToast("error", `删除账号失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  setMsAuthClientId: async (clientId) => {
+    try {
+      const msAuthConfig = await api.setMsAuthClientId(clientId);
+      set({ msAuthConfig });
+      get().pushToast(
+        "success",
+        clientId && clientId.trim()
+          ? "已保存自定义 Azure Client ID"
+          : "已清除自定义 Azure Client ID",
+      );
+      return { ok: true };
+    } catch (e) {
+      const msg = String(e);
+      get().pushToast("error", msg);
+      return { ok: false, error: msg };
+    }
+  },
+
+  refreshMicrosoftAccount: async (accountId) => {
+    try {
+      const refreshed = await api.refreshMicrosoftAccount(accountId);
+      const accounts = await api.listAccounts();
+      set((s) => ({ accounts, avatarVersion: s.avatarVersion + 1 }));
+      get().pushToast("success", `已刷新微软正版账号「${refreshed.username}」的凭证与皮肤`);
+      return true;
+    } catch (e) {
+      const raw = String(e);
+      const clean = raw.replace("[AUTH_RELOGIN_REQUIRED]", "").trim();
+      void get().loadAccounts();
+      get().pushToast("error", `刷新凭证失败: ${clean}`);
+      return false;
+    }
+  },
+
+  openAccountModal: (initialTab = "microsoft") =>
+    set({ showAccountModal: true, accountModalInitialTab: initialTab }),
+
+  closeAccountModal: () => set({ showAccountModal: false }),
+
+  bumpAvatarVersion: () => set((s) => ({ avatarVersion: s.avatarVersion + 1 })),
+
   loadLaunchProfile: async () => {
     try {
       const [launchProfile, runningGames] = await Promise.all([
@@ -1002,7 +1211,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     set({ launchingVersionId: req.versionId, showConsole: true });
     try {
-      const info = await api.launchGame(req);
+      const activeAcc = get().accounts.find((a) => a.isActive) ?? null;
+      const effectiveReq: LaunchGameRequest = {
+        ...req,
+        accountId: req.accountId ?? activeAcc?.id ?? null,
+      };
+      const info = await api.launchGame(effectiveReq);
       const liveGames = await api.listRunningGames().catch(() => null);
       const alreadyExited =
         exitedInstanceIds.has(info.instanceId) ||
@@ -1030,11 +1244,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
           `已启动 ${info.versionId}（PID ${info.pid}），等待游戏窗口加载...`,
         );
       }
-      if (req.syncPresetId) {
-        await get().refreshAll(req.syncPresetId);
+      if (effectiveReq.syncPresetId) {
+        await get().refreshAll(effectiveReq.syncPresetId);
       }
+      void get().loadAccounts();
     } catch (e) {
       set({ progress: null, launchingVersionId: null });
+      const rawErr = String(e);
+      if (rawErr.includes("[AUTH_RELOGIN_REQUIRED]")) {
+        const clean = rawErr.replace("[AUTH_RELOGIN_REQUIRED]", "").trim();
+        void get().loadAccounts();
+        set({ showAccountModal: true, accountModalInitialTab: "microsoft" });
+        get().pushToast("error", clean);
+        return;
+      }
       const missingMajor = !req.javaPath ? extractMissingJavaMajorFromError(e) : null;
       if (missingMajor) {
         const installMajor = resolveInstallableJavaMajor(missingMajor);
@@ -1044,13 +1267,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
             requiredMajor: missingMajor,
             recommendedMajor: installMajor,
             versionId: req.versionId,
-            message: String(e),
+            message: rawErr,
             pendingLaunch: req,
           },
         });
         return;
       }
-      get().pushToast("error", `启动失败: ${String(e)}`);
+      get().pushToast("error", `启动失败: ${rawErr}`);
     }
   },
 

@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod auth_crypto;
 pub mod cn_mod_dict;
 pub mod dep_resolver;
 pub mod env_detector;
@@ -9,6 +10,7 @@ pub mod java_installer;
 pub mod marketplace;
 pub mod mc_locator;
 pub mod mod_parser;
+pub mod ms_auth;
 pub mod share_engine;
 pub mod storage;
 pub mod sync_engine;
