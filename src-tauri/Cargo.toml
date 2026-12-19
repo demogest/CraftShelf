@@ -1,6 +1,6 @@
 [package]
 name = "craftshelf"
-version = "0.2.1"
+version = "0.2.2"
 description = "CraftShelf - High-performance local Minecraft Mod Manager"
 authors = ["CraftShelf"]
 license = "MIT"
