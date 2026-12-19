@@ -126,6 +126,34 @@ where
     })
 }
 
+fn infer_loader_from_hint(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if lower.contains("neoforge") {
+        Some("neoforge".to_string())
+    } else if lower.contains("quilt") {
+        Some("quilt".to_string())
+    } else if lower.contains("fabric") {
+        Some("fabric".to_string())
+    } else if lower.contains("forge") {
+        Some("forge".to_string())
+    } else {
+        None
+    }
+}
+
+fn infer_mc_version_from_hint(text: &str) -> Option<String> {
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let parts: Vec<&str> = token.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts[0] == "1"
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
 pub fn scan_game_dir<F>(
     db: &Database,
     storage: &CasStorage,
@@ -193,17 +221,25 @@ where
                     }
                 }
             }
-            let inferred_loader = loader_counts
-                .into_iter()
-                .max_by_key(|(_, c)| *c)
-                .map(|(l, _)| l)
-                .unwrap_or_else(|| "fabric".to_string());
-            let inferred_mc_ver = mc_ver_counts
-                .into_iter()
-                .max_by_key(|(_, c)| *c)
-                .map(|(v, _)| v)
+            let path_hint = game_mods_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             if let Ok(summary) = db.get_preset_summary(pid) {
+                let combined_hint = format!("{} {}", path_hint, summary.name);
+                let inferred_loader = loader_counts
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(l, _)| l)
+                    .or_else(|| infer_loader_from_hint(&combined_hint))
+                    .unwrap_or_else(|| "mixed".to_string());
+                let inferred_mc_ver = mc_ver_counts
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(v, _)| v)
+                    .or_else(|| infer_mc_version_from_hint(&combined_hint))
+                    .unwrap_or_default();
                 let _ = db.update_preset(&crate::models::UpdatePresetInput {
                     id: summary.id,
                     name: summary.name,

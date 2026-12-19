@@ -11,7 +11,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 /// Bump whenever metadata/JiJ parsing improves so existing cached mods in SQLite auto-refresh once on startup.
-pub const MOD_PARSER_VERSION: &str = "3";
+pub const MOD_PARSER_VERSION: &str = "4";
 
 #[derive(Debug, Clone)]
 pub struct ParsedMod {
@@ -347,13 +347,111 @@ fn parse_from_archive<R: Read + std::io::Seek>(
         }
     }
 
+    // Modern NeoForge/Forge GAMELIBRARY / standalone distribution jars often wrap the real mod
+    // inside META-INF/jarjar/metadata.json while placing a compatibility mcmod.info at outer root.
+    if depth < 2 {
+        if let Some(mut parsed) = parse_primary_jarjar_mod(
+            archive,
+            &hash,
+            file_size,
+            &file_name,
+            budget,
+            depth,
+        ) {
+            if parsed.icon_bytes.is_none() {
+                if let Some(raw) = read_zip_text(archive, "mcmod.info") {
+                    if let Some(legacy) =
+                        parse_legacy_mcmod(&raw, &manifest, archive, &hash, file_size, &file_name)
+                    {
+                        if legacy.icon_bytes.is_some() {
+                            parsed.icon_bytes = legacy.icon_bytes;
+                            parsed.info.has_icon = true;
+                        }
+                    }
+                }
+            }
+            let primary_id = parsed.info.mod_id.to_ascii_lowercase();
+            let extra_provides: Vec<ModDependency> =
+                collect_embedded_provides(archive, None, budget, depth)
+                    .into_iter()
+                    .filter(|d| !d.mod_id.eq_ignore_ascii_case(&primary_id))
+                    .collect();
+            parsed.info.dependencies.extend(extra_provides);
+            return parsed;
+        }
+    }
+
     if let Some(raw) = read_zip_text(archive, "mcmod.info") {
-        if let Some(parsed) = parse_legacy_mcmod(&raw, archive, &hash, file_size, &file_name) {
+        if let Some(parsed) =
+            parse_legacy_mcmod(&raw, &manifest, archive, &hash, file_size, &file_name)
+        {
             return parsed;
         }
     }
 
     fallback_parsed_mod(hash, file_size, file_name, Some(&manifest))
+}
+
+const MODERN_DESCRIPTORS: &[&str] = &[
+    "fabric.mod.json",
+    "quilt.mod.json",
+    "META-INF/neoforge.mods.toml",
+    "META-INF/mods.toml",
+];
+
+fn parse_primary_jarjar_mod<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    hash: &str,
+    file_size: u64,
+    file_name: &str,
+    budget: &mut ArchiveBudget,
+    depth: u8,
+) -> Option<ParsedMod> {
+    let meta = read_zip_text(archive, "META-INF/jarjar/metadata.json")
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())?;
+    let jars = meta["jars"].as_array()?;
+    for jar in jars.iter().take(16) {
+        let Some(path) = jar["path"].as_str() else {
+            continue;
+        };
+        let remaining = (48 * 1024 * 1024u64).saturating_sub(budget.nested_bytes);
+        if budget.jars >= 64 || remaining == 0 {
+            break;
+        }
+        budget.jars += 1;
+        let Some(bytes) = read_entry(
+            archive,
+            path,
+            remaining.min(MAX_NESTED_JAR_BYTES),
+            Some(&mut budget.nested_bytes),
+        ) else {
+            continue;
+        };
+        let Ok(mut inner) = ZipArchive::new(Cursor::new(&bytes)) else {
+            continue;
+        };
+        if !MODERN_DESCRIPTORS
+            .iter()
+            .any(|desc| inner.index_for_name(desc).is_some())
+        {
+            continue;
+        }
+        let mut parsed = parse_from_archive(
+            &mut inner,
+            hash.to_string(),
+            file_size,
+            file_name.to_string(),
+            budget,
+            depth + 1,
+        );
+        if parsed.info.loader != ModLoader::Unknown && !parsed.info.mod_id.is_empty() {
+            parsed.info.hash = hash.to_string();
+            parsed.info.file_size = file_size;
+            parsed.info.default_file_name = file_name.to_string();
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn read_zip_text<R: Read + std::io::Seek>(
@@ -874,8 +972,19 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
     })
 }
 
+fn is_modern_mc_version(mc_ver: &str) -> bool {
+    let parts: Vec<&str> = mc_ver.trim().split('.').collect();
+    if parts.len() >= 2 && parts[0] == "1" {
+        if let Ok(minor) = parts[1].parse::<u32>() {
+            return minor >= 13;
+        }
+    }
+    false
+}
+
 fn parse_legacy_mcmod<R: Read + std::io::Seek>(
     raw: &str,
+    manifest: &HashMap<String, String>,
     archive: &mut ZipArchive<R>,
     hash: &str,
     file_size: u64,
@@ -951,6 +1060,27 @@ fn parse_legacy_mcmod<R: Read + std::io::Seek>(
         .and_then(|x| x.as_str())
         .and_then(|p| read_zip_bytes(archive, p));
 
+    let has_modern_fml = manifest.contains_key("fmlmodtype")
+        || mc_version.as_deref().is_some_and(is_modern_mc_version);
+    let loader = if has_modern_fml {
+        let hint = format!(
+            "{} {}",
+            manifest
+                .get("automatic-module-name")
+                .map(String::as_str)
+                .unwrap_or(""),
+            file_name
+        )
+        .to_ascii_lowercase();
+        if hint.contains("neoforge") {
+            ModLoader::Neoforge
+        } else {
+            ModLoader::Forge
+        }
+    } else {
+        ModLoader::ForgeLegacy
+    };
+
     Some(ParsedMod {
         info: ModInfo {
             hash: hash.to_string(),
@@ -959,7 +1089,7 @@ fn parse_legacy_mcmod<R: Read + std::io::Seek>(
             version,
             description,
             authors,
-            loader: ModLoader::ForgeLegacy,
+            loader,
             mc_version,
             license: None,
             homepage,

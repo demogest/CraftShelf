@@ -127,7 +127,11 @@ impl Database {
                 disabled_mode: map
                     .remove("disabled_mode")
                     .unwrap_or_else(|| "omit".to_string()),
-                theme: map.remove("theme").unwrap_or_else(|| "dark".to_string()),
+                theme: match map.remove("theme").as_deref() {
+                    Some("dark") => "dark".to_string(),
+                    Some("light") => "light".to_string(),
+                    _ => "system".to_string(),
+                },
                 data_dir: data_dir.to_string(),
                 active_game_root_id: map.remove("active_game_root_id"),
                 default_java_path: map.remove("default_java_path").map(|raw| {
@@ -558,7 +562,7 @@ impl Database {
             input.accent_color.trim().to_string()
         };
         let loader = if input.loader.trim().is_empty() {
-            "fabric".to_string()
+            "mixed".to_string()
         } else {
             input.loader.trim().to_lowercase()
         };

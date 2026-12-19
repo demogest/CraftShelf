@@ -1514,7 +1514,7 @@ where
         mods_dir
     };
 
-    // 7. Optionally create a linked CraftShelf Mod Preset and bind game_mods_dir
+    // 7. Optionally create (or reuse) a linked CraftShelf Mod Preset and bind game_mods_dir
     let created_preset_id = if req.create_preset {
         let preset_loader = req
             .loader_kind
@@ -1522,13 +1522,24 @@ where
             .filter(|s| !s.is_empty() && *s != "none")
             .unwrap_or("mixed")
             .to_string();
-        let preset = db.create_preset(&CreatePresetInput {
-            name: vname.to_string(),
-            description: format!("绑定自游戏版本 {vname} (MC {})", req.mc_version),
-            mc_version: req.mc_version.clone(),
-            loader: preset_loader,
-            accent_color: "#10B981".to_string(),
-        });
+        let existing_preset = db
+            .list_presets()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(vname))
+            });
+        let preset = if let Some(existing) = existing_preset {
+            Ok(existing)
+        } else {
+            db.create_preset(&CreatePresetInput {
+                name: vname.to_string(),
+                description: format!("绑定自游戏版本 {vname} (MC {})", req.mc_version),
+                mc_version: req.mc_version.clone(),
+                loader: preset_loader,
+                accent_color: "#10B981".to_string(),
+            })
+        };
         match preset {
             Ok(preset) => {
                 if let Err(e) = db
