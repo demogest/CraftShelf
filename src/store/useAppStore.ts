@@ -26,14 +26,17 @@ import type {
   LaunchProfileConfig,
   MissingJavaPrompt,
   ModInfo,
+  ModListViewMode,
   MsAuthConfigStatus,
   OnboardingMode,
   PresetDetail,
   PresetSummary,
   ProgressEvent,
   RunningGameInfo,
+  SettingsTab,
   SyncPreview,
   SystemEnvSummary,
+  ThemePreference,
   UpdatePresetInput,
   UpdateSettingsInput,
 } from "../types";
@@ -57,6 +60,9 @@ interface AppStore {
   activeView: "preset" | "discover" | "versions" | "environment" | "library";
   selectedMod: ModInfo | null;
   selectedPresetModEnabled: boolean | null;
+  visibleModHashes: string[];
+  modListViewMode: ModListViewMode;
+  settingsTab: SettingsTab | null;
   progress: ProgressEvent | null;
   toasts: ToastItem[];
   pendingImportPreview: ImportPreview | null;
@@ -106,6 +112,7 @@ interface AppStore {
   selectPreset: (presetId: string) => Promise<void>;
   setActiveView: (view: "preset" | "discover" | "versions" | "environment" | "library") => void;
   setSelectedMod: (mod: ModInfo | null, enabled?: boolean | null) => void;
+  setVisibleModHashes: (hashes: string[]) => void;
   setProgress: (p: ProgressEvent | null) => void;
   pushToast: (type: ToastItem["type"], message: string) => void;
   dismissToast: (id: string) => void;
@@ -140,7 +147,11 @@ interface AppStore {
   removeAddonFromVersion: (rootPath: string, versionId: string, addonKind: string) => Promise<boolean>;
   linkVersionModsAsPreset: (version: InstalledVersion) => Promise<boolean>;
 
+  setTheme: (theme: ThemePreference) => Promise<void>;
   toggleTheme: () => Promise<void>;
+  setModListViewMode: (mode: ModListViewMode) => void;
+  openSettings: (tab?: SettingsTab) => void;
+  closeSettings: () => void;
   setGameDir: (path: string) => Promise<boolean>;
   setDisabledMode: (mode: string) => Promise<boolean>;
   scanCurrentGameDir: (path: string, createPresetName: string | null) => Promise<boolean>;
@@ -216,12 +227,37 @@ function recordExitedInstance(instanceId: string) {
   }
 }
 
+const THEME_STORAGE_KEY = "craftshelf.theme";
+const MOD_LIST_VIEW_MODE_KEY = "craftshelf.modListViewMode";
+
+export function resolveIsDark(theme: string): boolean {
+  if (theme === "dark") return true;
+  if (theme === "light") return false;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+  return false;
+}
+
+function readInitialModListViewMode(): ModListViewMode {
+  try {
+    const raw = window.localStorage.getItem(MOD_LIST_VIEW_MODE_KEY);
+    if (raw === "grid" || raw === "list") return raw;
+  } catch {
+    // ignore storage restrictions
+  }
+  return "list";
+}
+
 function applyThemeClass(theme: string) {
-  const root = document.documentElement;
-  if (theme === "light") {
-    root.classList.remove("dark");
-  } else {
-    root.classList.add("dark");
+  const isDark = resolveIsDark(theme);
+  document.documentElement.classList.toggle("dark", isDark);
+  try {
+    const normalized: ThemePreference =
+      theme === "dark" || theme === "light" ? theme : "system";
+    window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+  } catch {
+    // ignore storage restrictions
   }
 }
 
@@ -237,6 +273,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   activeView: "preset",
   selectedMod: null,
   selectedPresetModEnabled: null,
+  visibleModHashes: [],
+  modListViewMode: readInitialModListViewMode(),
+  settingsTab: null,
   progress: null,
   toasts: [],
   pendingImportPreview: null,
@@ -284,6 +323,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setActiveView: (activeView) => set({ activeView, selectedMod: null }),
   setSelectedMod: (selectedMod, enabled = null) =>
     set({ selectedMod, selectedPresetModEnabled: enabled }),
+  setVisibleModHashes: (visibleModHashes) => set({ visibleModHashes }),
 
   init: async () => {
     set({ loading: true });
@@ -815,18 +855,39 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  toggleTheme: async () => {
-    const prevTheme = get().config?.theme ?? "dark";
-    const next = prevTheme === "light" ? "dark" : "light";
-    applyThemeClass(next);
+  setTheme: async (theme) => {
+    const prevTheme = get().config?.theme ?? "system";
+    applyThemeClass(theme);
+    set((s) => (s.config ? { config: { ...s.config, theme } } : s));
     try {
-      const config = await api.setTheme(next);
+      const config = await api.setTheme(theme);
+      applyThemeClass(config.theme);
       set({ config });
     } catch (e) {
       applyThemeClass(prevTheme);
+      set((s) => (s.config ? { config: { ...s.config, theme: prevTheme } } : s));
       get().pushToast("error", `切换主题失败: ${String(e)}`);
     }
   },
+
+  toggleTheme: async () => {
+    const currentTheme = get().config?.theme ?? "system";
+    const next: ThemePreference = resolveIsDark(currentTheme) ? "light" : "dark";
+    await get().setTheme(next);
+  },
+
+  setModListViewMode: (modListViewMode) => {
+    try {
+      window.localStorage.setItem(MOD_LIST_VIEW_MODE_KEY, modListViewMode);
+    } catch {
+      // ignore storage restrictions
+    }
+    set({ modListViewMode });
+  },
+
+  openSettings: (tab = "appearance") => set({ settingsTab: tab }),
+
+  closeSettings: () => set({ settingsTab: null }),
 
   setGameDir: async (path) => {
     try {
@@ -1508,3 +1569,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setAppUpdateProgress: (appUpdateProgress) => set({ appUpdateProgress }),
 }));
+
+if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+  const darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  const handleSystemThemeChange = () => {
+    const currentTheme = useAppStore.getState().config?.theme ?? "system";
+    if (currentTheme !== "dark" && currentTheme !== "light") {
+      applyThemeClass("system");
+    }
+  };
+  if (typeof darkMediaQuery.addEventListener === "function") {
+    darkMediaQuery.addEventListener("change", handleSystemThemeChange);
+  } else if (typeof darkMediaQuery.addListener === "function") {
+    darkMediaQuery.addListener(handleSystemThemeChange);
+  }
+}

@@ -1,6 +1,9 @@
 import {
+  AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   ExternalLink,
   GitBranch,
@@ -9,9 +12,8 @@ import {
   Package,
   Trash2,
   X,
-  AlertCircle,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import { formatBytes, formatDateTime, getLoaderStyle } from "../utils/format";
@@ -77,11 +79,20 @@ function normalizeDepTokens(raw: string): string[] {
   return Array.from(out);
 }
 
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return (el as HTMLElement).isContentEditable === true;
+}
+
 export function ModDetailDrawer() {
   const mod = useAppStore((s) => s.selectedMod);
   const enabledState = useAppStore((s) => s.selectedPresetModEnabled);
   const activeView = useAppStore((s) => s.activeView);
   const currentDetail = useAppStore((s) => s.currentDetail);
+  const libraryMods = useAppStore((s) => s.libraryMods);
+  const visibleModHashes = useAppStore((s) => s.visibleModHashes);
   const setSelectedMod = useAppStore((s) => s.setSelectedMod);
   const setModsEnabled = useAppStore((s) => s.setModsEnabled);
   const removeModsFromPreset = useAppStore((s) => s.removeModsFromPreset);
@@ -104,6 +115,78 @@ export function ModDetailDrawer() {
     };
   }, []);
 
+  // Keyboard shortcuts: Esc to close, ArrowUp / ArrowDown to step through adjacent mods
+  useEffect(() => {
+    if (!mod) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Do not hijack keys while a modal dialog is open on top
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSelectedMod(null);
+        return;
+      }
+
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (isEditableElement(document.activeElement)) return;
+
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+
+      if (activeView === "preset" && currentDetail) {
+        const modByHash = new Map(currentDetail.mods.map((item) => [item.modHash, item]));
+        const ordered =
+          visibleModHashes.length > 0
+            ? visibleModHashes
+                .map((h) => modByHash.get(h))
+                .filter((item): item is (typeof currentDetail.mods)[number] => item !== undefined)
+            : [];
+        const list = ordered.length > 0 ? ordered : currentDetail.mods;
+        const idx = list.findIndex((item) => item.modHash === mod.hash);
+        if (idx === -1) return;
+        const nextIdx = idx + delta;
+        if (nextIdx < 0 || nextIdx >= list.length) return;
+        e.preventDefault();
+        const next = list[nextIdx];
+        setSelectedMod(next.modInfo, next.enabled);
+      } else if (activeView === "library") {
+        const modByHash = new Map(libraryMods.map((item) => [item.hash, item]));
+        const ordered =
+          visibleModHashes.length > 0
+            ? visibleModHashes
+                .map((h) => modByHash.get(h))
+                .filter((item): item is (typeof libraryMods)[number] => item !== undefined)
+            : [];
+        const list = ordered.length > 0 ? ordered : libraryMods;
+        const idx = list.findIndex((item) => item.hash === mod.hash);
+        if (idx === -1) return;
+        const nextIdx = idx + delta;
+        if (nextIdx < 0 || nextIdx >= list.length) return;
+        e.preventDefault();
+        setSelectedMod(list[nextIdx], null);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [mod, activeView, currentDetail, libraryMods, visibleModHashes, setSelectedMod]);
+
+  const presetProvidedTokens = useMemo(() => {
+    const tokens = new Set<string>();
+    for (const m of currentDetail?.mods ?? []) {
+      if (!m.enabled) continue;
+      for (const t of normalizeDepTokens(m.modInfo.modId)) tokens.add(t);
+      for (const t of normalizeDepTokens(m.modInfo.name)) tokens.add(t);
+      for (const dep of m.modInfo.dependencies) {
+        if (dep.kind === "provides") {
+          for (const t of normalizeDepTokens(dep.modId)) tokens.add(t);
+        }
+      }
+    }
+    return tokens;
+  }, [currentDetail]);
+
   if (!mod) return null;
 
   const loaderStyle = getLoaderStyle(mod.loader);
@@ -117,23 +200,29 @@ export function ModDetailDrawer() {
     }
   }
 
-  const presetProvidedTokens = new Set<string>();
-  for (const m of currentDetail?.mods ?? []) {
-    if (!m.enabled) continue;
-    for (const t of normalizeDepTokens(m.modInfo.modId)) {
-      presetProvidedTokens.add(t);
-    }
-    for (const t of normalizeDepTokens(m.modInfo.name)) {
-      presetProvidedTokens.add(t);
-    }
-    for (const dep of m.modInfo.dependencies) {
-      if (dep.kind === "provides") {
-        for (const t of normalizeDepTokens(dep.modId)) {
-          presetProvidedTokens.add(t);
-        }
-      }
-    }
-  }
+  const annotatedDeps = declaredDeps
+    .map((dep) => {
+      const depLower = dep.modId.toLowerCase();
+      const depTokens = normalizeDepTokens(dep.modId);
+      const isBuiltin = BUILTIN_DEPS.has(depLower);
+      const isSelfBundled = !isBuiltin && depTokens.some((t) => selfProvidedTokens.has(t));
+      const satisfied =
+        activeView === "preset" &&
+        !isBuiltin &&
+        !isSelfBundled &&
+        depTokens.some((t) => presetProvidedTokens.has(t));
+      const missing =
+        activeView === "preset" && dep.mandatory && !isBuiltin && !isSelfBundled && !satisfied;
+      const priority = missing ? 0 : dep.mandatory && !isBuiltin ? 1 : isSelfBundled ? 2 : 3;
+      return { dep, isBuiltin, isSelfBundled, satisfied, missing, priority };
+    })
+    .sort((a, b) => a.priority - b.priority);
+
+  const modIssues =
+    activeView === "preset" && currentDetail
+      ? currentDetail.issues.filter((iss) => iss.modHashes.includes(mod.hash))
+      : [];
+  const hasErrorIssue = modIssues.some((iss) => iss.severity === "error");
 
   const copyText = (key: string, text: string) => {
     navigator.clipboard
@@ -161,17 +250,20 @@ export function ModDetailDrawer() {
     }
   };
 
-  const metaRow = "px-3 py-2 flex items-center justify-between gap-3 min-h-[34px]";
+  const metaRow = "px-3 py-1.5 flex items-center justify-between gap-3 min-h-[30px]";
   const metaKey = "shrink-0 text-[var(--text-muted)]";
+
+  const showPresetFooter = activeView === "preset" && currentDetail && enabledState !== null;
+  const showLibraryFooter = activeView === "library";
 
   return (
     <aside
       aria-label="模组详情"
-      className="w-[330px] xl:w-[360px] max-w-[42vw] min-h-0 shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col animate-slide-right"
+      className="absolute inset-y-0 right-0 z-30 w-[352px] max-w-[92vw] border-l border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-drawer,var(--shadow-lg))] flex flex-col animate-slide-right"
     >
-      {/* Header */}
-      <div className="shrink-0 px-4 py-4 border-b border-[var(--border-subtle)] flex items-start justify-between gap-3">
-        <div className="flex items-start gap-3 min-w-0">
+      {/* Compact 64px Header */}
+      <div className="h-16 box-border shrink-0 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <ModIcon
             hash={mod.hash}
             name={mod.name}
@@ -179,240 +271,145 @@ export function ModDetailDrawer() {
             size="lg"
             dimmed={enabledState === false}
           />
-          <div className="min-w-0 space-y-1.5 pt-0.5">
-            <h2 className="text-base font-bold text-[var(--text-primary)] leading-snug break-words">
+          <div className="min-w-0 flex-1">
+            <h2
+              className="text-[14px] font-semibold text-[var(--text-primary)] leading-5 truncate"
+              title={mod.name}
+            >
               {mod.name}
             </h2>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span
-                className={`badge ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
-              >
-                {loaderStyle.label}
-              </span>
-              <span
-                className="text-xs font-mono text-[var(--text-secondary)] break-all"
-                title={mod.version}
-              >
+            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] min-w-0">
+              <span className="font-mono truncate" title={mod.version}>
                 {mod.version}
               </span>
+              <span aria-hidden="true" className="opacity-45">
+                ·
+              </span>
+              <span className="shrink-0">{loaderStyle.label}</span>
+              {activeView === "library" && (
+                <>
+                  <span aria-hidden="true" className="opacity-45">
+                    ·
+                  </span>
+                  <span className="tabular-nums shrink-0">{formatBytes(mod.fileSize)}</span>
+                </>
+              )}
             </div>
           </div>
         </div>
-        <Tooltip content="关闭详情" side="left">
-          <button
-            type="button"
-            aria-label="关闭模组详情"
-            onClick={() => setSelectedMod(null)}
-            className="btn-icon -mr-1 -mt-0.5"
-          >
-            <X />
-          </button>
-        </Tooltip>
-      </div>
 
-      {/* Scrollable Details */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5 text-xs">
-        {/* Preset Action Strip */}
-        {activeView === "preset" && currentDetail && enabledState !== null && (
-          <div className="well flex items-center justify-between gap-2 pl-3 pr-2 py-2">
-            <span className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  enabledState ? "bg-[var(--accent)]" : "bg-slate-400"
-                }`}
-                aria-hidden="true"
-              />
-              当前预设中{enabledState ? "已启用" : "已禁用"}
-            </span>
-            <div className="flex items-center gap-1">
+        <div className="flex items-center gap-2 shrink-0">
+          {showPresetFooter && (
+            <Tooltip content={enabledState ? "当前已启用 · 点击禁用" : "当前已禁用 · 点击启用"}>
               <button
                 type="button"
+                role="switch"
+                aria-checked={enabledState}
+                aria-label={`启用 ${mod.name}`}
                 onClick={() =>
                   void setModsEnabled(currentDetail.preset.id, [mod.hash], !enabledState)
                 }
-                className={`btn btn-sm ${enabledState ? "btn-secondary bg-[var(--bg-surface)]" : "btn-primary"}`}
-              >
-                {enabledState ? "禁用" : "启用"}
-              </button>
-              <Tooltip content="从当前预设移除（中央仓库文件保留）">
-                <button
-                  type="button"
-                  aria-label="从当前预设移除"
-                  onClick={() => void removeModsFromPreset(currentDetail.preset.id, [mod.hash])}
-                  className="btn-icon text-[var(--danger)] hover:bg-rose-500/12 hover:text-[var(--danger)]"
-                >
-                  <Trash2 className="!w-3.5 !h-3.5" />
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-        )}
-
-        {/* Description */}
-        <section className="space-y-2">
-          <h4 className="section-label">简介</h4>
-          <p
-            className={`leading-relaxed whitespace-pre-line break-words ${
-              mod.description ? "text-[var(--text-secondary)]" : "text-[var(--text-muted)]"
-            }`}
-          >
-            {mod.description || "该模组未提供简介。"}
-          </p>
-        </section>
-
-        {/* Links */}
-        {(mod.homepage || mod.sources) && (
-          <div className="flex items-center gap-2">
-            {mod.homepage && (
-              <Tooltip content={mod.homepage}>
-                <button
-                  type="button"
-                  onClick={() => void openUrlSafe(mod.homepage!)}
-                  className="btn btn-secondary flex-1 min-w-0"
-                >
-                  <Globe className="text-[var(--accent)]" />
-                  <span className="truncate">官网 / 主页</span>
-                  <ExternalLink className="!w-3 !h-3 opacity-60" />
-                </button>
-              </Tooltip>
-            )}
-            {mod.sources && (
-              <Tooltip content={mod.sources}>
-                <button
-                  type="button"
-                  onClick={() => void openUrlSafe(mod.sources!)}
-                  className="btn btn-secondary flex-1 min-w-0"
-                >
-                  <GitBranch className="text-[var(--info)]" />
-                  <span className="truncate">源码仓库</span>
-                  <ExternalLink className="!w-3 !h-3 opacity-60" />
-                </button>
-              </Tooltip>
-            )}
-          </div>
-        )}
-
-        {/* Basic Info Grid */}
-        <section className="space-y-2">
-          <h4 className="section-label">基础元数据</h4>
-          <div className="well divide-y divide-[var(--border-subtle)]">
-            <div className={metaRow}>
-              <span className={metaKey}>Mod ID</span>
-              <Tooltip content={copiedKey === "id" ? "已复制" : "点击复制 Mod ID"}>
-                <button
-                  type="button"
-                  onClick={() => copyText("id", mod.modId)}
-                  className="group/copy flex items-center gap-1.5 min-w-0 -mr-1 px-1 py-0.5 rounded-md font-mono text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                >
-                  <span className="truncate">{mod.modId}</span>
-                  {copiedKey === "id" ? (
-                    <Check className="w-3 h-3 shrink-0 text-[var(--accent)]" />
-                  ) : (
-                    <Copy className="w-3 h-3 shrink-0 opacity-50 group-hover/copy:opacity-90" />
-                  )}
-                </button>
-              </Tooltip>
-            </div>
-            <div className={metaRow}>
-              <span className={metaKey}>适配 MC 版本</span>
-              <span
-                className={`font-mono truncate ${
-                  mod.mcVersion ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+                className={`relative w-8 h-[18px] rounded-full border transition-colors shrink-0 ${
+                  enabledState
+                    ? "bg-[#059669] hover:bg-[#047857] dark:bg-[var(--accent)] dark:hover:bg-emerald-400 border-transparent"
+                    : "bg-slate-300/70 hover:bg-slate-300 dark:bg-slate-700/80 dark:hover:bg-slate-600 border-[var(--border-strong)]"
                 }`}
-                title={mod.mcVersion || undefined}
               >
-                {mod.mcVersion || "未声明"}
-              </span>
+                <span
+                  className={`absolute top-[1px] left-[1px] w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                    enabledState ? "translate-x-3.5" : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip content="关闭详情 (Esc)" side="left">
+            <button
+              type="button"
+              aria-label="关闭模组详情"
+              onClick={() => setSelectedMod(null)}
+              className="btn-icon -mr-1"
+            >
+              <X />
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+
+      {/* Scrollable Body — Task-First Order */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 space-y-4 text-xs">
+        {/* (1) Preset conflicts / missing deps OR Library preset usage */}
+        {activeView === "preset" && modIssues.length > 0 && (
+          <section className="space-y-1.5">
+            <div
+              className={`callout flex-col items-stretch gap-1.5 ${
+                hasErrorIssue ? "callout-danger" : "callout-warning"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <AlertTriangle
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    hasErrorIssue ? "text-[var(--danger)]" : "text-[var(--warning)]"
+                  }`}
+                />
+                当前预设提示（{modIssues.length}）
+              </div>
+              <ul className="space-y-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                {modIssues.map((iss, idx) => (
+                  <li key={idx} className="flex items-start gap-1.5">
+                    <span
+                      className={`mt-[5px] w-1.5 h-1.5 rounded-full shrink-0 ${
+                        iss.severity === "error" ? "bg-rose-500" : "bg-amber-500"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 break-words">{iss.message}</span>
+                  </li>
+                ))}
+              </ul>
             </div>
-            <div className={metaRow}>
-              <span className={metaKey}>作者</span>
-              <span
-                className="text-[var(--text-primary)] text-right truncate"
-                title={mod.authors.length > 0 ? mod.authors.join(", ") : undefined}
-              >
-                {mod.authors.length > 0 ? mod.authors.join(", ") : "未知"}
+          </section>
+        )}
+
+        {activeView === "library" && (
+          <section className="space-y-2">
+            <h4 className="section-label">
+              <Layers className="w-3 h-3" />
+              所属预设
+              <span className="tabular-nums font-medium normal-case tracking-normal opacity-80">
+                ({mod.presetNames.length})
               </span>
-            </div>
-            {mod.license && (
-              <div className={metaRow}>
-                <span className={metaKey}>开源协议</span>
-                <span className="text-[var(--text-primary)] text-right truncate" title={mod.license}>
-                  {mod.license}
-                </span>
+            </h4>
+            {mod.presetNames.length === 0 ? (
+              <p className="text-[var(--text-muted)]">当前未被任何预设引用</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {mod.presetNames.map((pname, idx) => (
+                  <span
+                    key={`${pname}-${idx}`}
+                    className="badge h-6 px-2 font-medium text-[11px] max-w-full"
+                    title={pname}
+                  >
+                    <span className="truncate">{pname}</span>
+                  </span>
+                ))}
               </div>
             )}
-            <div className={metaRow}>
-              <span className={metaKey}>文件名</span>
-              <span
-                className="font-mono text-[11px] text-[var(--text-primary)] text-right truncate"
-                title={mod.defaultFileName}
-              >
-                {mod.defaultFileName}
-              </span>
-            </div>
-            <div className={metaRow}>
-              <span className={metaKey}>文件大小</span>
-              <span className="tabular-nums text-[var(--text-primary)]">
-                {formatBytes(mod.fileSize)}
-              </span>
-            </div>
-            <div className={metaRow}>
-              <span className={metaKey}>入库时间</span>
-              <span className="tabular-nums text-[var(--text-secondary)]">
-                {formatDateTime(mod.importedAt)}
-              </span>
-            </div>
-            <div className={metaRow}>
-              <span className={metaKey}>SHA-256</span>
-              <Tooltip
-                content={copiedKey === "hash" ? "已复制" : `点击复制完整哈希\n${mod.hash}`}
-              >
-                <button
-                  type="button"
-                  onClick={() => copyText("hash", mod.hash)}
-                  className="group/copy flex items-center gap-1.5 -mr-1 px-1 py-0.5 rounded-md font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
-                >
-                  <span>{mod.hash.slice(0, 12)}…</span>
-                  {copiedKey === "hash" ? (
-                    <Check className="w-3 h-3 shrink-0 text-[var(--accent)]" />
-                  ) : (
-                    <Copy className="w-3 h-3 shrink-0 opacity-50 group-hover/copy:opacity-90" />
-                  )}
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-        </section>
+          </section>
+        )}
 
-        {/* Dependencies */}
-        {declaredDeps.length > 0 && (
+        {/* (2) Dependencies */}
+        {annotatedDeps.length > 0 && (
           <section className="space-y-2">
             <h4 className="section-label">
               依赖声明
               <span className="tabular-nums font-medium normal-case tracking-normal opacity-80">
-                ({declaredDeps.length})
+                ({annotatedDeps.length})
               </span>
             </h4>
             <div className="well divide-y divide-[var(--border-subtle)]">
-              {declaredDeps.map((dep, idx) => {
-                const depLower = dep.modId.toLowerCase();
-                const depTokens = normalizeDepTokens(dep.modId);
-                const isBuiltin = BUILTIN_DEPS.has(depLower);
-                const isSelfBundled =
-                  !isBuiltin && depTokens.some((t) => selfProvidedTokens.has(t));
-                const satisfied =
-                  activeView === "preset" &&
-                  !isBuiltin &&
-                  !isSelfBundled &&
-                  depTokens.some((t) => presetProvidedTokens.has(t));
-                const missing =
-                  activeView === "preset" &&
-                  dep.mandatory &&
-                  !isBuiltin &&
-                  !isSelfBundled &&
-                  !satisfied;
-
-                return (
+              {annotatedDeps.map(
+                ({ dep, isBuiltin, isSelfBundled, satisfied, missing }, idx) => (
                   <div
                     key={`${dep.modId}-${idx}`}
                     className="px-3 py-2 flex items-center justify-between gap-2"
@@ -470,106 +467,246 @@ export function ModDetailDrawer() {
                       </Tooltip>
                     ) : null}
                   </div>
-                );
-              })}
+                ),
+              )}
             </div>
           </section>
         )}
 
-        {/* Bundled / Embedded Libraries (Jar-in-Jar / provides) */}
-        {bundledProvides.length > 0 && (
-          <section className="space-y-2">
-            <h4 className="section-label">
-              内嵌模块 / Provides
-              <span className="tabular-nums font-medium normal-case tracking-normal opacity-80">
-                ({bundledProvides.length})
-              </span>
-            </h4>
-            <div className="flex flex-wrap gap-1.5">
-              {bundledProvides.map((p, idx) => (
-                <span
-                  key={`${p.modId}-${idx}`}
-                  className="badge badge-info font-mono font-medium text-[11px] max-w-full"
-                  title={p.modId}
-                >
-                  <span className="truncate">{p.modId}</span>
-                </span>
-              ))}
-            </div>
-          </section>
-        )}
+        {/* (3) Description, authors, external links */}
+        <section className="space-y-2.5">
+          <h4 className="section-label">简介</h4>
+          <p
+            className={`leading-relaxed whitespace-pre-line break-words ${
+              mod.description ? "text-[var(--text-secondary)]" : "text-[var(--text-muted)]"
+            }`}
+          >
+            {mod.description || "该模组未提供简介。"}
+          </p>
 
-        {/* Used by Presets */}
-        <section className="space-y-2">
-          <h4 className="section-label">
-            <Layers className="w-3 h-3" />
-            所属预设
-            <span className="tabular-nums font-medium normal-case tracking-normal opacity-80">
-              ({mod.presetNames.length})
-            </span>
-          </h4>
-          {mod.presetNames.length === 0 ? (
-            <p className="text-[var(--text-muted)]">当前未被任何预设引用</p>
-          ) : (
-            <div className="flex flex-wrap gap-1.5">
-              {mod.presetNames.map((pname, idx) => (
-                <span
-                  key={`${pname}-${idx}`}
-                  className="badge h-6 px-2 font-medium text-[11px] max-w-full"
-                  title={pname}
-                >
-                  <span className="truncate">{pname}</span>
-                </span>
-              ))}
+          {mod.authors.length > 0 && (
+            <p className="text-[11px] text-[var(--text-muted)]">
+              作者：
+              <span className="text-[var(--text-secondary)]">{mod.authors.join(", ")}</span>
+            </p>
+          )}
+
+          {(mod.homepage || mod.sources) && (
+            <div className="flex items-center gap-2 pt-0.5">
+              {mod.homepage && (
+                <Tooltip content={mod.homepage}>
+                  <button
+                    type="button"
+                    onClick={() => void openUrlSafe(mod.homepage!)}
+                    className="btn btn-secondary flex-1 min-w-0"
+                  >
+                    <Globe className="text-[var(--accent-text)]" />
+                    <span className="truncate">官网 / 主页</span>
+                    <ExternalLink className="!w-3 !h-3 opacity-60" />
+                  </button>
+                </Tooltip>
+              )}
+              {mod.sources && (
+                <Tooltip content={mod.sources}>
+                  <button
+                    type="button"
+                    onClick={() => void openUrlSafe(mod.sources!)}
+                    className="btn btn-secondary flex-1 min-w-0"
+                  >
+                    <GitBranch className="text-[var(--info)]" />
+                    <span className="truncate">源码仓库</span>
+                    <ExternalLink className="!w-3 !h-3 opacity-60" />
+                  </button>
+                </Tooltip>
+              )}
             </div>
           )}
         </section>
 
-        {/* Delete from Library when in library view */}
-        {activeView === "library" && (
-          <div className="pt-4 border-t border-[var(--border-subtle)]">
-            {confirmDeleteLib ? (
-              <div className="callout callout-danger flex-col items-stretch gap-2.5 animate-fade-in">
-                <p className="flex items-start gap-2 text-[11px] leading-relaxed text-[var(--text-primary)]">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-px text-[var(--danger)]" />
-                  {mod.presetCount > 0
-                    ? `确认彻底删除？该模组当前被 ${mod.presetCount} 个预设引用，删除后将从这些预设中一并移除。`
-                    : "确认从中央仓库永久删除该模组文件？此操作不可撤销。"}
-                </p>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteLib(false)}
-                    className="btn btn-ghost"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmDeleteLib(false);
-                      void deleteLibraryMods([mod.hash]);
-                    }}
-                    className="btn btn-danger flex-1"
-                  >
-                    <Trash2 />
-                    确认彻底删除
-                  </button>
+        {/* (4) Collapsible Technical Metadata */}
+        <details className="group rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 overflow-hidden">
+          <summary className="px-3 py-2 flex items-center justify-between gap-2 cursor-pointer select-none text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] list-none [&::-webkit-details-marker]:hidden">
+            <span>技术元数据与文件信息</span>
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] transition-transform group-open:rotate-180" />
+          </summary>
+
+          <div className="border-t border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] text-[11px]">
+            <div className={metaRow}>
+              <span className={metaKey}>Mod ID</span>
+              <Tooltip content={copiedKey === "id" ? "已复制" : "点击复制 Mod ID"}>
+                <button
+                  type="button"
+                  onClick={() => copyText("id", mod.modId)}
+                  className="group/copy flex items-center gap-1.5 min-w-0 -mr-1 px-1 py-0.5 rounded-[var(--radius-sm)] font-mono text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                >
+                  <span className="truncate">{mod.modId}</span>
+                  {copiedKey === "id" ? (
+                    <Check className="w-3 h-3 shrink-0 text-[var(--accent)]" />
+                  ) : (
+                    <Copy className="w-3 h-3 shrink-0 opacity-50 group-hover/copy:opacity-90" />
+                  )}
+                </button>
+              </Tooltip>
+            </div>
+            <div className={metaRow}>
+              <span className={metaKey}>适配 MC 版本</span>
+              <span
+                className={`font-mono truncate ${
+                  mod.mcVersion ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+                }`}
+                title={mod.mcVersion || undefined}
+              >
+                {mod.mcVersion || "未声明"}
+              </span>
+            </div>
+            {mod.license && (
+              <div className={metaRow}>
+                <span className={metaKey}>开源协议</span>
+                <span
+                  className="text-[var(--text-primary)] text-right truncate"
+                  title={mod.license}
+                >
+                  {mod.license}
+                </span>
+              </div>
+            )}
+            <div className={metaRow}>
+              <span className={metaKey}>文件名</span>
+              <span
+                className="font-mono text-[var(--text-primary)] text-right truncate"
+                title={mod.defaultFileName}
+              >
+                {mod.defaultFileName}
+              </span>
+            </div>
+            <div className={metaRow}>
+              <span className={metaKey}>文件大小</span>
+              <span className="tabular-nums text-[var(--text-primary)]">
+                {formatBytes(mod.fileSize)}
+              </span>
+            </div>
+            <div className={metaRow}>
+              <span className={metaKey}>入库时间</span>
+              <span className="tabular-nums text-[var(--text-secondary)]">
+                {formatDateTime(mod.importedAt)}
+              </span>
+            </div>
+            <div className={metaRow}>
+              <span className={metaKey}>SHA-256</span>
+              <Tooltip
+                content={copiedKey === "hash" ? "已复制" : `点击复制完整哈希\n${mod.hash}`}
+              >
+                <button
+                  type="button"
+                  onClick={() => copyText("hash", mod.hash)}
+                  className="group/copy flex items-center gap-1.5 -mr-1 px-1 py-0.5 rounded-[var(--radius-sm)] font-mono text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  <span>{mod.hash.slice(0, 12)}…</span>
+                  {copiedKey === "hash" ? (
+                    <Check className="w-3 h-3 shrink-0 text-[var(--accent)]" />
+                  ) : (
+                    <Copy className="w-3 h-3 shrink-0 opacity-50 group-hover/copy:opacity-90" />
+                  )}
+                </button>
+              </Tooltip>
+            </div>
+
+            {activeView === "preset" && mod.presetNames.length > 0 && (
+              <div className="px-3 py-2 space-y-1.5">
+                <span className={metaKey}>所属预设（{mod.presetNames.length}）</span>
+                <div className="flex flex-wrap gap-1">
+                  {mod.presetNames.map((pname, idx) => (
+                    <span
+                      key={`${pname}-${idx}`}
+                      className="badge font-medium max-w-full"
+                      title={pname}
+                    >
+                      <span className="truncate">{pname}</span>
+                    </span>
+                  ))}
                 </div>
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteLib(true)}
-                className="btn btn-danger-soft w-full"
-              >
-                <Trash2 />
-                从中央仓库彻底删除此文件
-              </button>
+            )}
+
+            {bundledProvides.length > 0 && (
+              <div className="px-3 py-2 space-y-1.5">
+                <span className={metaKey}>内嵌模块 / Provides（{bundledProvides.length}）</span>
+                <div className="flex flex-wrap gap-1">
+                  {bundledProvides.map((p, idx) => (
+                    <span
+                      key={`${p.modId}-${idx}`}
+                      className="badge badge-info font-mono font-medium max-w-full"
+                      title={p.modId}
+                    >
+                      <span className="truncate">{p.modId}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
             )}
           </div>
-        )}
+        </details>
       </div>
+
+      {/* (5) Bottom Danger Action */}
+      {showPresetFooter && (
+        <div className="shrink-0 px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          <Tooltip content="仅从当前预设移除，中央仓库文件保留">
+            <button
+              type="button"
+              onClick={() => void removeModsFromPreset(currentDetail.preset.id, [mod.hash])}
+              className="btn btn-danger-soft w-full"
+            >
+              <Trash2 />
+              从当前预设移除
+            </button>
+          </Tooltip>
+        </div>
+      )}
+
+      {showLibraryFooter && (
+        <div className="shrink-0 px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          {confirmDeleteLib ? (
+            <div className="callout callout-danger flex-col items-stretch gap-2 animate-fade-in">
+              <p className="flex items-start gap-2 text-[11px] leading-relaxed text-[var(--text-primary)]">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-px text-[var(--danger)]" />
+                {mod.presetCount > 0
+                  ? `确认彻底删除？该模组当前被 ${mod.presetCount} 个预设引用，删除后将从这些预设中一并移除。`
+                  : "确认从中央仓库永久删除该模组文件？此操作不可撤销。"}
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteLib(false)}
+                  className="btn btn-sm btn-ghost"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteLib(false);
+                    void deleteLibraryMods([mod.hash]);
+                  }}
+                  className="btn btn-sm btn-danger flex-1"
+                >
+                  <Trash2 />
+                  确认彻底删除
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteLib(true)}
+              className="btn btn-danger-soft w-full"
+            >
+              <Trash2 />
+              从中央仓库彻底删除
+            </button>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

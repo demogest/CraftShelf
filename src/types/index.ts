@@ -70,11 +70,17 @@ export interface PresetDetail {
   issues: PresetIssue[];
 }
 
+export type ThemePreference = "system" | "dark" | "light";
+
+export type ModListViewMode = "list" | "grid";
+
+export type SettingsTab = "appearance" | "launch" | "sync" | "downloads" | "storage" | "updates";
+
 export interface AppConfig {
   gameModsDir: string | null;
   activePresetId: string | null;
   disabledMode: "omit" | "rename_disabled" | string;
-  theme: "dark" | "light" | string;
+  theme: ThemePreference | string;
   dataDir: string;
   activeGameRootId: string | null;
   defaultJavaPath: string | null;

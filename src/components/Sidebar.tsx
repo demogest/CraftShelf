@@ -1,30 +1,32 @@
 import {
-  ArrowLeftRight,
-  CheckCircle2,
+  Check,
   Compass,
   Copy,
-  ExternalLink,
+  Edit3,
+  FolderOpen,
   FolderUp,
   Gamepad2,
-  Layers,
   Package,
   Plus,
   Radar,
   Share2,
+  Trash2,
+  X,
 } from "lucide-react";
-import type { ReactNode } from "react";
-import { api } from "../api/tauri";
+import { useState, type ReactNode } from "react";
 import { TOUR_ANCHORS } from "../config/onboarding";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetSummary } from "../types";
-import { getLoaderStyle } from "../utils/format";
 import { PlayerAvatar } from "./PlayerAvatar";
+import { ActionMenu } from "./ui/ActionMenu";
+import { openContextMenu } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 interface SidebarProps {
   onCreatePreset: () => void;
-  onExportPreset: (preset: PresetSummary) => void;
   onImportPresetClick: () => void;
+  onEditPreset: (preset: PresetSummary) => void;
+  onExportPreset: (preset: PresetSummary) => void;
 }
 
 interface NavItemProps {
@@ -32,264 +34,269 @@ interface NavItemProps {
   onClick: () => void;
   icon: ReactNode;
   label: string;
-  trailing?: ReactNode;
   dataTour?: string;
 }
 
-function NavItem({ active, onClick, icon, label, trailing, dataTour }: NavItemProps) {
+function NavItem({ active, onClick, icon, label, dataTour }: NavItemProps) {
   return (
     <button
       type="button"
       data-tour={dataTour}
       onClick={onClick}
       aria-current={active ? "page" : undefined}
-      className={`group/nav relative w-full flex items-center justify-between gap-2 h-9 pl-3 pr-2 rounded-xl text-xs font-medium transition-colors border ${
+      className={`relative w-full flex items-center gap-2.5 h-8 px-2.5 rounded-md text-[13px] font-medium transition-colors border ${
         active
-          ? "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+          ? "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-primary)]"
           : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       }`}
     >
       <span
         aria-hidden="true"
-        className={`absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-emerald-500 transition-opacity ${
+        className={`absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full bg-[var(--accent)] transition-opacity ${
           active ? "opacity-100" : "opacity-0"
         }`}
       />
-      <span className="flex items-center gap-2.5 min-w-0">
-        <span className="shrink-0 flex">{icon}</span>
-        <span className="truncate">{label}</span>
+      <span
+        className={`shrink-0 flex ${
+          active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+        }`}
+      >
+        {icon}
       </span>
-      {trailing}
+      <span className="truncate">{label}</span>
     </button>
   );
 }
 
-const countChip =
-  "shrink-0 min-w-[22px] h-5 px-1.5 inline-flex items-center justify-center rounded-md bg-[var(--bg-elevated)] text-[10px] font-medium tabular-nums text-[var(--text-muted)]";
-
 export function Sidebar({
   onCreatePreset,
-  onExportPreset,
   onImportPresetClick,
+  onEditPreset,
+  onExportPreset,
 }: SidebarProps) {
   const config = useAppStore((s) => s.config);
   const presets = useAppStore((s) => s.presets);
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
   const activeView = useAppStore((s) => s.activeView);
-  const libraryCount = useAppStore((s) => s.libraryMods.length);
-  const versionCount = useAppStore((s) => s.installedVersions.length);
-  const javaCount = useAppStore((s) => s.javaRuntimes.length);
   const accounts = useAppStore((s) => s.accounts);
   const avatarVersion = useAppStore((s) => s.avatarVersion);
   const openAccountModal = useAppStore((s) => s.openAccountModal);
   const selectPreset = useAppStore((s) => s.selectPreset);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const clonePreset = useAppStore((s) => s.clonePreset);
-  const pushToast = useAppStore((s) => s.pushToast);
+  const deletePreset = useAppStore((s) => s.deletePreset);
+  const [deletingPreset, setDeletingPreset] = useState<PresetSummary | null>(null);
 
   const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
 
-  const handleOpenGameDir = async () => {
-    if (!config?.gameModsDir) {
-      pushToast("info", "请先绑定游戏 mods 目录");
-      return;
-    }
-    try {
-      await api.openFolderInExplorer(config.gameModsDir);
-    } catch (e) {
-      pushToast("error", `打开目录失败: ${String(e)}`);
-    }
-  };
+  const accountStatusDot =
+    activeAccount?.accountType === "microsoft"
+      ? activeAccount.tokenStatus === "relogin_required"
+        ? "bg-amber-500"
+        : "bg-emerald-500"
+      : "bg-[var(--text-faint)]";
+
+  const accountStatusLabel =
+    activeAccount?.accountType === "microsoft"
+      ? activeAccount.tokenStatus === "relogin_required"
+        ? "微软正版 · 需重登"
+        : "微软正版"
+      : activeAccount
+        ? "离线模式"
+        : "未配置账号";
 
   return (
-    <aside className="w-60 xl:w-64 shrink-0 flex flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none">
-      {/* Primary Module Switcher */}
-      <nav aria-label="主导航" className="p-2.5 border-b border-[var(--border-subtle)] space-y-0.5">
+    <aside className="w-[184px] lg:w-[208px] shrink-0 flex flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none">
+      {/* Primary Global Navigation */}
+      <nav aria-label="主导航" className="p-2 border-b border-[var(--border-subtle)] space-y-0.5">
         <NavItem
           active={activeView === "discover"}
           onClick={() => setActiveView("discover")}
-          icon={<Compass className="w-4 h-4 text-emerald-500" />}
-          label="在线模组市场"
+          icon={<Compass className="w-4 h-4" />}
+          label="资源市场"
           dataTour={TOUR_ANCHORS.navDiscover}
-          trailing={
-            <span className="shrink-0 h-5 px-1.5 inline-flex items-center rounded-md bg-emerald-500/15 text-[10px] font-semibold text-[var(--accent-text)]">
-              下载
-            </span>
-          }
         />
         <NavItem
           active={activeView === "versions"}
           onClick={() => setActiveView("versions")}
-          icon={<Gamepad2 className="w-4 h-4 text-emerald-500" />}
-          label="游戏版本管理"
+          icon={<Gamepad2 className="w-4 h-4" />}
+          label="游戏版本"
           dataTour={TOUR_ANCHORS.navVersions}
-          trailing={<span className={countChip}>{versionCount}</span>}
+        />
+        <NavItem
+          active={activeView === "library"}
+          onClick={() => setActiveView("library")}
+          icon={<Package className="w-4 h-4" />}
+          label="模组库"
+          dataTour={TOUR_ANCHORS.navLibrary}
         />
         <NavItem
           active={activeView === "environment"}
           onClick={() => setActiveView("environment")}
-          icon={<Radar className="w-4 h-4 text-sky-500" />}
-          label="运行环境与目录"
+          icon={<Radar className="w-4 h-4" />}
+          label="运行环境"
           dataTour={TOUR_ANCHORS.navEnvironment}
-          trailing={<span className={countChip}>{javaCount} Java</span>}
         />
       </nav>
 
-      {/* Presets Section (Header + List wrapped for spotlight tour anchor) */}
+      {/* Presets Section */}
       <div data-tour={TOUR_ANCHORS.sidebarPresets} className="flex-1 min-h-0 flex flex-col">
-        {/* Presets Section Header */}
-        <div className="pl-4 pr-2.5 pt-3.5 pb-2 flex items-center justify-between">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
-          <Layers className="w-3.5 h-3.5" />
-          <span>模组预设</span>
-          <span className="tabular-nums font-medium text-[var(--text-faint)]">{presets.length}</span>
-        </div>
-        <Tooltip content="新建预设">
-          <button
-            type="button"
-            onClick={onCreatePreset}
-            aria-label="新建预设"
-            className="w-6 h-6 rounded-md flex items-center justify-center bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500 hover:text-white transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-          </button>
-        </Tooltip>
-      </div>
-
-      {/* Presets List */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-2.5 space-y-1 pb-3">
-        {presets.length === 0 ? (
-          <div className="mx-0.5 mt-1 px-3 py-5 rounded-xl border border-dashed border-[var(--border-strong)] text-center flex flex-col items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] grid place-items-center text-[var(--text-muted)]">
-              <Layers className="w-4 h-4" />
-            </div>
-            <div className="space-y-0.5">
-              <p className="text-xs font-medium text-[var(--text-primary)]">还没有任何模组预设</p>
-              <p className="text-[11px] text-[var(--text-muted)]">预设 = 一套可一键切换的模组组合</p>
-            </div>
-            <button type="button" onClick={onCreatePreset} className="btn btn-primary btn-sm">
-              <Plus />
-              创建第一个预设
-            </button>
+        <div className="pl-3 pr-2 pt-3 pb-1.5 flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
+            <span>预设</span>
+            {presets.length > 0 && (
+              <span className="tabular-nums font-normal text-[var(--text-faint)]">
+                {presets.length}
+              </span>
+            )}
           </div>
-        ) : (
-          presets.map((preset) => {
-            const isSelected = activeView === "preset" && selectedPresetId === preset.id;
-            const isActiveInGame = config?.activePresetId === preset.id;
-            const loaderStyle = getLoaderStyle(preset.loader);
+          <ActionMenu
+            trigger={<Plus className="w-3.5 h-3.5 stroke-[2.25]" />}
+            triggerLabel="新建或导入预设"
+            triggerTooltip="新建或导入预设"
+            triggerClassName="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            align="left"
+            widthClass="w-52"
+            items={[
+              {
+                id: "create-preset",
+                label: "新建空白预设",
+                icon: <Plus className="w-3.5 h-3.5" />,
+                onSelect: onCreatePreset,
+              },
+              {
+                id: "import-preset",
+                label: "导入分享包 (.mcpreset.zip)",
+                icon: <FolderUp className="w-3.5 h-3.5" />,
+                onSelect: onImportPresetClick,
+              },
+            ]}
+          />
+        </div>
 
-            return (
-              <div
-                key={preset.id}
-                role="button"
-                tabIndex={0}
-                aria-current={isSelected ? "page" : undefined}
-                onClick={() => void selectPreset(preset.id)}
-                onKeyDown={(e) => {
-                  // Ignore keys from the inner clone/export buttons so they activate normally.
-                  if (e.target !== e.currentTarget) return;
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void selectPreset(preset.id);
-                  }
-                }}
-                className={`group relative rounded-xl px-2.5 py-2 cursor-pointer transition-colors border ${
-                  isSelected
-                    ? "bg-[var(--bg-surface)] border-[var(--border-subtle)] shadow-[var(--shadow-sm)]"
-                    : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
-                }`}
-              >
-                {isSelected && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full"
-                    style={{ backgroundColor: preset.accentColor || "#10B981" }}
-                  />
-                )}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+        {/* Presets List */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-2 space-y-0.5 pb-2">
+          {presets.length === 0 ? (
+            <div className="mx-0.5 mt-1 px-2.5 py-4 rounded-lg border border-dashed border-[var(--border-strong)] text-center flex flex-col items-center gap-2">
+              <p className="text-xs font-medium text-[var(--text-secondary)]">暂无预设</p>
+              <button type="button" onClick={onCreatePreset} className="btn btn-secondary btn-sm">
+                <Plus />
+                新建预设
+              </button>
+            </div>
+          ) : (
+            presets.map((preset) => {
+              const isSelected = activeView === "preset" && selectedPresetId === preset.id;
+              const isActiveInGame = config?.activePresetId === preset.id;
+              const metaLine = preset.mcVersion
+                ? `${preset.mcVersion} · ${preset.enabledMods}/${preset.totalMods}`
+                : `${preset.enabledMods}/${preset.totalMods}`;
+
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-current={isSelected ? "page" : undefined}
+                  onClick={() => void selectPreset(preset.id)}
+                  onContextMenu={(e) => {
+                    openContextMenu(
+                      e,
+                      [
+                        {
+                          id: "preset-open",
+                          label: "查看预设",
+                          icon: <FolderOpen className="w-3.5 h-3.5" />,
+                          onSelect: () => void selectPreset(preset.id),
+                        },
+                        {
+                          id: "preset-edit",
+                          label: "编辑预设",
+                          icon: <Edit3 className="w-3.5 h-3.5" />,
+                          dividerBefore: true,
+                          onSelect: () => onEditPreset(preset),
+                        },
+                        {
+                          id: "preset-clone",
+                          label: "克隆预设",
+                          icon: <Copy className="w-3.5 h-3.5" />,
+                          onSelect: () => void clonePreset(preset.id, `${preset.name} (副本)`),
+                        },
+                        {
+                          id: "preset-export",
+                          label: "导出分享包",
+                          icon: <Share2 className="w-3.5 h-3.5" />,
+                          onSelect: () => onExportPreset(preset),
+                        },
+                        {
+                          id: "preset-delete",
+                          label: "删除预设",
+                          icon: <Trash2 className="w-3.5 h-3.5" />,
+                          dividerBefore: true,
+                          danger: true,
+                          onSelect: () => setDeletingPreset(preset),
+                        },
+                      ],
+                      `预设「${preset.name}」操作`,
+                    );
+                  }}
+                  className={`relative w-full text-left rounded-md px-2.5 py-1.5 transition-colors border ${
+                    isSelected
+                      ? "bg-[var(--bg-surface)] border-[var(--border-subtle)]"
+                      : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  {isSelected && (
                     <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-black/10 dark:ring-white/10"
+                      aria-hidden="true"
+                      className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full"
                       style={{ backgroundColor: preset.accentColor || "#10B981" }}
                     />
-                    <span
-                      className={`text-[13px] truncate ${
-                        isSelected
-                          ? "font-semibold text-[var(--text-primary)]"
-                          : "font-medium text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {preset.name}
-                    </span>
-                  </div>
-                  {isActiveInGame && (
-                    <Tooltip content="当前已应用到游戏目录">
-                      <span className="shrink-0 flex items-center gap-0.5 h-[18px] text-[10px] font-semibold px-1.5 rounded-full bg-emerald-500/15 text-[var(--accent-text)]">
-                        <CheckCircle2 className="w-3 h-3" />
-                        生效
-                      </span>
-                    </Tooltip>
                   )}
-                </div>
-
-                <div className="mt-1 flex items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)] pl-[18px] min-h-[22px]">
-                  <div className="flex items-center gap-1.5 min-w-0 truncate">
-                    {preset.mcVersion && (
-                      <span className="font-mono text-[10px] leading-4 px-1.5 rounded bg-[var(--bg-elevated)] text-[var(--text-secondary)] shrink-0">
-                        {preset.mcVersion}
+                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: preset.accentColor || "#10B981" }}
+                        aria-hidden="true"
+                      />
+                      <span
+                        className={`text-[13px] leading-4 truncate ${
+                          isSelected
+                            ? "font-semibold text-[var(--text-primary)]"
+                            : "font-medium text-[var(--text-primary)]"
+                        }`}
+                        title={preset.name}
+                      >
+                        {preset.name}
                       </span>
-                    )}
-                    <span className={`${loaderStyle.text} truncate`}>{loaderStyle.label}</span>
-                  </div>
-                  <div className="relative shrink-0 flex items-center justify-end">
-                    <span
-                      className="tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
-                      aria-label={`已启用 ${preset.enabledMods} / 共 ${preset.totalMods} 个模组`}
-                    >
-                      <span className="text-[var(--text-secondary)]">{preset.enabledMods}</span>
-                      <span className="opacity-60">/{preset.totalMods}</span>
-                    </span>
-                    <div
-                      className="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-opacity bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-0.5 shadow-[var(--shadow-sm)]"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <Tooltip content="克隆预设">
-                        <button
-                          type="button"
-                          aria-label={`克隆预设 ${preset.name}`}
-                          onClick={() => void clonePreset(preset.id, `${preset.name} (副本)`)}
-                          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-                        >
-                          <Copy className="w-3 h-3" />
-                        </button>
-                      </Tooltip>
-                      <Tooltip content="导出分享此预设">
-                        <button
-                          type="button"
-                          aria-label={`导出预设 ${preset.name}`}
-                          onClick={() => onExportPreset(preset)}
-                          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
-                        >
-                          <Share2 className="w-3 h-3" />
-                        </button>
-                      </Tooltip>
                     </div>
+                    {isActiveInGame && (
+                      <Tooltip content="当前已应用到游戏目录" side="right">
+                        <span
+                          className="shrink-0 inline-flex text-emerald-500"
+                          aria-label="当前已应用到游戏目录"
+                        >
+                          <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                        </span>
+                      </Tooltip>
+                    )}
                   </div>
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
+                  <div className="mt-0.5 text-[11px] leading-4 text-[var(--text-muted)] tabular-nums truncate pl-3.5">
+                    {metaLine}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
       </div>
 
-      {/* Bottom Actions */}
-      <div className="p-2.5 border-t border-[var(--border-subtle)] space-y-2">
-        {/* Current Account Card */}
+      {/* Bottom: Compact 48px Account Row */}
+      <div className="h-12 shrink-0 px-2 border-t border-[var(--border-subtle)] flex items-center">
         <Tooltip
           content={
             activeAccount
-              ? `当前账号：${activeAccount.username}\n点击切换或管理启动账号`
+              ? `${activeAccount.username}（${accountStatusLabel}）\n点击切换或管理启动账号`
               : "点击管理或新建启动账号"
           }
           side="right"
@@ -297,9 +304,9 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => openAccountModal()}
-            className="w-full p-2 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] transition-colors flex items-center justify-between gap-2 text-left"
+            className="w-full h-9 px-2 rounded-md hover:bg-[var(--bg-hover)] transition-colors flex items-center justify-between gap-2 text-left min-w-0"
           >
-            <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
               <PlayerAvatar
                 uuid={activeAccount?.uuid ?? ""}
                 username={activeAccount?.username ?? "Player"}
@@ -308,72 +315,70 @@ export function Sidebar({
                 size="sm"
                 cacheKey={avatarVersion}
               />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                  {activeAccount?.username ?? "未配置账号"}
-                </div>
-                <div className="flex items-center gap-1 text-[10px]">
-                  <span
-                    className={
-                      activeAccount?.accountType === "microsoft"
-                        ? activeAccount.tokenStatus === "relogin_required"
-                          ? "text-amber-600 dark:text-amber-300 font-medium"
-                          : "text-[var(--accent-text)] font-medium"
-                        : "text-[var(--text-muted)]"
-                    }
-                  >
-                    {activeAccount?.accountType === "microsoft"
-                      ? activeAccount.tokenStatus === "relogin_required"
-                        ? "微软正版 · 需重登"
-                        : "微软正版"
-                      : "离线模式"}
-                  </span>
-                </div>
-              </div>
+              <span className="text-xs font-medium text-[var(--text-primary)] truncate">
+                {activeAccount?.username ?? "未配置账号"}
+              </span>
             </div>
-            <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${accountStatusDot}`}
+              aria-hidden="true"
+            />
           </button>
         </Tooltip>
-
-        <NavItem
-          active={activeView === "library"}
-          onClick={() => setActiveView("library")}
-          icon={<Package className="w-4 h-4 text-violet-600 dark:text-violet-400" />}
-          label="中央模组库"
-          dataTour={TOUR_ANCHORS.navLibrary}
-          trailing={<span className={countChip}>{libraryCount}</span>}
-        />
-
-        <div className="grid grid-cols-2 gap-1.5">
-          <Tooltip content="选择 .mcpreset.zip 分享包导入为新预设">
-            <button
-              type="button"
-              onClick={onImportPresetClick}
-              className="btn btn-secondary bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] px-2"
-            >
-              <FolderUp className="text-sky-500" />
-              导入分享包
-            </button>
-          </Tooltip>
-
-          <Tooltip
-            content={
-              config?.gameModsDir
-                ? `在资源管理器中打开\n${config.gameModsDir}`
-                : "在资源管理器中打开游戏 mods 目录"
-            }
-          >
-            <button
-              type="button"
-              onClick={() => void handleOpenGameDir()}
-              className="btn btn-secondary bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] px-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            >
-              <ExternalLink />
-              打开目录
-            </button>
-          </Tooltip>
-        </div>
       </div>
+
+      {deletingPreset && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sidebar-delete-preset-title"
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDeletingPreset(null);
+          }}
+        >
+          <div className="modal-panel max-w-sm">
+            <div className="modal-header">
+              <div className="min-w-0">
+                <h2 id="sidebar-delete-preset-title" className="modal-title">
+                  删除预设「{deletingPreset.name}」？
+                </h2>
+                <p className="modal-subtitle">仅删除预设清单，中央模组库中的文件会保留。</p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setDeletingPreset(null)}
+                className="modal-close"
+              >
+                <X />
+              </button>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setDeletingPreset(null)}
+                className="btn btn-ghost"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = deletingPreset.id;
+                  setDeletingPreset(null);
+                  void deletePreset(id);
+                }}
+                className="btn btn-danger"
+              >
+                <Trash2 />
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

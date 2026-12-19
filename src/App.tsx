@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ArrowRight, Box, Compass, FolderUp, Gamepad2, Loader2, Plus, Sparkles, Wand2 } from "lucide-react";
+import { Box, Compass, FolderUp, Gamepad2, Loader2, Plus, Wand2 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api/tauri";
@@ -29,6 +29,7 @@ import { SwitchConfirmModal } from "./components/modals/SwitchConfirmModal";
 import { UpdateModsModal } from "./components/modals/UpdateModsModal";
 import { FeatureTour } from "./components/onboarding/FeatureTour";
 import { SetupWizardModal } from "./components/onboarding/SetupWizardModal";
+import { GlobalContextMenu } from "./components/ui/ContextMenu";
 import { useAppStore } from "./store/useAppStore";
 import type { GameLogEvent, PresetSummary } from "./types";
 
@@ -63,6 +64,9 @@ export default function App() {
   const showAppUpdateModal = useAppStore((s) => s.showAppUpdateModal);
   const closeAppUpdateModal = useAppStore((s) => s.closeAppUpdateModal);
   const setAppUpdateProgress = useAppStore((s) => s.setAppUpdateProgress);
+  const settingsTab = useAppStore((s) => s.settingsTab);
+  const openSettings = useAppStore((s) => s.openSettings);
+  const closeSettings = useAppStore((s) => s.closeSettings);
 
   const [dragging, setDragging] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -70,7 +74,6 @@ export default function App() {
   const [exportingPreset, setExportingPreset] = useState<PresetSummary | null>(null);
   const [showSwitchModal, setShowSwitchModal] = useState(false);
   const [showAddFromLib, setShowAddFromLib] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showMissingDepsModal, setShowMissingDepsModal] = useState(false);
 
@@ -228,23 +231,24 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
-      <TitleBar onOpenSettings={() => setShowSettings(true)} />
+      <TitleBar />
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <Sidebar
           onCreatePreset={() => setShowCreateModal(true)}
-          onExportPreset={(preset) => setExportingPreset(preset)}
           onImportPresetClick={() => void handleImportPresetClick()}
+          onEditPreset={(preset) => setEditingPreset(preset)}
+          onExportPreset={(preset) => setExportingPreset(preset)}
         />
 
         {/* Main Stage */}
-        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 relative overflow-hidden">
           {!initialized ? (
             <div
               role="status"
               className="flex-1 flex flex-col items-center justify-center gap-3 text-xs text-[var(--text-muted)] animate-fade-in"
             >
-              <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/25">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center">
                 <Box className="w-5 h-5 text-white" />
               </div>
               <span className="flex items-center gap-1.5">
@@ -269,113 +273,90 @@ export default function App() {
                 onOpenSwitchModal={() => setShowSwitchModal(true)}
                 onOpenExportModal={() => setExportingPreset(currentDetail.preset)}
                 onOpenAddFromLibrary={() => setShowAddFromLib(true)}
-                onOpenSettings={() => setShowSettings(true)}
+                onOpenSettings={() => openSettings("sync")}
                 onOpenUpdateModal={() => setShowUpdateModal(true)}
                 onOpenMissingDepsModal={() => setShowMissingDepsModal(true)}
               />
-              <ModList key={currentDetail.preset.id} detail={currentDetail} />
+              <ModList
+                detail={currentDetail}
+                onOpenAddFromLibrary={() => setShowAddFromLib(true)}
+              />
             </>
           ) : (
-            /* Welcome Onboarding View */
+            /* Simplified Welcome Empty State */
             <div className="flex-1 min-h-0 overflow-y-auto flex p-8">
-              <div className="m-auto max-w-2xl w-full text-center animate-fade-in">
-                <div className="relative w-16 h-16 mx-auto">
-                  <div className="absolute inset-0 rounded-3xl bg-emerald-500/30 blur-xl" aria-hidden="true" />
-                  <div className="relative w-16 h-16 rounded-3xl bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center shadow-xl shadow-emerald-500/25 ring-1 ring-inset ring-white/20">
-                    <Box className="w-8 h-8 text-white" />
-                  </div>
+              <div className="m-auto max-w-md w-full text-center animate-fade-in space-y-5">
+                <div className="w-12 h-12 mx-auto rounded-xl bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center">
+                  <Box className="w-6 h-6 text-white" />
                 </div>
-                <div className="mt-6 space-y-2">
-                  <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
+                <div className="space-y-1.5">
+                  <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
                     欢迎使用 CraftShelf
                   </h1>
-                  <p className="max-w-md mx-auto text-sm text-[var(--text-secondary)] leading-relaxed">
-                    极速、安全的 Minecraft 本地 Mod 管理器。按整合包构建多套预设，一键无损切换游戏目录，并可打包分享完整预设给好友。
+                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                    创建或导入一套模组预设，按版本与加载器有序管理本地 Minecraft 模组。
                   </p>
-                  <div className="pt-2 flex items-center justify-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => startSetupWizard()}
-                      className="btn btn-primary"
-                    >
-                      <Wand2 />
-                      进入全套配置向导
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => startFeatureTour()}
-                      className="btn btn-secondary"
-                    >
-                      <Compass className="text-[var(--accent)]" />
-                      30 秒功能导览
-                    </button>
-                  </div>
                 </div>
 
-                <div className="mt-8 grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {[
-                    {
-                      step: 1,
-                      title: "管理游戏版本",
-                      desc: "自动识别已有版本，或安装 Forge / Fabric / OptiFine",
-                      icon: <Gamepad2 className="w-4.5 h-4.5" />,
-                      tile: "bg-emerald-500/12 text-emerald-500",
-                      onClick: () => setActiveView("versions"),
-                    },
-                    {
-                      step: 2,
-                      title: "新建空白预设",
-                      desc: "按游戏版本与加载器自由搭配模组",
-                      icon: <Plus className="w-4.5 h-4.5" />,
-                      tile: "bg-sky-500/12 text-sky-500",
-                      onClick: () => setShowCreateModal(true),
-                    },
-                    {
-                      step: 3,
-                      title: "导入分享包",
-                      desc: "选择或直接拖入 .mcpreset.zip 还原",
-                      icon: <FolderUp className="w-4.5 h-4.5" />,
-                      tile: "bg-violet-500/12 text-violet-500",
-                      onClick: () => void handleImportPresetClick(),
-                    },
-                  ].map((card) => (
-                    <button
-                      key={card.step}
-                      type="button"
-                      onClick={card.onClick}
-                      className="group card card-interactive p-4 text-left flex flex-col gap-3 hover:-translate-y-0.5"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className={`w-9 h-9 rounded-xl grid place-items-center ${card.tile}`}>
-                          {card.icon}
-                        </span>
-                        <span className="text-[10px] font-semibold tabular-nums text-[var(--text-faint)]">
-                          STEP {card.step}
-                        </span>
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-1 text-[13px] font-semibold text-[var(--text-primary)]">
-                          {card.title}
-                          <ArrowRight className="w-3.5 h-3.5 text-[var(--text-faint)] opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all" />
-                        </div>
-                        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">{card.desc}</p>
-                      </div>
-                    </button>
-                  ))}
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateModal(true)}
+                    className="btn btn-primary"
+                  >
+                    <Plus />
+                    新建空白预设
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleImportPresetClick()}
+                    className="btn btn-secondary"
+                  >
+                    <FolderUp />
+                    导入分享包
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startSetupWizard()}
+                    className="btn btn-secondary"
+                  >
+                    <Wand2 />
+                    配置向导
+                  </button>
                 </div>
 
-                <div className="mt-6 inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] bg-[var(--bg-surface)] px-3 py-1.5 rounded-full border border-[var(--border-subtle)]">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
-                  提示：随时可以将 <code className="text-[var(--text-secondary)]">.jar</code> 或{" "}
-                  <code className="text-[var(--text-secondary)]">.mcpreset.zip</code> 直接拖入窗口导入
+                <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[var(--text-muted)]">
+                  <button
+                    type="button"
+                    onClick={() => setActiveView("versions")}
+                    className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors"
+                  >
+                    <Gamepad2 className="w-3.5 h-3.5" />
+                    管理游戏版本
+                  </button>
+                  <span aria-hidden="true" className="opacity-40">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => startFeatureTour()}
+                    className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    30 秒功能导览
+                  </button>
                 </div>
+
+                <p className="text-[11px] text-[var(--text-faint)]">
+                  支持随时将 <code className="text-[var(--text-muted)]">.jar</code> 或{" "}
+                  <code className="text-[var(--text-muted)]">.mcpreset.zip</code> 拖入窗口导入
+                </p>
               </div>
             </div>
           )}
           <GameConsoleDrawer />
+          <ModDetailDrawer />
         </main>
-
-        <ModDetailDrawer />
       </div>
 
       {/* Overlays & Modals */}
@@ -433,7 +414,9 @@ export default function App() {
         />
       )}
 
-      {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+      {settingsTab !== null && (
+        <SettingsModal initialTab={settingsTab} onClose={closeSettings} />
+      )}
 
       {showUpdateModal && currentDetail && (
         <UpdateModsModal
@@ -476,10 +459,15 @@ export default function App() {
           onClose={closeAppUpdateModal}
           onOpenSettings={() => {
             closeAppUpdateModal();
-            setShowSettings(true);
+            openSettings("updates");
           }}
         />
       )}
+
+      <GlobalContextMenu
+        onCreatePreset={() => setShowCreateModal(true)}
+        onImportPresetClick={() => void handleImportPresetClick()}
+      />
 
       <FeatureTour />
 

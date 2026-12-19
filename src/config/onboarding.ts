@@ -1,5 +1,5 @@
 export const TOUR_ANCHORS = {
-  titlebarDir: "titlebar-dir",
+  titlebarSettings: "titlebar-settings",
   titlebarHelp: "titlebar-help",
   navDiscover: "nav-discover",
   navVersions: "nav-versions",
@@ -30,70 +30,43 @@ export const FEATURE_TOUR_STEPS: readonly FeatureTourStepDef[] = [
     id: "welcome",
     title: "欢迎使用 CraftShelf",
     description:
-      "首次使用可先花 30 秒快速认识界面各功能区，或直接进入全套配置向导完成 Java、游戏目录与首个预设初始化。",
+      "花 30 秒快速认识界面核心功能区，或直接进入配置向导完成 Java、游戏目录与首个预设初始化。",
     showWizardCta: true,
     nextBtnText: "开始功能导览 →",
   },
   {
-    id: "titlebar-dir",
-    anchor: TOUR_ANCHORS.titlebarDir,
-    title: "目标游戏 mods 目录",
+    id: "sidebar-presets",
+    anchor: TOUR_ANCHORS.sidebarPresets,
+    title: "多套模组预设",
     description:
-      "这里始终显示当前绑定的游戏 mods 目录。点击即可快速切换目录、一键扫描接管现有模组，或迁移本地数据仓库位置。",
-    side: "bottom",
+      "点击预设可预览和编辑模组清单；在预设页点击「同步」或「启动游戏」才会应用到游戏 mods 目录。随时可将 .jar 或 .mcpreset.zip 拖入窗口导入。",
+    side: "right",
     align: "center",
   },
   {
     id: "nav-discover",
     anchor: TOUR_ANCHORS.navDiscover,
-    title: "在线模组市场",
+    title: "资源市场",
     description:
-      "聚合 Modrinth 与 CurseForge 资源，支持热门模组中文联想搜索、按 MC 版本自动筛选，并可一键解析补全全部必需前置依赖。",
+      "聚合 Modrinth 与 CurseForge 资源，支持中文联想搜索、按 MC 版本筛选，并可一键补全必需前置依赖。",
     side: "right",
     align: "start",
-  },
-  {
-    id: "nav-versions",
-    anchor: TOUR_ANCHORS.navVersions,
-    title: "游戏版本管理",
-    description:
-      "自动识别本机已安装版本，支持在线安装 MC 及 Fabric / NeoForge / Forge / Quilt / OptiFine，关联预设后可直接一键启动游戏。",
-    side: "right",
-    align: "start",
-  },
-  {
-    id: "nav-environment",
-    anchor: TOUR_ANCHORS.navEnvironment,
-    title: "运行环境与目录",
-    description:
-      "自动扫描本机 Java 与 PCL2 / HMCL / 官方启动器目录；缺少 Java 时支持一键安装绿色版 Temurin，也可切换 BMCLAPI 国内加速镜像。",
-    side: "right",
-    align: "start",
-  },
-  {
-    id: "sidebar-presets",
-    anchor: TOUR_ANCHORS.sidebarPresets,
-    title: "多套模组预设与拖拽导入",
-    description:
-      "按整合包构建多套独立预设，点击即可无损秒切游戏目录。随时将 .jar 或 .mcpreset.zip 分享包直接拖入窗口完成导入。",
-    side: "right",
-    align: "center",
   },
   {
     id: "nav-library",
     anchor: TOUR_ANCHORS.navLibrary,
-    title: "中央去重模组库",
+    title: "模组库",
     description:
-      "所有入库模组按 SHA-256 去重存储，多套预设共享同一模组不占双倍硬盘空间，支持一键清理未引用孤儿文件。",
+      "所有模组按 SHA-256 去重存储，多套预设共享文件不占双倍空间；清理未引用文件前会先预览清单与释放空间。",
     side: "right",
-    align: "end",
+    align: "start",
   },
   {
-    id: "titlebar-help",
-    anchor: TOUR_ANCHORS.titlebarHelp,
-    title: "导览完成，随时可重看",
+    id: "titlebar-settings",
+    anchor: TOUR_ANCHORS.titlebarSettings,
+    title: "设置与帮助入口",
     description:
-      "之后随时点击右上角「?」按钮，都可重新打开功能导览，或启动全套配置向导。",
+      "点击右上角「⚙」可配置外观主题、目标游戏 mods 目录与下载镜像；随时可点旁边的「?」重看导览或运行配置向导。",
     side: "bottom",
     align: "end",
     showWizardCta: true,

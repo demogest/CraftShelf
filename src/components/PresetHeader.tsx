@@ -2,26 +2,29 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Compass,
+  Copy,
   Edit3,
   FolderOpen,
-  FolderPlus,
   Gamepad2,
-  Library,
   Loader2,
+  MoreHorizontal,
   Play,
   RefreshCw,
   Share2,
+  SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api/tauri";
+import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, PresetDetail } from "../types";
 import { formatBytes, getLoaderStyle, normalizePathForCompare } from "../utils/format";
+import { PageHeader } from "./layout/PageHeader";
+import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 interface PresetHeaderProps {
@@ -29,7 +32,7 @@ interface PresetHeaderProps {
   onEditPreset: () => void;
   onOpenSwitchModal: () => void;
   onOpenExportModal: () => void;
-  onOpenAddFromLibrary: () => void;
+  onOpenAddFromLibrary?: () => void;
   onOpenSettings: () => void;
   onOpenUpdateModal: () => void;
   onOpenMissingDepsModal: () => void;
@@ -40,7 +43,6 @@ export function PresetHeader({
   onEditPreset,
   onOpenSwitchModal,
   onOpenExportModal,
-  onOpenAddFromLibrary,
   onOpenSettings,
   onOpenUpdateModal,
   onOpenMissingDepsModal,
@@ -48,15 +50,20 @@ export function PresetHeader({
   const { preset, issues } = detail;
   const config = useAppStore((s) => s.config);
   const syncPreview = useAppStore((s) => s.syncPreview);
-  const importJars = useAppStore((s) => s.importJars);
   const deletePreset = useAppStore((s) => s.deletePreset);
+  const clonePreset = useAppStore((s) => s.clonePreset);
   const refreshSyncStatus = useAppStore((s) => s.refreshSyncStatus);
-  const setActiveView = useAppStore((s) => s.setActiveView);
   const pushToast = useAppStore((s) => s.pushToast);
   const installedVersions = useAppStore((s) => s.installedVersions);
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
   const runningGames = useAppStore((s) => s.runningGames);
+  const setShowConsole = useAppStore((s) => s.setShowConsole);
+
+  const [issuesExpanded, setIssuesExpanded] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEscapeKey(() => setConfirmDelete(false), !confirmDelete);
 
   const isVersionCompatible = (v: InstalledVersion) => {
     if (preset.mcVersion && v.mcVersion.toLowerCase() !== preset.mcVersion.toLowerCase()) {
@@ -83,6 +90,7 @@ export function PresetHeader({
       (v) => v.id.toLowerCase() === preset.name.toLowerCase() && isVersionCompatible(v),
     ) ??
     null;
+
   const isMatchedLaunching = matchedVersion != null && launchingVersionId === matchedVersion.id;
   const isMatchedRunning =
     matchedVersion != null &&
@@ -92,9 +100,6 @@ export function PresetHeader({
         normalizePathForCompare(g.rootPath) === normalizePathForCompare(matchedVersion.rootPath),
     );
 
-  const [issuesExpanded, setIssuesExpanded] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-
   const loaderStyle = getLoaderStyle(preset.loader);
   const isActive = config?.activePresetId === preset.id;
   const matchedSyncPreview = syncPreview?.presetId === preset.id ? syncPreview : null;
@@ -103,347 +108,347 @@ export function PresetHeader({
   const errorCount = issues.filter((i) => i.severity === "error").length;
   const hasMissingDeps = issues.some((i) => i.kind === "missing_dependency");
 
-  const handlePickJars = async () => {
-    const paths = await api.pickJarFiles();
-    if (paths.length > 0) {
-      await importJars(paths, preset.id);
+  const overflowItems: ActionMenuItem[] = [
+    {
+      id: "check-updates",
+      label: "检查模组更新",
+      icon: <ArrowUpCircle className="w-3.5 h-3.5" />,
+      disabled: preset.totalMods === 0,
+      onSelect: onOpenUpdateModal,
+    },
+    ...(hasGameDir
+      ? [
+          {
+            id: "open-dir",
+            label: "打开同步目录",
+            icon: <FolderOpen className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              void api
+                .openFolderInExplorer(config!.gameModsDir!)
+                .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`));
+            },
+          },
+        ]
+      : []),
+    {
+      id: "change-dir",
+      label: "更改同步目录",
+      icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
+      onSelect: onOpenSettings,
+    },
+    {
+      id: "edit-preset",
+      label: "编辑预设",
+      icon: <Edit3 className="w-3.5 h-3.5" />,
+      dividerBefore: true,
+      onSelect: onEditPreset,
+    },
+    {
+      id: "clone-preset",
+      label: "克隆预设",
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void clonePreset(preset.id, `${preset.name} 副本`);
+      },
+    },
+    {
+      id: "export-preset",
+      label: "导出分享包",
+      icon: <Share2 className="w-3.5 h-3.5" />,
+      onSelect: onOpenExportModal,
+    },
+    {
+      id: "delete-preset",
+      label: "删除预设",
+      icon: <Trash2 className="w-3.5 h-3.5" />,
+      dividerBefore: true,
+      danger: true,
+      onSelect: () => setConfirmDelete(true),
+    },
+  ];
+
+  const renderPrimaryActions = () => {
+    if (!hasGameDir && !matchedVersion) {
+      return (
+        <Tooltip content="尚未绑定游戏 mods 目录，点击前往设置">
+          <button type="button" onClick={onOpenSettings} className="btn btn-primary">
+            <FolderOpen />
+            绑定目录
+          </button>
+        </Tooltip>
+      );
     }
-  };
 
-  return (
-    <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3.5 space-y-3">
-      {/* Row 1: Preset Title & Primary Sync / Launch Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className="w-3 h-3 rounded-full shrink-0 ring-2 ring-[var(--bg-surface)] shadow-[0_0_0_3px_var(--border-subtle)]"
-              style={{ backgroundColor: preset.accentColor || "#10B981" }}
-              aria-hidden="true"
-            />
-            <h1
-              className="text-lg font-bold tracking-tight leading-7 text-[var(--text-primary)] truncate min-w-0"
-              title={preset.name}
-            >
-              {preset.name}
-            </h1>
-            {preset.mcVersion && (
-              <span className="badge font-mono shrink-0">MC {preset.mcVersion}</span>
-            )}
-            <span
-              className={`badge shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
-            >
-              {loaderStyle.label}
-            </span>
-          </div>
-          <div className="flex items-center gap-x-2 gap-y-0.5 pl-5 text-xs text-[var(--text-muted)] min-w-0">
-            <span className="tabular-nums shrink-0">
-              <span className="font-semibold text-[var(--text-secondary)]">{preset.enabledMods}</span>
-              {" / "}
-              {preset.totalMods} 启用
-            </span>
-            <span aria-hidden="true" className="opacity-50">
-              ·
-            </span>
-            <span className="tabular-nums shrink-0">{formatBytes(preset.totalSize)}</span>
-            {preset.description && (
-              <>
-                <span aria-hidden="true" className="opacity-50">
-                  ·
-                </span>
-                <span
-                  className="min-w-0 flex-1 truncate text-[var(--text-secondary)]"
-                  title={preset.description}
-                >
-                  {preset.description}
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          {!hasGameDir ? (
-            <Tooltip content="尚未绑定游戏 mods 目录，点击前往设置">
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                className="btn btn-lg bg-amber-500 hover:bg-amber-400 text-white font-semibold shadow-sm"
-              >
-                <FolderOpen />
-                绑定目录以应用预设
-              </button>
-            </Tooltip>
-          ) : isInSync ? (
-            <div
-              role="status"
-              className="h-9 flex items-center gap-1.5 pl-3.5 pr-1.5 rounded-xl text-xs font-semibold bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>已同步至游戏目录</span>
-              <Tooltip content="重新检测目录状态">
-                <button
-                  type="button"
-                  aria-label="重新检测目录状态"
-                  onClick={() => void refreshSyncStatus(preset.id)}
-                  className="btn-icon btn-icon-sm ml-0.5 text-current hover:bg-[var(--accent-soft-hover)] hover:text-current"
-                >
-                  <RefreshCw />
-                </button>
-              </Tooltip>
-            </div>
-          ) : (
-            <Tooltip
-              content={
-                isActive
-                  ? "游戏目录与预设内容不一致，点击预览并同步变更"
-                  : "将游戏 mods 目录切换为此预设的内容"
-              }
-            >
-              <button type="button" onClick={onOpenSwitchModal} className="btn btn-lg btn-primary">
-                <Play className="fill-current" />
-                {isActive ? "同步变更到游戏目录" : "切换到此预设"}
-                {matchedSyncPreview && !matchedSyncPreview.isInSync && (
-                  <span
-                    className="ml-0.5 px-1.5 py-0.5 rounded-full bg-black/20 text-[10px] leading-none tabular-nums"
-                    aria-label={`新增 ${matchedSyncPreview.toAdd.length} 个，移除 ${matchedSyncPreview.toRemove.length} 个`}
-                  >
-                    +{matchedSyncPreview.toAdd.length} / -{matchedSyncPreview.toRemove.length}
-                  </span>
-                )}
-              </button>
-            </Tooltip>
-          )}
-
-          {matchedVersion && (
-            <Tooltip
-              content={
-                isMatchedRunning
-                  ? `游戏版本 ${matchedVersion.id} 正在运行`
-                  : launchingVersionId && !isMatchedLaunching
-                    ? "已有游戏正在启动，请稍候"
-                    : isMatchedLaunching
-                      ? `正在启动 ${matchedVersion.id}...`
-                      : `自动同步本预设并启动游戏版本 ${matchedVersion.id}`
-              }
-            >
-              <span className="inline-flex">
-                <button
-                  type="button"
-                  disabled={Boolean(launchingVersionId) || isMatchedRunning}
-                  onClick={() =>
-                    void launchGameVersion({
-                      rootPath: matchedVersion.rootPath,
-                      versionId: matchedVersion.id,
-                      syncPresetId: preset.id,
-                    })
-                  }
-                  className="btn btn-lg font-semibold text-white bg-gradient-to-r from-emerald-500 to-teal-500 enabled:hover:from-emerald-400 enabled:hover:to-teal-400 shadow-sm shadow-emerald-500/25"
-                >
-                  {isMatchedLaunching ? (
-                    <Loader2 className="animate-spin" />
-                  ) : isMatchedRunning ? (
-                    <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
-                  ) : (
-                    <Gamepad2 />
-                  )}
-                  {isMatchedRunning
-                    ? "游戏运行中"
-                    : isMatchedLaunching
-                      ? "启动中..."
-                      : "启动游戏"}
-                </button>
-              </span>
-            </Tooltip>
-          )}
-        </div>
-      </div>
-
-      {/* Row 2: Sync Dir Path & Secondary Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        {config?.gameModsDir ? (
-          <div className="flex items-center gap-0.5 text-[11px] text-[var(--text-muted)] min-w-0 flex-1 basis-[240px]">
-            <Tooltip content={`在资源管理器中打开：\n${config.gameModsDir}`} side="bottom">
-              <button
-                type="button"
-                onClick={() =>
-                  void api
-                    .openFolderInExplorer(config.gameModsDir!)
-                    .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
-                }
-                className="h-7 flex items-center gap-1.5 min-w-0 px-1.5 -ml-1.5 rounded-lg hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
-              >
-                <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
-                <span className="shrink-0">同步目录</span>
-                <span className="truncate font-mono">{config.gameModsDir}</span>
-              </button>
-            </Tooltip>
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="h-7 shrink-0 px-1.5 rounded-lg text-[var(--info)] hover:bg-sky-500/10 transition-colors"
-            >
-              更换
-            </button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-1.5 text-[11px] text-[var(--warning)] min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">尚未绑定游戏 mods 目录，预设暂时无法应用</span>
-          </div>
-        )}
-
-        <div className="flex items-center gap-1.5 flex-wrap">
+    if (matchedVersion && isMatchedRunning) {
+      return (
+        <Tooltip content={`游戏版本 ${matchedVersion.id} 正在运行，点击查看实时日志`}>
           <button
             type="button"
-            onClick={() => setActiveView("discover")}
-            className="btn btn-soft"
+            onClick={() => setShowConsole(true)}
+            className="btn btn-secondary"
           >
-            <Compass />
-            在线搜索下载
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse"
+              aria-hidden="true"
+            />
+            <Terminal />
+            查看日志
           </button>
+        </Tooltip>
+      );
+    }
 
-          <Tooltip content="选择本地 .jar 文件导入到当前预设（也可直接拖入窗口）">
-            <button type="button" onClick={() => void handlePickJars()} className="btn btn-secondary">
-              <FolderPlus className="text-[var(--accent-text)]" />
-              导入 .jar
+    if (matchedVersion && isMatchedLaunching) {
+      return (
+        <Tooltip content={`正在启动游戏版本 ${matchedVersion.id}...`}>
+          <span className="inline-flex">
+            <button type="button" disabled className="btn btn-primary">
+              <Loader2 className="animate-spin" />
+              启动中...
             </button>
-          </Tooltip>
+          </span>
+        </Tooltip>
+      );
+    }
 
-          <Tooltip content="从中央仓库挑选已缓存的模组加入当前预设">
-            <button type="button" onClick={onOpenAddFromLibrary} className="btn btn-secondary">
-              <Library className="text-sky-600 dark:text-sky-400" />
-              从仓库挑选
-            </button>
-          </Tooltip>
-
-          <span className="w-px h-5 bg-[var(--border-subtle)] mx-0.5" aria-hidden="true" />
-
+    if (matchedVersion && !isInSync) {
+      return (
+        <>
+          {hasGameDir && (
+            <Tooltip content="仅将预设变更同步至游戏目录，暂不启动游戏">
+              <button type="button" onClick={onOpenSwitchModal} className="btn btn-secondary">
+                仅同步
+              </button>
+            </Tooltip>
+          )}
           <Tooltip
             content={
-              preset.totalMods === 0
-                ? "预设中还没有模组"
-                : "使用 Modrinth SHA-512 检查当前预设模组更新"
+              launchingVersionId
+                ? "已有游戏正在启动，请稍候"
+                : `同步本预设并启动游戏版本 ${matchedVersion.id}`
             }
           >
             <span className="inline-flex">
               <button
                 type="button"
-                onClick={onOpenUpdateModal}
-                disabled={preset.totalMods === 0}
-                className="btn btn-secondary"
+                disabled={Boolean(launchingVersionId)}
+                onClick={() =>
+                  void launchGameVersion({
+                    rootPath: matchedVersion.rootPath,
+                    versionId: matchedVersion.id,
+                    syncPresetId: preset.id,
+                  })
+                }
+                className="btn btn-primary"
               >
-                <ArrowUpCircle className="text-sky-600 dark:text-sky-400" />
-                检查更新
+                <Play className="fill-current" />
+                同步并启动
               </button>
             </span>
           </Tooltip>
+        </>
+      );
+    }
 
-          <button type="button" onClick={onOpenExportModal} className="btn btn-secondary">
-            <Share2 className="text-violet-600 dark:text-violet-400" />
-            导出分享
-          </button>
-
-          <Tooltip content="编辑预设信息">
+    if (matchedVersion && isInSync) {
+      return (
+        <Tooltip
+          content={
+            launchingVersionId ? "已有游戏正在启动，请稍候" : `启动游戏版本 ${matchedVersion.id}`
+          }
+        >
+          <span className="inline-flex">
             <button
               type="button"
-              onClick={onEditPreset}
-              aria-label="编辑预设信息"
-              className="btn btn-secondary w-8 px-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              disabled={Boolean(launchingVersionId)}
+              onClick={() =>
+                void launchGameVersion({
+                  rootPath: matchedVersion.rootPath,
+                  versionId: matchedVersion.id,
+                  syncPresetId: preset.id,
+                })
+              }
+              className="btn btn-primary"
             >
-              <Edit3 />
+              <Gamepad2 />
+              启动游戏
             </button>
-          </Tooltip>
+          </span>
+        </Tooltip>
+      );
+    }
 
-          {confirmDelete ? (
-            <div
-              role="group"
-              aria-label="确认删除预设"
-              className="h-8 flex items-center gap-0.5 bg-rose-500/10 border border-rose-500/30 rounded-xl px-0.5 animate-fade-in"
+    if (!isInSync) {
+      return (
+        <Tooltip
+          content={
+            isActive
+              ? "游戏目录与预设内容不一致，点击预览并同步变更"
+              : "将游戏 mods 目录切换为此预设的内容"
+          }
+        >
+          <button type="button" onClick={onOpenSwitchModal} className="btn btn-primary">
+            <RefreshCw />
+            同步预设
+          </button>
+        </Tooltip>
+      );
+    }
+
+    return (
+      <div role="status" className="inline-flex items-center gap-0.5 text-xs text-[var(--text-muted)]">
+        <span className="inline-flex items-center gap-1.5 px-2 h-8 text-[var(--text-secondary)]">
+          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+          已同步
+        </span>
+        <Tooltip content="重新检测目录状态">
+          <button
+            type="button"
+            aria-label="重新检测目录状态"
+            onClick={() => void refreshSyncStatus(preset.id)}
+            className="btn-icon"
+          >
+            <RefreshCw />
+          </button>
+        </Tooltip>
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2 min-w-0 max-w-full">
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: preset.accentColor || "#10B981" }}
+              aria-hidden="true"
+            />
+            <span
+              className="truncate text-[18px] font-semibold tracking-tight leading-6"
+              title={preset.name}
             >
-              <Tooltip content="删除此预设（中央仓库中的模组文件会保留）">
+              {preset.name}
+            </span>
+          </span>
+        }
+        meta={
+          <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)] min-w-0 overflow-hidden whitespace-nowrap">
+            {preset.mcVersion && (
+              <>
+                <span className="font-mono shrink-0">MC {preset.mcVersion}</span>
+                <span aria-hidden="true" className="opacity-45">
+                  ·
+                </span>
+              </>
+            )}
+            <span className="shrink-0">{loaderStyle.label}</span>
+            <span aria-hidden="true" className="opacity-45">
+              ·
+            </span>
+            <span className="tabular-nums shrink-0">
+              {preset.enabledMods}/{preset.totalMods} 启用
+            </span>
+            <span aria-hidden="true" className="opacity-45">
+              ·
+            </span>
+            <span className="tabular-nums shrink-0">{formatBytes(preset.totalSize)}</span>
+
+            {hasGameDir && !isInSync && matchedSyncPreview && !matchedSyncPreview.isInSync && (
+              <>
+                <span aria-hidden="true" className="opacity-45">
+                  ·
+                </span>
+                <span
+                  className="tabular-nums shrink-0 text-[var(--text-secondary)]"
+                  title={`新增 ${matchedSyncPreview.toAdd.length} 项，移除 ${matchedSyncPreview.toRemove.length} 项`}
+                >
+                  待同步 +{matchedSyncPreview.toAdd.length} −{matchedSyncPreview.toRemove.length}
+                </span>
+              </>
+            )}
+
+            {issues.length > 0 && (
+              <>
+                <span aria-hidden="true" className="opacity-45">
+                  ·
+                </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setConfirmDelete(false);
-                    void deletePreset(preset.id);
-                  }}
-                  className="btn btn-sm btn-danger"
+                  onClick={() => setIssuesExpanded((v) => !v)}
+                  aria-expanded={issuesExpanded}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 -my-0.5 rounded-[var(--radius-sm)] font-medium transition-colors shrink-0 ${
+                    errorCount > 0
+                      ? "text-[var(--danger)] hover:bg-rose-500/10"
+                      : "text-[var(--warning)] hover:bg-amber-500/10"
+                  }`}
                 >
-                  <Trash2 />
-                  确认删除
+                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span className="tabular-nums">{issues.length} 项问题</span>
                 </button>
-              </Tooltip>
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(false)}
-                className="btn btn-sm btn-ghost"
-              >
-                取消
-              </button>
-            </div>
-          ) : (
-            <Tooltip content="删除预设">
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(true)}
-                aria-label="删除预设"
-                className="btn btn-secondary w-8 px-0 text-[var(--text-secondary)] hover:bg-rose-500/10 hover:border-rose-500/30 hover:text-[var(--danger)]"
-              >
-                <Trash2 />
-              </button>
-            </Tooltip>
-          )}
-        </div>
-      </div>
-
-      {/* Diagnostic Banner */}
-      {issues.length > 0 && (
-        <div
-          className={`rounded-xl border text-xs overflow-hidden ${
-            errorCount > 0
-              ? "bg-rose-500/8 border-rose-500/30 text-rose-700 dark:text-rose-300"
-              : "bg-amber-500/8 border-amber-500/30 text-amber-700 dark:text-amber-300"
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2 pl-3.5 pr-1.5 py-1.5">
-            <button
-              type="button"
-              onClick={() => setIssuesExpanded((v) => !v)}
-              aria-expanded={issuesExpanded}
-              className="flex-1 min-w-0 flex items-center justify-between gap-2 py-0.5 text-left font-medium rounded-md"
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">
-                  检测到 {issues.length} 项模组体检提示
-                  {errorCount > 0 && `（其中 ${errorCount} 项冲突）`}
-                </span>
-                <span className="shrink-0 text-[11px] font-normal opacity-75">
-                  {issuesExpanded ? "收起" : "查看详情"}
-                </span>
-              </span>
-              {issuesExpanded ? (
-                <ChevronUp className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-              )}
-            </button>
-            {hasMissingDeps && (
-              <button
-                type="button"
-                onClick={onOpenMissingDepsModal}
-                className="btn btn-sm btn-primary shrink-0"
-              >
-                <Sparkles />
-                一键搜索补全缺失前置
-              </button>
+              </>
             )}
           </div>
-          {issuesExpanded && (
-            <ul className="px-3.5 py-2 space-y-1 border-t border-current/15 max-h-48 overflow-y-auto text-[11px] leading-relaxed animate-fade-in">
-              {issues.map((issue, i) => (
-                <li key={i} className="flex items-start gap-2">
+        }
+        actions={
+          <div className="flex items-center gap-1.5 shrink-0">
+            {renderPrimaryActions()}
+            <ActionMenu
+              align="right"
+              trigger={<MoreHorizontal className="w-4 h-4" />}
+              triggerLabel="更多预设操作"
+              triggerTooltip="更多预设操作"
+              triggerClassName="btn btn-secondary w-8 px-0 text-[var(--text-secondary)]"
+              items={overflowItems}
+            />
+          </div>
+        }
+      >
+        {issues.length > 0 && issuesExpanded && (
+          <div
+            className={`mx-5 mb-2.5 rounded-[var(--radius-lg)] border text-xs overflow-hidden animate-fade-in ${
+              errorCount > 0
+                ? "bg-rose-500/6 border-rose-500/25"
+                : "bg-amber-500/6 border-amber-500/25"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--border-subtle)]">
+              <span
+                className={`flex items-center gap-1.5 font-medium ${
+                  errorCount > 0
+                    ? "text-rose-700 dark:text-rose-300"
+                    : "text-amber-700 dark:text-amber-300"
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                检测到 {issues.length} 项模组体检问题
+                {errorCount > 0 && `（含 ${errorCount} 项冲突）`}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {hasMissingDeps && (
+                  <button
+                    type="button"
+                    onClick={onOpenMissingDepsModal}
+                    className="btn btn-sm btn-soft"
+                  >
+                    <Sparkles />
+                    补全缺失前置
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="收起问题列表"
+                  onClick={() => setIssuesExpanded(false)}
+                  className="btn-icon btn-icon-sm"
+                >
+                  <X />
+                </button>
+              </div>
+            </div>
+            <ul className="px-3 py-2 space-y-1 max-h-40 overflow-y-auto text-[11px] leading-relaxed">
+              {issues.map((issue, idx) => (
+                <li key={idx} className="flex items-start gap-2">
                   <span
                     className={`mt-[5px] w-1.5 h-1.5 rounded-full shrink-0 ${
                       issue.severity === "error" ? "bg-rose-500" : "bg-amber-500"
@@ -456,9 +461,63 @@ export function PresetHeader({
                 </li>
               ))}
             </ul>
-          )}
+          </div>
+        )}
+      </PageHeader>
+
+      {confirmDelete && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-preset-confirm-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDelete(false);
+          }}
+          className="modal-backdrop"
+        >
+          <div className="modal-panel max-w-sm">
+            <div className="modal-header">
+              <div className="min-w-0">
+                <h2 id="delete-preset-confirm-title" className="modal-title">
+                  <Trash2 className="text-[var(--danger)]" />
+                  删除预设「{preset.name}」
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setConfirmDelete(false)}
+                className="modal-close"
+              >
+                <X />
+              </button>
+            </div>
+            <div className="modal-body text-[var(--text-secondary)]">
+              确认删除此预设吗？中央模组库中的模组文件会被保留，不会从磁盘删除。
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                className="btn btn-ghost"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDelete(false);
+                  void deletePreset(preset.id);
+                }}
+                className="btn btn-danger"
+              >
+                <Trash2 />
+                确认删除
+              </button>
+            </div>
+          </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

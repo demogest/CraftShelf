@@ -15,7 +15,7 @@
                 --accent-hover / --accent-text are TEXT & ICON colors (hover/readable emerald), not button backgrounds;
                 solid buttons use .btn-primary (emerald-500, hover emerald-400 family) for parity with existing views.
    - Focus:     --focus = solid outline color (global :focus-visible) ; --ring = soft box-shadow glow (inputs)
-   - Radii:     --radius-sm 6px (chips) · --radius-md 8px (icon btn) · --radius-lg 12px (buttons, inputs, list rows) · --radius-xl 16px (modals, cards)
+   - Radii:     --radius-sm 4px (chips) · --radius-md 6px (buttons, inputs) · --radius-lg 8px (menus, wells) · --radius-xl 12px (modals, cards)
    - z-index:   drawers 30 · modals 40 · toasts / drop overlay 50 · tooltip 60
    ========================================================================== */
 
@@ -32,7 +32,7 @@
     --text-primary: #0f172a;
     --text-secondary: #334155;
     --text-muted: #5b6b82;
-    --text-faint: #8593a7;
+    --text-faint: #64748b;
     --scrollbar-thumb: rgba(15, 23, 42, 0.2);
     --scrollbar-thumb-hover: rgba(15, 23, 42, 0.36);
 
@@ -49,14 +49,15 @@
 
     --ring: rgba(16, 185, 129, 0.55); /* soft glow rings only (box-shadow) */
     --focus: #059669; /* focus outline, >=3:1 on light surfaces */
-    --radius-sm: 6px;
-    --radius-md: 8px;
-    --radius-lg: 12px;
-    --radius-xl: 16px;
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
+    --radius-xl: 12px;
     --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
     --shadow-md: 0 4px 14px -4px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.06);
     --shadow-lg: 0 12px 32px -8px rgba(15, 23, 42, 0.2), 0 2px 6px rgba(15, 23, 42, 0.06);
     --shadow-xl: 0 24px 60px -12px rgba(15, 23, 42, 0.32), 0 4px 12px rgba(15, 23, 42, 0.08);
+    --shadow-drawer: -8px 0 24px -8px rgba(15, 23, 42, 0.14);
 
     color-scheme: light;
   }
@@ -72,8 +73,8 @@
     --border-strong: rgba(148, 163, 184, 0.25);
     --text-primary: #f1f5f9;
     --text-secondary: #cbd5e1;
-    --text-muted: #8698b0;
-    --text-faint: #5f7088;
+    --text-muted: #8fa2ba;
+    --text-faint: #788aa3;
     --scrollbar-thumb: rgba(148, 163, 184, 0.22);
     --scrollbar-thumb-hover: rgba(148, 163, 184, 0.42);
 
@@ -94,6 +95,7 @@
     --shadow-md: 0 4px 14px -4px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.3);
     --shadow-lg: 0 12px 32px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.3);
     --shadow-xl: 0 24px 60px -12px rgba(0, 0, 0, 0.7), 0 4px 12px rgba(0, 0, 0, 0.35);
+    --shadow-drawer: -8px 0 24px -8px rgba(0, 0, 0, 0.34);
 
     color-scheme: dark;
   }
@@ -184,10 +186,10 @@
     gap: 0.375rem;
     height: 2rem; /* 32px */
     padding: 0 0.875rem;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     border: 1px solid transparent;
-    font-size: 0.75rem;
-    line-height: 1rem;
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
     font-weight: 500;
     white-space: nowrap;
     user-select: none;
@@ -215,26 +217,32 @@
     height: 1.75rem; /* 28px */
     padding: 0 0.625rem;
     border-radius: var(--radius-md);
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
   }
   .btn-lg {
-    height: 2.25rem; /* 36px */
-    padding: 0 1.125rem;
+    height: 2.125rem; /* 34px */
+    padding: 0 1rem;
     font-size: 0.8125rem;
   }
 
   .btn-primary {
-    background: var(--accent);
-    color: #fff;
+    background: #047857;
+    color: #ffffff;
     font-weight: 600;
-    box-shadow: 0 1px 2px rgba(5, 150, 105, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    box-shadow: 0 1px 2px rgba(4, 120, 87, 0.2);
   }
   .btn-primary:not(:disabled):hover {
-    background: #0ea371;
-    box-shadow: 0 4px 12px -2px rgba(16, 185, 129, 0.35);
+    background: #065f46;
+    box-shadow: 0 4px 12px -2px rgba(4, 120, 87, 0.3);
+  }
+  .dark .btn-primary {
+    background: #10b981;
+    color: #062016;
+    box-shadow: 0 1px 2px rgba(16, 185, 129, 0.25);
   }
   .dark .btn-primary:not(:disabled):hover {
-    background: #19c28a;
+    background: #34d399;
+    box-shadow: 0 4px 12px -2px rgba(52, 211, 153, 0.35);
   }
 
   .btn-secondary {
@@ -272,8 +280,8 @@
     font-weight: 600;
   }
   .btn-danger:not(:disabled):hover {
-    background: #f43f5e;
-    box-shadow: 0 4px 12px -2px rgba(225, 29, 72, 0.35);
+    background: #be123c;
+    box-shadow: 0 4px 12px -2px rgba(190, 18, 60, 0.35);
   }
   .btn-danger-soft {
     background: rgba(244, 63, 94, 0.1);
@@ -396,7 +404,6 @@
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-sm);
   }
   .card-interactive {
     transition:
@@ -414,6 +421,94 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
+  }
+
+  /* ---------- Compact list rows & floating menus ---------- */
+  .list-row {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    min-height: 2.75rem; /* 44px */
+    padding: 0.375rem 0.75rem;
+    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+    transition:
+      background-color 0.12s ease,
+      border-color 0.12s ease;
+  }
+  .list-row:hover {
+    background: var(--bg-hover);
+  }
+  .list-row[data-selected="true"],
+  .list-row.is-selected {
+    background: var(--accent-soft);
+  }
+
+  .menu-panel {
+    min-width: 11rem;
+    padding: 0.25rem;
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    animation: tooltipIn 0.12s ease-out both;
+  }
+  .menu-item {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: 100%;
+    min-height: 2rem; /* 32px */
+    padding: 0.375rem 0.625rem;
+    border-radius: var(--radius-md);
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
+    font-weight: 500;
+    color: var(--text-primary);
+    text-align: left;
+    background: transparent;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .menu-item > svg {
+    width: 0.875rem;
+    height: 0.875rem;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+  .menu-item:not(:disabled):hover,
+  .menu-item:not(:disabled):focus-visible {
+    background: var(--bg-hover);
+    outline: none;
+  }
+  .menu-item:not(:disabled):hover > svg,
+  .menu-item:not(:disabled):focus-visible > svg {
+    color: var(--text-primary);
+  }
+  .menu-item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .menu-item-danger {
+    color: var(--danger);
+  }
+  .menu-item-danger > svg {
+    color: var(--danger);
+  }
+  .menu-item-danger:not(:disabled):hover,
+  .menu-item-danger:not(:disabled):focus-visible {
+    background: rgba(244, 63, 94, 0.1);
+    color: var(--danger);
+  }
+  .menu-item-danger:not(:disabled):hover > svg,
+  .menu-item-danger:not(:disabled):focus-visible > svg {
+    color: var(--danger);
+  }
+  .menu-divider {
+    height: 1px;
+    margin: 0.25rem 0.375rem;
+    background: var(--border-subtle);
   }
 
   /* Small uppercase group label (sidebar / settings sections) */
@@ -912,7 +1007,8 @@
   .animate-backdrop-in,
   .modal-backdrop,
   .modal-panel,
-  .tooltip {
+  .tooltip,
+  .menu-panel {
     animation-duration: 0.01ms !important;
   }
   .skeleton {
@@ -1039,19 +1135,26 @@
 }
 
 .driver-popover.craftshelf-tour-popover button.driver-popover-next-btn {
-  background: var(--accent);
+  background: #047857;
   border: 1px solid transparent;
   color: #ffffff;
-  box-shadow: 0 1px 2px rgba(5, 150, 105, 0.25);
+  box-shadow: 0 1px 2px rgba(4, 120, 87, 0.2);
 }
 
 .driver-popover.craftshelf-tour-popover button.driver-popover-next-btn:hover {
-  background: #0ea371;
-  box-shadow: 0 4px 12px -2px rgba(16, 185, 129, 0.35);
+  background: #065f46;
+  box-shadow: 0 4px 12px -2px rgba(4, 120, 87, 0.3);
+}
+
+.dark .driver-popover.craftshelf-tour-popover button.driver-popover-next-btn {
+  background: #10b981;
+  color: #062016;
+  box-shadow: 0 1px 2px rgba(16, 185, 129, 0.25);
 }
 
 .dark .driver-popover.craftshelf-tour-popover button.driver-popover-next-btn:hover {
-  background: #19c28a;
+  background: #34d399;
+  box-shadow: 0 4px 12px -2px rgba(52, 211, 153, 0.35);
 }
 
 .driver-popover.craftshelf-tour-popover .driver-popover-arrow-side-left.driver-popover-arrow {

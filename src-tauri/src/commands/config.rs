@@ -41,7 +41,7 @@ pub fn set_disabled_mode(state: State<'_, AppState>, mode: String) -> AppResult<
 
 #[tauri::command]
 pub fn set_theme(state: State<'_, AppState>, theme: String) -> AppResult<AppConfig> {
-    if theme != "dark" && theme != "light" {
+    if !matches!(theme.as_str(), "system" | "dark" | "light") {
         return Err(AppError::InvalidInput(format!("不支持的主题: {theme}")));
     }
     state.db.set_setting("theme", Some(&theme))?;

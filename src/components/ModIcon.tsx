@@ -1,18 +1,19 @@
 import { useEffect, useState } from "react";
-import { getAvatarGradient, getModIconUrl } from "../utils/format";
+import { getModIconUrl } from "../utils/format";
 
 interface ModIconProps {
   hash: string;
   name: string;
   hasIcon: boolean;
-  size?: "sm" | "md" | "lg";
+  size?: "xs" | "sm" | "md" | "lg";
   dimmed?: boolean;
 }
 
 const SIZE_CLASSES = {
-  sm: "w-9 h-9 rounded-lg text-xs",
-  md: "w-11 h-11 rounded-xl text-sm",
-  lg: "w-16 h-16 rounded-2xl text-xl",
+  xs: "w-7 h-7 rounded-md text-[11px]",
+  sm: "w-8 h-8 rounded-lg text-xs",
+  md: "w-10 h-10 rounded-lg text-xs",
+  lg: "w-10 h-10 rounded-lg text-sm",
 };
 
 export function ModIcon({ hash, name, hasIcon, size = "md", dimmed = false }: ModIconProps) {
@@ -23,13 +24,12 @@ export function ModIcon({ hash, name, hasIcon, size = "md", dimmed = false }: Mo
   }, [hash]);
 
   const letter = (name.trim().slice(0, 2) || "M").toUpperCase();
-  const gradient = getAvatarGradient(name || hash);
 
   if (hasIcon && !failed) {
     return (
       <div
         className={`${SIZE_CLASSES[size]} shrink-0 overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-center transition-[opacity,filter] ${
-          dimmed ? "opacity-50 grayscale" : ""
+          dimmed ? "opacity-60 grayscale" : ""
         }`}
       >
         <img
@@ -47,8 +47,8 @@ export function ModIcon({ hash, name, hasIcon, size = "md", dimmed = false }: Mo
   return (
     <div
       aria-hidden="true"
-      className={`${SIZE_CLASSES[size]} shrink-0 bg-gradient-to-br ${gradient} text-white font-bold tracking-tight flex items-center justify-center shadow-inner ring-1 ring-inset ring-white/15 [text-shadow:0_1px_2px_rgba(0,0,0,0.25)] select-none transition-[opacity,filter] ${
-        dimmed ? "opacity-45 grayscale" : ""
+      className={`${SIZE_CLASSES[size]} shrink-0 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] font-semibold tracking-tight flex items-center justify-center select-none transition-[opacity,filter] ${
+        dimmed ? "opacity-60 grayscale" : ""
       }`}
     >
       {letter}
