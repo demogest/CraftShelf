@@ -223,7 +223,7 @@ jobs:
 
       - name: Upload build artifacts
         if: env.IS_PACKAGE == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: craftshelf-windows-x64
           path: ${{ runner.temp }}/release-assets/
@@ -233,7 +233,7 @@ jobs:
 
       - name: Upload release metadata
         if: env.IS_PACKAGE == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: craftshelf-release-meta
           path: ${{ runner.temp }}/release-meta/
