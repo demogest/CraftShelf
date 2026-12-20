@@ -438,13 +438,14 @@ impl Database {
     pub fn upsert_mod(&self, info: &ModInfo) -> AppResult<()> {
         let authors_json = serde_json::to_string(&info.authors)?;
         let deps_json = serde_json::to_string(&info.dependencies)?;
+        let supported_loaders_json = serde_json::to_string(&info.supported_loaders)?;
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO mods (
                     hash, mod_id, name, version, description, authors_json, loader,
                     mc_version, license, homepage, sources, file_size,
-                    default_file_name, has_icon, dependencies_json, imported_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    default_file_name, has_icon, dependencies_json, supported_loaders_json, imported_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                 ON CONFLICT(hash) DO UPDATE SET
                     mod_id = excluded.mod_id,
                     name = excluded.name,
@@ -457,7 +458,8 @@ impl Database {
                     homepage = excluded.homepage,
                     sources = excluded.sources,
                     has_icon = MAX(mods.has_icon, excluded.has_icon),
-                    dependencies_json = excluded.dependencies_json",
+                    dependencies_json = excluded.dependencies_json,
+                    supported_loaders_json = excluded.supported_loaders_json",
                 params![
                     info.hash,
                     info.mod_id,
@@ -474,6 +476,7 @@ impl Database {
                     info.default_file_name,
                     if info.has_icon { 1i64 } else { 0i64 },
                     deps_json,
+                    supported_loaders_json,
                     info.imported_at,
                 ],
             )?;
@@ -514,7 +517,8 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT hash, mod_id, name, version, description, authors_json, loader,
                         mc_version, license, homepage, sources, file_size,
-                        default_file_name, has_icon, dependencies_json, imported_at
+                        default_file_name, has_icon, dependencies_json, imported_at,
+                        supported_loaders_json
                  FROM mods
                  ORDER BY LOWER(name) ASC",
             )?;
@@ -524,9 +528,12 @@ impl Database {
                 let authors_str: String = r.get(5)?;
                 let loader_str: String = r.get(6)?;
                 let deps_str: String = r.get(14)?;
+                let loaders_str: String = r.get(16)?;
                 let authors: Vec<String> = serde_json::from_str(&authors_str).unwrap_or_default();
                 let dependencies: Vec<ModDependency> =
                     serde_json::from_str(&deps_str).unwrap_or_default();
+                let supported_loaders: Vec<ModLoader> =
+                    serde_json::from_str(&loaders_str).unwrap_or_default();
                 let preset_names = preset_map.get(&hash).cloned().unwrap_or_default();
                 Ok(ModInfo {
                     preset_count: preset_names.len(),
@@ -538,6 +545,7 @@ impl Database {
                     description: r.get(4)?,
                     authors,
                     loader: ModLoader::from_str_lossy(&loader_str),
+                    supported_loaders,
                     mc_version: r.get(7)?,
                     license: r.get(8)?,
                     homepage: r.get(9)?,
@@ -771,7 +779,8 @@ impl Database {
                 "SELECT pm.preset_id, pm.mod_hash, pm.file_name, pm.enabled, pm.added_at,
                         m.mod_id, m.name, m.version, m.description, m.authors_json, m.loader,
                         m.mc_version, m.license, m.homepage, m.sources, m.file_size,
-                        m.default_file_name, m.has_icon, m.dependencies_json, m.imported_at
+                        m.default_file_name, m.has_icon, m.dependencies_json, m.imported_at,
+                        m.supported_loaders_json
                  FROM preset_mods pm
                  JOIN mods m ON m.hash = pm.mod_hash
                  WHERE pm.preset_id = ?1
@@ -783,9 +792,12 @@ impl Database {
                 let authors_str: String = r.get(9)?;
                 let loader_str: String = r.get(10)?;
                 let deps_str: String = r.get(18)?;
+                let loaders_str: String = r.get(20)?;
                 let authors: Vec<String> = serde_json::from_str(&authors_str).unwrap_or_default();
                 let dependencies: Vec<ModDependency> =
                     serde_json::from_str(&deps_str).unwrap_or_default();
+                let supported_loaders: Vec<ModLoader> =
+                    serde_json::from_str(&loaders_str).unwrap_or_default();
                 let preset_names = preset_map.get(&hash).cloned().unwrap_or_default();
                 Ok(PresetModItem {
                     preset_id: r.get(0)?,
@@ -803,6 +815,7 @@ impl Database {
                         description: r.get(8)?,
                         authors,
                         loader: ModLoader::from_str_lossy(&loader_str),
+                        supported_loaders,
                         mc_version: r.get(11)?,
                         license: r.get(12)?,
                         homepage: r.get(13)?,
@@ -869,13 +882,14 @@ impl Database {
             return Ok((0, 0, 0));
         }
         let now = Utc::now().to_rfc3339();
-        let serialized: Vec<(String, String, String)> = items
+        let serialized: Vec<(String, String, String, String)> = items
             .iter()
             .map(|(info, fname, _, _)| {
                 let authors_json = serde_json::to_string(&info.authors)?;
                 let deps_json = serde_json::to_string(&info.dependencies)?;
+                let supported_loaders_json = serde_json::to_string(&info.supported_loaders)?;
                 let clean_name = strip_disabled_suffix(fname);
-                Ok((authors_json, deps_json, clean_name))
+                Ok((authors_json, deps_json, supported_loaders_json, clean_name))
             })
             .collect::<AppResult<Vec<_>>>()?;
 
@@ -891,8 +905,8 @@ impl Database {
                     "INSERT INTO mods (
                         hash, mod_id, name, version, description, authors_json, loader,
                         mc_version, license, homepage, sources, file_size,
-                        default_file_name, has_icon, dependencies_json, imported_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                        default_file_name, has_icon, dependencies_json, supported_loaders_json, imported_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                     ON CONFLICT(hash) DO UPDATE SET
                         mod_id = excluded.mod_id,
                         name = excluded.name,
@@ -905,15 +919,18 @@ impl Database {
                         homepage = excluded.homepage,
                         sources = excluded.sources,
                         has_icon = MAX(mods.has_icon, excluded.has_icon),
-                        dependencies_json = excluded.dependencies_json",
+                        dependencies_json = excluded.dependencies_json,
+                        supported_loaders_json = excluded.supported_loaders_json",
                 )?;
                 let mut attach_stmt = tx.prepare(
                     "INSERT OR IGNORE INTO preset_mods (preset_id, mod_hash, file_name, enabled, added_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
 
-                for ((info, _fname, enabled, newly_stored), (authors_json, deps_json, clean_name)) in
-                    items.iter().zip(serialized.iter())
+                for (
+                    (info, _fname, enabled, newly_stored),
+                    (authors_json, deps_json, supported_loaders_json, clean_name),
+                ) in items.iter().zip(serialized.iter())
                 {
                     let existed_in_db = check_stmt
                         .query_row(params![info.hash], |_| Ok(()))
@@ -936,6 +953,7 @@ impl Database {
                         info.default_file_name,
                         if info.has_icon { 1i64 } else { 0i64 },
                         deps_json,
+                        supported_loaders_json,
                         info.imported_at,
                     ])?;
 

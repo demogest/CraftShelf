@@ -25,7 +25,10 @@ const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 /// Well-known Minecraft core library equivalence groups.
 /// Each group is `(canonical_search_query, &[all known aliases / slugs / modIds])`.
 const LIB_EQUIVALENCE_GROUPS: &[(&str, &[&str])] = &[
-    ("fabric-api", &["fabric", "fabric-api", "fabricapi"]),
+    (
+        "fabric-api",
+        &["fabric", "fabric-api", "fabricapi", "fabric_api"],
+    ),
     (
         "cloth-config",
         &[
@@ -195,13 +198,51 @@ pub fn is_builtin_mod_id(mod_id: &str) -> bool {
     analyzer::runtime_id(mod_id)
 }
 
+/// Exact manifest ID aliases (strict lowercased match against curated equivalence groups,
+/// plus hyphen/underscore swap for cross-loader libraries like `cloth_config` <-> `cloth-config`).
+/// Never uses loose display-name stripping so unrelated IDs like `ponder` vs `ponderer` stay distinct.
+pub(crate) fn exact_manifest_aliases(id: &str) -> Vec<String> {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![lower.clone()];
+    if lower.contains('-') {
+        out.push(lower.replace('-', "_"));
+    }
+    if lower.contains('_') {
+        out.push(lower.replace('_', "-"));
+    }
+    for &(_, aliases) in LIB_EQUIVALENCE_GROUPS {
+        if aliases.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            out.iter().any(|cand| cand == &al)
+        }) {
+            for a in aliases {
+                let al = a.to_ascii_lowercase();
+                if !out.contains(&al) {
+                    out.push(al);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn provides_id(info: &ModInfo, id: &str) -> bool {
-    info.loader != ModLoader::Unknown
-        && (info.mod_id.eq_ignore_ascii_case(id)
-            || info
-                .dependencies
-                .iter()
-                .any(|d| d.kind == "provides" && d.mod_id.eq_ignore_ascii_case(id)))
+    if info.loader == ModLoader::Unknown && info.supported_loaders.is_empty() {
+        return false;
+    }
+    let aliases = exact_manifest_aliases(id);
+    let matches_any = |candidate: &str| {
+        let lower = candidate.trim().to_ascii_lowercase();
+        aliases.iter().any(|a| a == &lower)
+    };
+    matches_any(&info.mod_id)
+        || info
+            .dependencies
+            .iter()
+            .any(|d| d.kind == "provides" && matches_any(&d.mod_id))
 }
 
 /// Remove bracketed/parenthetical annotations like `(Forge/NeoForge)`, `[Fabric]`, `(1.21.1)`
@@ -342,21 +383,30 @@ pub fn canonical_search_queries(raw: &str) -> Vec<String> {
 pub struct LocalInstallIndex {
     pub installed_tokens: HashSet<String>,
     pub library_by_token: HashMap<String, Arc<ModInfo>>,
+    pub has_connector: bool,
 }
 
-fn loader_matches(target: Option<&str>, loader: &ModLoader) -> bool {
-    *loader != ModLoader::Unknown && analyzer::loader_compatible(target.unwrap_or(""), loader)
+fn loader_matches_mod(info: &ModInfo, target: Option<&str>, has_connector: bool) -> bool {
+    analyzer::mod_compatible_with_target(info, target.unwrap_or(""), has_connector)
 }
 
 fn identity(id: &str) -> String {
     format!("id:{}", id.trim().to_ascii_lowercase())
 }
 
-fn insert_mod_into_token_set(set: &mut HashSet<String>, info: &ModInfo) {
+fn insert_mod_into_token_set(
+    set: &mut HashSet<String>,
+    info: &ModInfo,
+    target_loader: Option<&str>,
+    has_connector: bool,
+) {
     // Keep exact manifest IDs separate from normalized marketplace project names.
     set.insert(identity(&info.mod_id));
     set.extend(expand_equivalence_tokens(&info.mod_id));
-    for dep in info.dependencies.iter().filter(|d| d.kind == "provides") {
+    let target = target_loader.unwrap_or("");
+    for dep in info.dependencies.iter().filter(|d| {
+        d.kind == "provides" && analyzer::dep_applies_to_target(info, d, target, has_connector)
+    }) {
         set.insert(identity(&dep.mod_id));
         set.extend(expand_equivalence_tokens(&dep.mod_id));
     }
@@ -403,11 +453,15 @@ impl LocalInstallIndex {
             .filter(|l| !matches!(*l, "" | "mixed" | "all"))
             .or(target_loader);
         if let Some(preset) = &summary {
-            for m in db
+            let enabled: Vec<_> = db
                 .get_preset_mods(&preset.id)?
                 .into_iter()
                 .filter(|m| m.enabled)
-            {
+                .collect();
+            index.has_connector = enabled
+                .iter()
+                .any(|m| analyzer::is_sinytra_connector(&m.mod_info));
+            for m in &enabled {
                 index.mark_info(&m.mod_info, loader);
             }
         } else if target_kind == "version" {
@@ -424,6 +478,7 @@ impl LocalInstallIndex {
                 }
             }
             // Bound peak memory while scanning a large game directory.
+            let mut parsed_mods = Vec::with_capacity(jars.len());
             for batch in jars.chunks(4) {
                 let mods = batch
                     .par_iter()
@@ -431,13 +486,15 @@ impl LocalInstallIndex {
                         Ok(parse_mod_from_file(path, String::new(), path.metadata()?.len()).info)
                     })
                     .collect::<AppResult<Vec<_>>>()?;
-                for info in mods {
-                    index.mark_info(&info, loader);
-                }
+                parsed_mods.extend(mods);
+            }
+            index.has_connector = parsed_mods.iter().any(analyzer::is_sinytra_connector);
+            for info in &parsed_mods {
+                index.mark_info(info, loader);
             }
         }
         for m in db.get_all_mods()? {
-            if !loader_matches(loader, &m.loader) {
+            if !loader_matches_mod(&m, loader, false) {
                 continue;
             }
             if let Some(preset) = &summary {
@@ -448,7 +505,7 @@ impl LocalInstallIndex {
                 }
             }
             let mut tokens = HashSet::new();
-            insert_mod_into_token_set(&mut tokens, &m);
+            insert_mod_into_token_set(&mut tokens, &m, loader, false);
             let m = Arc::new(m);
             for t in tokens {
                 index
@@ -466,14 +523,23 @@ impl LocalInstallIndex {
             .extend(expand_equivalence_tokens(mod_id));
     }
     pub(crate) fn mark_info(&mut self, info: &ModInfo, loader: Option<&str>) {
-        if loader_matches(loader, &info.loader) {
-            insert_mod_into_token_set(&mut self.installed_tokens, info);
+        if analyzer::is_sinytra_connector(info) {
+            self.has_connector = true;
+        }
+        if loader_matches_mod(info, loader, self.has_connector) {
+            insert_mod_into_token_set(&mut self.installed_tokens, info, loader, self.has_connector);
         }
     }
     pub(crate) fn has_id(&self, id: &str) -> bool {
-        self.installed_tokens.contains(&identity(id))
-            || (analyzer::fabric_component(&id.to_ascii_lowercase())
-                && self.installed_tokens.contains("id:fabric-api"))
+        let lower = id.trim().to_ascii_lowercase();
+        if exact_manifest_aliases(&lower)
+            .iter()
+            .any(|alias| self.installed_tokens.contains(&identity(alias)))
+        {
+            return true;
+        }
+        analyzer::fabric_component(&lower)
+            && analyzer::fabric_api_satisfied(|fid| self.installed_tokens.contains(&identity(fid)))
     }
 
     pub fn check_candidates(&self, candidates: &[&str]) -> (&'static str, Option<ModInfo>) {
@@ -911,8 +977,21 @@ pub(crate) async fn try_search_by_mod_id(
     let client = build_client()?;
     let target_tokens: HashSet<String> = expand_equivalence_tokens(mod_id).into_iter().collect();
     let mut queries = canonical_search_queries(mod_id);
-    if analyzer::fabric_component(mod_id) {
-        queries.insert(0, "fabric-api".into());
+    let is_forge_family = matches!(
+        loader.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("neoforge" | "forge")
+    );
+    let is_fabric_api_dep = matches!(mod_id, "fabric" | "fabric-api" | "fabric_api")
+        || analyzer::fabric_component(mod_id);
+    if is_fabric_api_dep {
+        queries.insert(
+            0,
+            if is_forge_family {
+                "forgified-fabric-api".into()
+            } else {
+                "fabric-api".into()
+            },
+        );
     }
     if matches!(mod_id, "geckolib3" | "geckolib4") {
         queries.push("geckolib".into());
@@ -957,7 +1036,9 @@ pub(crate) async fn try_search_by_mod_id(
                     }
                     let sc = score_candidate_match(&target_tokens, &proj);
                     if sc >= 90
-                        || (analyzer::fabric_component(mod_id) && proj.slug == "fabric-api")
+                        || (is_fabric_api_dep
+                            && (proj.slug == "fabric-api"
+                                || (is_forge_family && proj.slug == "forgified-fabric-api")))
                         || (matches!(mod_id, "geckolib3" | "geckolib4") && proj.slug == "geckolib")
                     {
                         ranked_candidates.push((sc, proj));
@@ -1051,7 +1132,24 @@ pub async fn resolve_missing_preset_dependencies(
     // Read structured dependencies directly. Localized issue text is for display.
     let mut missing = std::collections::BTreeMap::new();
     for item in mods.iter().filter(|m| m.enabled) {
+        if item.mod_info.loader != ModLoader::Unknown
+            && !analyzer::mod_compatible_with_target(
+                &item.mod_info,
+                &summary.loader,
+                index.has_connector,
+            )
+        {
+            continue;
+        }
         for dep in &item.mod_info.dependencies {
+            if !analyzer::dep_applies_to_target(
+                &item.mod_info,
+                dep,
+                &summary.loader,
+                index.has_connector,
+            ) {
+                continue;
+            }
             let id = dep.mod_id.trim().to_ascii_lowercase();
             if dep.kind == "depends"
                 && dep.mandatory
@@ -1164,12 +1262,12 @@ pub(crate) fn reuse_checked(
     if !path.is_file() {
         return Err(AppError::NotFound(format!("缺少仓库文件 {hash}")));
     }
-    if loader.is_some() && !loader_matches(loader, &info.loader) {
+    if loader.is_some() && !loader_matches_mod(&info, loader, false) {
         return Err(AppError::InvalidInput("仓库模组加载器不匹配".into()));
     }
     if let Some(id) = id {
         let parsed = parse_mod_from_file(&path, hash.to_owned(), path.metadata()?.len());
-        if !provides_id(&parsed.info, id) || !loader_matches(loader, &parsed.info.loader) {
+        if !provides_id(&parsed.info, id) || !loader_matches_mod(&parsed.info, loader, false) {
             return Err(AppError::InvalidInput(format!(
                 "仓库文件未提供兼容依赖 {id}"
             )));

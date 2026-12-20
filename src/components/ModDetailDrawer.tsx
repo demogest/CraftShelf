@@ -189,9 +189,30 @@ export function ModDetailDrawer() {
 
   if (!mod) return null;
 
-  const loaderStyle = getLoaderStyle(mod.loader);
-  const declaredDeps = mod.dependencies.filter((d) => d.kind !== "provides");
-  const bundledProvides = mod.dependencies.filter((d) => d.kind === "provides");
+  const presetLoader =
+    activeView === "preset" ? currentDetail?.preset.loader?.trim().toLowerCase() ?? "" : "";
+  const modAllLoaders = [
+    mod.loader,
+    ...(mod.supportedLoaders ?? []).filter((l) => l !== mod.loader),
+  ];
+  const activeLoaderScope =
+    presetLoader && presetLoader !== "mixed" && presetLoader !== "all"
+      ? modAllLoaders.includes(presetLoader as typeof mod.loader)
+        ? presetLoader
+        : null
+      : null;
+  const depMatchesScope = (depLoader?: string | null) =>
+    !depLoader || !activeLoaderScope || depLoader.toLowerCase() === activeLoaderScope;
+
+  const loaderStyle = getLoaderStyle(
+    (activeLoaderScope as typeof mod.loader | null) ?? mod.loader,
+  );
+  const declaredDeps = mod.dependencies.filter(
+    (d) => d.kind !== "provides" && depMatchesScope(d.loader),
+  );
+  const bundledProvides = mod.dependencies.filter(
+    (d) => d.kind === "provides" && depMatchesScope(d.loader),
+  );
 
   const selfProvidedTokens = new Set<string>();
   for (const p of bundledProvides) {

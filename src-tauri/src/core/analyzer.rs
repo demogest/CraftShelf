@@ -1,4 +1,5 @@
-use crate::models::{ModLoader, PresetIssue, PresetModItem};
+use crate::core::dep_resolver::exact_manifest_aliases;
+use crate::models::{ModDependency, ModInfo, ModLoader, PresetIssue, PresetModItem};
 use std::collections::HashMap;
 
 const BUILTIN_DEP_IDS: &[&str] = &[
@@ -73,9 +74,81 @@ pub(crate) fn fabric_component(id: &str) -> bool {
     )
 }
 
-pub(crate) fn loader_compatible(target: &str, loader: &ModLoader) -> bool {
+pub(crate) fn is_sinytra_connector(info: &ModInfo) -> bool {
+    let id = info.mod_id.trim();
+    id.eq_ignore_ascii_case("connector")
+        || id.eq_ignore_ascii_case("connectormod")
+        || id.eq_ignore_ascii_case("sinytra_connector")
+        || info.dependencies.iter().any(|d| {
+            d.kind == "provides"
+                && (d.mod_id.eq_ignore_ascii_case("connector")
+                    || d.mod_id.eq_ignore_ascii_case("connectormod")
+                    || d.mod_id.eq_ignore_ascii_case("sinytra_connector"))
+        })
+}
+
+pub(crate) fn allows_fabric_bridge(target: &str, has_connector: bool) -> bool {
+    has_connector && matches!(target.trim().to_ascii_lowercase().as_str(), "neoforge" | "forge")
+}
+
+pub(crate) fn mod_compatible_with_target(
+    info: &ModInfo,
+    target: &str,
+    has_connector: bool,
+) -> bool {
+    let loaders = info.all_loaders();
+    if loaders.is_empty() {
+        return false;
+    }
     let target = target.trim().to_ascii_lowercase();
-    matches!(target.as_str(), "" | "mixed" | "all") || target == loader.as_str()
+    if matches!(target.as_str(), "" | "mixed" | "all") {
+        return true;
+    }
+    loaders.iter().any(|l| l.as_str() == target)
+        || (allows_fabric_bridge(&target, has_connector)
+            && loaders.iter().any(|l| *l == ModLoader::Fabric))
+}
+
+pub(crate) fn effective_loader_for_target<'a>(
+    info: &'a ModInfo,
+    target: &str,
+    has_connector: bool,
+) -> Option<&'a str> {
+    let target = target.trim().to_ascii_lowercase();
+    if matches!(target.as_str(), "" | "mixed" | "all") {
+        return (info.loader != ModLoader::Unknown).then_some(info.loader.as_str());
+    }
+    if info.loader.as_str() == target {
+        return Some(info.loader.as_str());
+    }
+    if let Some(found) = info
+        .supported_loaders
+        .iter()
+        .find(|l| l.as_str() == target)
+    {
+        return Some(found.as_str());
+    }
+    if allows_fabric_bridge(&target, has_connector) && info.supports_loader("fabric") {
+        return Some("fabric");
+    }
+    None
+}
+
+pub(crate) fn dep_applies_to_target(
+    info: &ModInfo,
+    dep: &ModDependency,
+    target: &str,
+    has_connector: bool,
+) -> bool {
+    match dep.loader.as_deref() {
+        None => true,
+        Some(dep_loader) => effective_loader_for_target(info, target, has_connector)
+            .is_some_and(|effective| dep_loader.eq_ignore_ascii_case(effective)),
+    }
+}
+
+pub(crate) fn fabric_api_satisfied<F: Fn(&str) -> bool>(has_key: F) -> bool {
+    has_key("fabric-api") || has_key("fabric_api") || has_key("fabric")
 }
 
 #[derive(PartialOrd, Ord, PartialEq, Eq)]
@@ -225,11 +298,15 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
         }
     }
 
+    let has_connector = enabled_mods
+        .iter()
+        .any(|m| is_sinytra_connector(&m.mod_info));
+
     // 2. Detect loader mismatch with preset loader
     let mut mismatched = Vec::new();
     for item in &enabled_mods {
         if item.mod_info.loader != ModLoader::Unknown
-            && !loader_compatible(preset_loader, &item.mod_info.loader)
+            && !mod_compatible_with_target(&item.mod_info, preset_loader, has_connector)
         {
             mismatched.push(item);
         }
@@ -254,14 +331,18 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
     let mut providers: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     for m in &enabled_mods {
         let info = &m.mod_info;
-        if info.loader == ModLoader::Unknown || !loader_compatible(preset_loader, &info.loader) {
+        if info.loader == ModLoader::Unknown
+            || !mod_compatible_with_target(info, preset_loader, has_connector)
+        {
             continue;
         }
         providers
             .entry(info.mod_id.to_ascii_lowercase())
             .or_default()
             .push((&info.version, &m.mod_hash));
-        for dep in info.dependencies.iter().filter(|d| d.kind == "provides") {
+        for dep in info.dependencies.iter().filter(|d| {
+            d.kind == "provides" && dep_applies_to_target(info, d, preset_loader, has_connector)
+        }) {
             providers
                 .entry(dep.mod_id.to_ascii_lowercase())
                 .or_default()
@@ -271,15 +352,28 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
     let mut missing_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     for item in &enabled_mods {
+        if item.mod_info.loader != ModLoader::Unknown
+            && !mod_compatible_with_target(&item.mod_info, preset_loader, has_connector)
+        {
+            continue;
+        }
         for dep in &item.mod_info.dependencies {
-            if !dep.mandatory || dep.kind != "depends" {
+            if !dep.mandatory
+                || dep.kind != "depends"
+                || !dep_applies_to_target(&item.mod_info, dep, preset_loader, has_connector)
+            {
                 continue;
             }
             let dep_lower = dep.mod_id.to_lowercase();
             if dep_lower.is_empty() || runtime_id(&dep_lower) {
                 continue;
             }
-            if let Some(found) = providers.get(&dep_lower) {
+            let found = providers.get(&dep_lower).or_else(|| {
+                exact_manifest_aliases(&dep_lower)
+                    .into_iter()
+                    .find_map(|alias| providers.get(&alias))
+            });
+            if let Some(found) = found {
                 if found
                     .iter()
                     .all(|(v, _)| version_matches(v, &dep.version_range) == Some(false))
@@ -297,7 +391,9 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
                             .collect(),
                     });
                 }
-            } else if !(fabric_component(&dep_lower) && providers.contains_key("fabric-api")) {
+            } else if !(fabric_component(&dep_lower)
+                && fabric_api_satisfied(|k| providers.contains_key(k)))
+            {
                 missing_map
                     .entry(dep.mod_id.clone())
                     .or_default()

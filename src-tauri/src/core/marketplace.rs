@@ -792,17 +792,36 @@ pub async fn get_project_versions(
         let loader = loader
             .filter(|s| !matches!(s.trim(), "" | "mixed" | "all"))
             .unwrap_or(&summary.loader);
-        for m in db.get_preset_mods(pid)?.into_iter().filter(|m| {
-            m.enabled
-                && m.mod_info.loader != ModLoader::Unknown
-                && crate::core::analyzer::loader_compatible(loader, &m.mod_info.loader)
+        let enabled: Vec<_> = db
+            .get_preset_mods(pid)?
+            .into_iter()
+            .filter(|m| m.enabled)
+            .collect();
+        let has_connector = enabled
+            .iter()
+            .any(|m| crate::core::analyzer::is_sinytra_connector(&m.mod_info));
+        for m in enabled.into_iter().filter(|m| {
+            m.mod_info.loader != ModLoader::Unknown
+                && crate::core::analyzer::mod_compatible_with_target(
+                    &m.mod_info,
+                    loader,
+                    has_connector,
+                )
         }) {
             installed_tokens.insert(m.mod_info.mod_id.to_lowercase());
             installed_tokens.extend(
                 m.mod_info
                     .dependencies
                     .iter()
-                    .filter(|d| d.kind == "provides")
+                    .filter(|d| {
+                        d.kind == "provides"
+                            && crate::core::analyzer::dep_applies_to_target(
+                                &m.mod_info,
+                                d,
+                                loader,
+                                has_connector,
+                            )
+                    })
                     .map(|d| d.mod_id.to_lowercase()),
             );
         }
@@ -1900,7 +1919,11 @@ fn ingest(
     let mut parsed = parse_mod_from_file(path, String::new(), path.metadata()?.len());
     if let Some(id) = required {
         if !crate::core::dep_resolver::provides_id(&parsed.info, id)
-            || !crate::core::analyzer::loader_compatible(loader.unwrap_or(""), &parsed.info.loader)
+            || !crate::core::analyzer::mod_compatible_with_target(
+                &parsed.info,
+                loader.unwrap_or(""),
+                false,
+            )
         {
             return Err(AppError::InvalidInput(format!(
                 "下载的 JAR 未提供兼容依赖 {id}"
@@ -2159,11 +2182,18 @@ where
             index.mark_info(info, req.loader.as_deref());
         }
         let mut checked = HashSet::new();
+        let target_loader = req.loader.as_deref().unwrap_or("");
         for parent in &parsed {
             for d in &parent.dependencies {
                 let id = &d.mod_id;
                 if !d.mandatory
                     || d.kind != "depends"
+                    || !crate::core::analyzer::dep_applies_to_target(
+                        parent,
+                        d,
+                        target_loader,
+                        index.has_connector,
+                    )
                     || is_builtin_mod_id(id)
                     || index.has_id(id)
                     || !checked.insert(id.to_ascii_lowercase())

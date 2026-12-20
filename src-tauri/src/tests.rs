@@ -863,6 +863,7 @@ versionRange="[1.0.0,)"
         version_range: "[0.6.8,0.6.9)".into(),
         mandatory: true,
         kind: "depends".into(),
+        loader: None,
     }];
     db.upsert_mod(&stale_info).unwrap();
     db.set_setting("mod_parser_version", None).unwrap();
@@ -2308,4 +2309,420 @@ fn test_detect_image_mime_types() {
     assert_eq!(detect_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
     assert_eq!(detect_image_mime(b"plain text"), None);
     assert_eq!(detect_image_mime(b""), None);
+}
+
+fn build_zip_bytes_for_test(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default();
+        for (name, data) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn test_neoforge_toml_provides_and_nested_ffapi_modules() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let inner_base = build_zip_bytes_for_test(&[
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nImplementation-Version: 0.4.42+d1308ded19\r\n\r\n",
+        ),
+        (
+            "META-INF/neoforge.mods.toml",
+            br#"
+modLoader = "javafml"
+loaderVersion = "[1,)"
+[[mods]]
+modId = "fabric_api_base"
+version = "${file.jarVersion}"
+displayName = "Forgified Fabric API Base"
+provides = ["fabric-api-base"]
+"#,
+        ),
+    ]);
+    let jij_meta = r#"{"jars":[{"identifier":{"group":"org.sinytra.forgified-fabric-api","artifact":"fabric-api-base"},"path":"META-INF/jars/fabric-api-base-0.4.42.jar"}]}"#;
+    let ffapi_jar = create_test_jar(
+        &src,
+        "forgified-fabric-api-0.107.0+2.0.25+1.21.1.jar",
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nImplementation-Version: 0.107.0+2.0.25+1.21.1\r\n\r\n",
+            ),
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "lowcodefml"
+loaderVersion = "[1,)"
+[[mods]]
+modId = "fabric_api"
+version = "${file.jarVersion}"
+displayName = "Forgified Fabric API"
+provides = ["fabric", "fabric-api"]
+"#,
+            ),
+            ("META-INF/jarjar/metadata.json", jij_meta.as_bytes()),
+            ("META-INF/jars/fabric-api-base-0.4.42.jar", &inner_base),
+        ],
+    );
+
+    let (h, sz) = CasStorage::hash_file(&ffapi_jar).unwrap();
+    let parsed = parse_mod_from_file(&ffapi_jar, h, sz);
+    assert_eq!(parsed.info.loader, ModLoader::Neoforge);
+    assert_eq!(parsed.info.mod_id, "fabric_api");
+    let provides: Vec<&str> = parsed
+        .info
+        .dependencies
+        .iter()
+        .filter(|d| d.kind == "provides")
+        .map(|d| d.mod_id.as_str())
+        .collect();
+    assert!(provides.contains(&"fabric"), "expected provides `fabric`, got: {provides:?}");
+    assert!(provides.contains(&"fabric-api"), "expected provides `fabric-api`, got: {provides:?}");
+    assert!(
+        provides.contains(&"fabric_api_base"),
+        "expected provides `fabric_api_base`, got: {provides:?}"
+    );
+    assert!(
+        provides.contains(&"fabric-api-base"),
+        "expected provides `fabric-api-base`, got: {provides:?}"
+    );
+}
+
+#[test]
+fn test_multiloader_universal_jar_neoforge_and_fabric_presets() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    // Multi-loader universal jar like worldedit-mod-7.3.8.jar (both fabric.mod.json and neoforge.mods.toml)
+    let worldedit_jar = create_test_jar(
+        &src,
+        "worldedit-mod-7.3.8.jar",
+        &[
+            (
+                "fabric.mod.json",
+                br#"{
+                  "schemaVersion": 1,
+                  "id": "worldedit",
+                  "version": "7.3.8",
+                  "name": "WorldEdit",
+                  "depends": {
+                    "fabricloader": ">=0.4.0",
+                    "fabric-api-base": "*",
+                    "fabric-command-api-v2": "*"
+                  }
+                }"#,
+            ),
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "javafml"
+loaderVersion = "[3,)"
+[[mods]]
+modId = "worldedit"
+version = "7.3.8"
+displayName = "WorldEdit"
+[[dependencies.worldedit]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21,1.22)"
+[[dependencies.worldedit]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.0.16-beta,)"
+"#,
+            ),
+        ],
+    );
+
+    // Multi-loader jar with outer fabric.mod.json + jarjar NeoForge inner jar like CustomWindowTitle
+    let cwt_neo_inner = build_zip_bytes_for_test(&[(
+        "META-INF/neoforge.mods.toml",
+        br#"
+modLoader = "javafml"
+loaderVersion = "[4,)"
+[[mods]]
+modId = "customwindowtitle"
+version = "1.4.1"
+displayName = "Custom Window Title"
+"#,
+    )]);
+    let cwt_jij = r#"{"jars":[{"identifier":{"group":"com.chylex.customwindowtitle","artifact":"customwindowtitle"},"path":"jars/CustomWindowTitle-NeoForge.jar"}]}"#;
+    let cwt_jar = create_test_jar(
+        &src,
+        "CustomWindowTitle-1.21.4+v1.4.1.jar",
+        &[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"customwindowtitle_multiloader","name":"Custom Window Title (Multiloader)","version":"1.4.1"}"#,
+            ),
+            ("META-INF/jarjar/metadata.json", cwt_jij.as_bytes()),
+            ("jars/CustomWindowTitle-NeoForge.jar", &cwt_neo_inner),
+        ],
+    );
+
+    let neo_preset = db
+        .create_preset(&CreatePresetInput {
+            name: "NeoForge Pack".into(),
+            description: String::new(),
+            mc_version: "1.21.1".into(),
+            loader: "neoforge".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+    let fab_preset = db
+        .create_preset(&CreatePresetInput {
+            name: "Fabric Pack".into(),
+            description: String::new(),
+            mc_version: "1.21.1".into(),
+            loader: "fabric".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+
+    import_jar_paths(
+        &db,
+        &storage,
+        &[worldedit_jar.clone(), cwt_jar.clone()],
+        Some(&neo_preset.id),
+        |_| {},
+    )
+    .unwrap();
+    import_jar_paths(&db, &storage, &[worldedit_jar], Some(&fab_preset.id), |_| {}).unwrap();
+
+    // NeoForge preset: zero loader mismatch, zero missing Fabric deps!
+    let neo_mods = db.get_preset_mods(&neo_preset.id).unwrap();
+    let neo_issues = analyze_preset("neoforge", &neo_mods);
+    assert!(
+        neo_issues.is_empty(),
+        "universal jars in NeoForge preset should have 0 issues, got: {neo_issues:?}"
+    );
+
+    // Fabric preset: zero loader mismatch, AND Fabric-side deps ARE checked!
+    let fab_mods = db.get_preset_mods(&fab_preset.id).unwrap();
+    let fab_issues = analyze_preset("fabric", &fab_mods);
+    assert!(
+        fab_issues.iter().all(|i| i.kind != "loader_mismatch"),
+        "universal jar should be compatible with Fabric preset, got: {fab_issues:?}"
+    );
+    assert!(
+        fab_issues
+            .iter()
+            .any(|i| i.kind == "missing_dependency" && i.message.contains("fabric-api-base")),
+        "Fabric preset should still check Fabric-side deps of universal jar, got: {fab_issues:?}"
+    );
+}
+
+#[test]
+fn test_neoforge_sinytra_connector_with_ffapi_cloth_config_and_fabric_mods() {
+    use crate::core::dep_resolver::{resolve_missing_preset_dependencies, LocalInstallIndex};
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    // 1. Sinytra Connector (jarjar outer wrapping inner connector mod)
+    let connector_inner = build_zip_bytes_for_test(&[(
+        "META-INF/neoforge.mods.toml",
+        br#"
+modLoader = "javafml"
+loaderVersion = "*"
+[[mods]]
+modId = "connector"
+version = "2.0.0-beta.7+1.21.1"
+displayName = "Sinytra Connector"
+"#,
+    )]);
+    let connector_jij = r#"{"jars":[{"identifier":{"group":"org.sinytra","artifact":"connector-mod"},"path":"META-INF/jarjar/org.sinytra.connector-mod.jar"}]}"#;
+    let connector_jar = create_test_jar(
+        &src,
+        "connector-2.0.0-beta.7+1.21.1-full.jar",
+        &[
+            ("META-INF/jarjar/metadata.json", connector_jij.as_bytes()),
+            ("META-INF/jarjar/org.sinytra.connector-mod.jar", &connector_inner),
+        ],
+    );
+
+    // 2. Forgified Fabric API with `provides = ["fabric", "fabric-api"]` and nested `fabric-api-base`
+    let ffapi_base = build_zip_bytes_for_test(&[(
+        "META-INF/neoforge.mods.toml",
+        br#"
+modLoader = "javafml"
+loaderVersion = "[1,)"
+[[mods]]
+modId = "fabric_api_base"
+version = "0.4.42"
+displayName = "Forgified Fabric API Base"
+provides = ["fabric-api-base"]
+"#,
+    )]);
+    let ffapi_jij = r#"{"jars":[{"identifier":{"group":"org.sinytra.forgified-fabric-api","artifact":"fabric-api-base"},"path":"META-INF/jars/fabric-api-base.jar"}]}"#;
+    let ffapi_jar = create_test_jar(
+        &src,
+        "forgified-fabric-api-0.107.0+2.0.25+1.21.1.jar",
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"
+modLoader = "lowcodefml"
+loaderVersion = "[1,)"
+[[mods]]
+modId = "fabric_api"
+version = "0.107.0"
+displayName = "Forgified Fabric API"
+provides = ["fabric", "fabric-api"]
+"#,
+            ),
+            ("META-INF/jarjar/metadata.json", ffapi_jij.as_bytes()),
+            ("META-INF/jars/fabric-api-base.jar", &ffapi_base),
+        ],
+    );
+
+    // 3. Cloth Config NeoForge (`modId = "cloth_config"`)
+    let cloth_jar = create_test_jar(
+        &src,
+        "cloth-config-15.0.140-neoforge.jar",
+        &[(
+            "META-INF/neoforge.mods.toml",
+            br#"
+modLoader = "javafml"
+loaderVersion = "[1,)"
+[[mods]]
+modId = "cloth_config"
+version = "15.0.140"
+displayName = "Cloth Config v15 API"
+"#,
+        )],
+    );
+
+    // 4. Fabric mods running via Sinytra Connector
+    let tcd_jar = create_test_jar(
+        &src,
+        "tcdcommons-3.12.5+fabric-1.21.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"tcdcommons","version":"3.12.5","name":"TCD Commons API","depends":{"fabric-api":"*"}}"#,
+        )],
+    );
+    let betterstats_jar = create_test_jar(
+        &src,
+        "betterstats-3.13.8+fabric-1.21.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"betterstats","version":"3.13.8","name":"Better Statistics Screen","depends":{"fabric-api":"*","tcdcommons":">=3.12.2"}}"#,
+        )],
+    );
+    let bubbles_jar = create_test_jar(
+        &src,
+        "make_bubbles_pop-0.3.0-fabric.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"make_bubbles_pop","version":"0.3.0","name":"Make Bubbles Pop","depends":{"fabric":"*"}}"#,
+        )],
+    );
+    let status_bars_jar = create_test_jar(
+        &src,
+        "status-effect-bars-1.0.6.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"status-effect-bars","version":"1.0.6","name":"Status Effect Bars","depends":{"cloth-config2":"*"}}"#,
+        )],
+    );
+
+    let preset = db
+        .create_preset(&CreatePresetInput {
+            name: "NeoForge Connector Pack".into(),
+            description: String::new(),
+            mc_version: "1.21.1".into(),
+            loader: "neoforge".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+
+    import_jar_paths(
+        &db,
+        &storage,
+        &[
+            connector_jar,
+            ffapi_jar,
+            cloth_jar,
+            tcd_jar,
+            betterstats_jar,
+            bubbles_jar.clone(),
+            status_bars_jar,
+        ],
+        Some(&preset.id),
+        |_| {},
+    )
+    .unwrap();
+
+    let mods = db.get_preset_mods(&preset.id).unwrap();
+    let issues = analyze_preset("neoforge", &mods);
+    assert!(
+        issues.is_empty(),
+        "NeoForge + Sinytra Connector + FFAPI pack should have 0 issues, got: {issues:?}"
+    );
+
+    let index =
+        LocalInstallIndex::try_build(&db, "preset", Some(&preset.id), None, Some("neoforge"))
+            .unwrap();
+    for expected in ["fabric", "fabric-api", "fabric-api-base", "tcdcommons", "cloth-config2"] {
+        assert!(
+            index.has_id(expected),
+            "LocalInstallIndex should recognize `{expected}` as satisfied"
+        );
+    }
+
+    let plan = tauri::async_runtime::block_on(resolve_missing_preset_dependencies(
+        &db,
+        &preset.id,
+        None,
+    ))
+    .unwrap();
+    assert!(
+        plan.items.is_empty(),
+        "resolve_missing_preset_dependencies should report 0 pending items, got: {:?}",
+        plan.items
+    );
+
+    // Non-connector NeoForge preset with a mistaken Fabric-only mod should report loader_mismatch,
+    // NOT bogus `missing_dependency` for `fabric`!
+    let plain_neo = db
+        .create_preset(&CreatePresetInput {
+            name: "Plain NeoForge".into(),
+            description: String::new(),
+            mc_version: "1.21.1".into(),
+            loader: "neoforge".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+    import_jar_paths(&db, &storage, &[bubbles_jar], Some(&plain_neo.id), |_| {}).unwrap();
+    let plain_mods = db.get_preset_mods(&plain_neo.id).unwrap();
+    let plain_issues = analyze_preset("neoforge", &plain_mods);
+    assert!(
+        plain_issues.iter().any(|i| i.kind == "loader_mismatch"),
+        "non-connector NeoForge preset should warn loader_mismatch for Fabric mod"
+    );
+    assert!(
+        plain_issues.iter().all(|i| i.kind != "missing_dependency"),
+        "non-connector NeoForge preset should not report bogus missing_dependency for incompatible Fabric mod: {plain_issues:?}"
+    );
 }

@@ -43,6 +43,8 @@ pub struct ModDependency {
     pub version_range: String,
     pub mandatory: bool,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +57,8 @@ pub struct ModInfo {
     pub description: String,
     pub authors: Vec<String>,
     pub loader: ModLoader,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_loaders: Vec<ModLoader>,
     pub mc_version: Option<String>,
     pub license: Option<String>,
     pub homepage: Option<String>,
@@ -66,6 +70,29 @@ pub struct ModInfo {
     pub imported_at: String,
     pub preset_count: usize,
     pub preset_names: Vec<String>,
+}
+
+impl ModInfo {
+    pub fn all_loaders(&self) -> Vec<ModLoader> {
+        let mut out = Vec::new();
+        if self.loader != ModLoader::Unknown {
+            out.push(self.loader.clone());
+        }
+        for l in &self.supported_loaders {
+            if *l != ModLoader::Unknown && !out.contains(l) {
+                out.push(l.clone());
+            }
+        }
+        out
+    }
+
+    pub fn supports_loader(&self, target: &str) -> bool {
+        let target = target.trim().to_ascii_lowercase();
+        if matches!(target.as_str(), "" | "mixed" | "all") {
+            return true;
+        }
+        self.all_loaders().iter().any(|l| l.as_str() == target)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

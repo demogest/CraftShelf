@@ -11,6 +11,7 @@ export interface ModDependency {
   versionRange: string;
   mandatory: boolean;
   kind: string;
+  loader?: string | null;
 }
 
 export interface ModInfo {
@@ -21,6 +22,7 @@ export interface ModInfo {
   description: string;
   authors: string[];
   loader: ModLoader;
+  supportedLoaders?: ModLoader[];
   mcVersion: string | null;
   license: string | null;
   homepage: string | null;

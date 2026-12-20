@@ -147,6 +147,7 @@ impl Database {
                     default_file_name TEXT NOT NULL,
                     has_icon INTEGER NOT NULL DEFAULT 0,
                     dependencies_json TEXT NOT NULL,
+                    supported_loaders_json TEXT NOT NULL DEFAULT '[]',
                     imported_at TEXT NOT NULL
                 );
 
@@ -223,6 +224,24 @@ impl Database {
                     WHERE account_type = 'microsoft';
                 ",
             )?;
+            let has_supported_loaders: bool = {
+                let mut stmt = conn.prepare("PRAGMA table_info(mods)")?;
+                let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for col in cols {
+                    if col?.eq_ignore_ascii_case("supported_loaders_json") {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_supported_loaders {
+                conn.execute(
+                    "ALTER TABLE mods ADD COLUMN supported_loaders_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )?;
+            }
             Ok(())
         })
     }

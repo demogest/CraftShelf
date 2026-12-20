@@ -11,7 +11,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 /// Bump whenever metadata/JiJ/icon parsing improves so existing cached mods in SQLite auto-refresh once on startup.
-pub const MOD_PARSER_VERSION: &str = "5";
+pub const MOD_PARSER_VERSION: &str = "6";
 
 #[derive(Debug, Clone)]
 pub struct ParsedMod {
@@ -97,6 +97,7 @@ fn provide(id: &str, version: &str) -> ModDependency {
         version_range: version.to_owned(),
         mandatory: false,
         kind: "provides".into(),
+        loader: None,
     }
 }
 
@@ -111,9 +112,11 @@ const DESCRIPTORS: &[&str] = &[
 fn collect_embedded_provides<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     doc: Option<&JsonValue>,
+    include_jarjar: bool,
     budget: &mut ArchiveBudget,
     depth: u8,
 ) -> Vec<ModDependency> {
+    const MAX_NESTED_JARS: usize = 128;
     let mut provided = Vec::new();
     if let Some(arr) = doc.and_then(|d| d["provides"].as_array()) {
         for item in arr {
@@ -126,7 +129,7 @@ fn collect_embedded_provides<R: Read + std::io::Seek>(
             }
         }
     }
-    if depth >= 2 || budget.jars >= 64 {
+    if depth >= 2 || budget.jars >= MAX_NESTED_JARS {
         return provided;
     }
 
@@ -134,7 +137,7 @@ fn collect_embedded_provides<R: Read + std::io::Seek>(
     let mut seen = HashSet::new();
     let mut enqueue = |path: &str, artifact: Option<&str>| {
         let name = path.trim().trim_start_matches('/').trim_start_matches("./");
-        if paths.len() < 64
+        if paths.len() < MAX_NESTED_JARS
             && name.to_ascii_lowercase().ends_with(".jar")
             && seen.insert(name.to_owned())
         {
@@ -142,35 +145,37 @@ fn collect_embedded_provides<R: Read + std::io::Seek>(
         }
     };
     if let Some(jars) = doc.and_then(|d| d["jars"].as_array()) {
-        for jar in jars.iter().take(64) {
+        for jar in jars.iter().take(MAX_NESTED_JARS) {
             if let Some(path) = jar.as_str().or_else(|| jar["file"].as_str()) {
                 enqueue(path, None);
             }
         }
     }
-    if let Some(meta) = read_zip_text(archive, "META-INF/jarjar/metadata.json")
-        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
-    {
-        if let Some(jars) = meta["jars"].as_array() {
-            for jar in jars.iter().take(64) {
-                if let Some(path) = jar["path"].as_str() {
-                    enqueue(path, jar["identifier"]["artifact"].as_str());
+    if include_jarjar {
+        if let Some(meta) = read_zip_text(archive, "META-INF/jarjar/metadata.json")
+            .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok())
+        {
+            if let Some(jars) = meta["jars"].as_array() {
+                for jar in jars.iter().take(MAX_NESTED_JARS) {
+                    if let Some(path) = jar["path"].as_str() {
+                        enqueue(path, jar["identifier"]["artifact"].as_str());
+                    }
                 }
             }
         }
-    }
-    for name_res in archive.file_names().take(4096 - budget.scanned) {
-        budget.scanned += 1;
-        let Ok(name) = name_res else {
-            continue;
-        };
-        if name.to_ascii_lowercase().starts_with("meta-inf/jarjar/") {
-            enqueue(name.as_ref(), None);
+        for name_res in archive.file_names().take(4096 - budget.scanned) {
+            budget.scanned += 1;
+            let Ok(name) = name_res else {
+                continue;
+            };
+            if name.to_ascii_lowercase().starts_with("meta-inf/jarjar/") {
+                enqueue(name.as_ref(), None);
+            }
         }
     }
     for (name, artifact) in paths {
         let remaining = (48 * 1024 * 1024u64).saturating_sub(budget.nested_bytes);
-        if budget.jars >= 64 || remaining == 0 {
+        if budget.jars >= MAX_NESTED_JARS || remaining == 0 {
             break;
         }
         budget.jars += 1;
@@ -216,7 +221,12 @@ fn collect_embedded_provides<R: Read + std::io::Seek>(
             );
         }
     }
-    provided.sort_by(|a, b| a.mod_id.cmp(&b.mod_id));
+    provided.sort_by(|a, b| {
+        a.mod_id
+            .cmp(&b.mod_id)
+            .then_with(|| a.version_range.cmp(&b.version_range))
+            .then_with(|| a.loader.cmp(&b.loader))
+    });
     provided.dedup();
     provided
 }
@@ -280,6 +290,109 @@ pub fn upgrade_cached_mods_metadata(db: &Database, storage: &CasStorage) -> bool
     updated
 }
 
+fn filename_loader_hint(file_name: &str) -> Option<ModLoader> {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains("neoforge") {
+        Some(ModLoader::Neoforge)
+    } else if lower.contains("fabric") {
+        Some(ModLoader::Fabric)
+    } else if lower.contains("quilt") {
+        Some(ModLoader::Quilt)
+    } else if lower.contains("forge") {
+        Some(ModLoader::Forge)
+    } else {
+        None
+    }
+}
+
+fn loader_priority(loader: &ModLoader) -> u8 {
+    match loader {
+        ModLoader::Neoforge => 0,
+        ModLoader::Forge => 1,
+        ModLoader::Fabric => 2,
+        ModLoader::Quilt => 3,
+        ModLoader::ForgeLegacy => 4,
+        ModLoader::Unknown => 5,
+    }
+}
+
+fn merge_multiloader_candidates(mut candidates: Vec<ParsedMod>, file_name: &str) -> ParsedMod {
+    let hinted = filename_loader_hint(file_name);
+    let primary_idx = hinted
+        .as_ref()
+        .and_then(|hint| candidates.iter().position(|c| &c.info.loader == hint))
+        .unwrap_or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| {
+                    let is_wrapper = c
+                        .info
+                        .mod_id
+                        .to_ascii_lowercase()
+                        .ends_with("_multiloader");
+                    (is_wrapper, loader_priority(&c.info.loader))
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+
+    let mut primary = candidates.swap_remove(primary_idx);
+    let primary_loader_str = primary.info.loader.as_str().to_string();
+    let mut supported_loaders = vec![primary.info.loader.clone()];
+
+    for dep in &mut primary.info.dependencies {
+        if dep.loader.is_none() {
+            dep.loader = Some(primary_loader_str.clone());
+        }
+    }
+
+    for other in candidates {
+        let other_loader = other.info.loader.clone();
+        let other_loader_str = other_loader.as_str().to_string();
+        if other_loader != ModLoader::Unknown && !supported_loaders.contains(&other_loader) {
+            supported_loaders.push(other_loader);
+        }
+        if primary.icon_bytes.is_none() && other.icon_bytes.is_some() {
+            primary.icon_bytes = other.icon_bytes;
+            primary.info.has_icon = true;
+        }
+        if primary.info.mc_version.is_none() && other.info.mc_version.is_some() {
+            primary.info.mc_version = other.info.mc_version;
+        }
+        if !other.info.mod_id.is_empty()
+            && !other.info.mod_id.eq_ignore_ascii_case(&primary.info.mod_id)
+        {
+            primary.info.dependencies.push(ModDependency {
+                mod_id: other.info.mod_id,
+                version_range: other.info.version,
+                mandatory: false,
+                kind: "provides".into(),
+                loader: Some(other_loader_str.clone()),
+            });
+        }
+        for mut dep in other.info.dependencies {
+            if dep.loader.is_none() {
+                dep.loader = Some(other_loader_str.clone());
+            }
+            primary.info.dependencies.push(dep);
+        }
+    }
+
+    let mut seen_deps = HashSet::new();
+    primary.info.dependencies.retain(|d| {
+        seen_deps.insert((
+            d.kind.clone(),
+            d.mod_id.to_ascii_lowercase(),
+            d.version_range.clone(),
+            d.mandatory,
+            d.loader.clone(),
+        ))
+    });
+    primary.info.supported_loaders = supported_loaders;
+    primary
+}
+
 fn parse_from_archive<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     hash: String,
@@ -289,6 +402,8 @@ fn parse_from_archive<R: Read + std::io::Seek>(
     depth: u8,
 ) -> ParsedMod {
     let manifest = read_manifest(archive);
+    let mut candidates: Vec<ParsedMod> = Vec::new();
+    let mut has_root_forge_toml = false;
 
     for (path, quilt) in [("fabric.mod.json", false), ("quilt.mod.json", true)] {
         let Some(doc) = read_zip_text(archive, path)
@@ -307,11 +422,10 @@ fn parse_from_archive<R: Read + std::io::Seek>(
             } else {
                 Some(&doc)
             };
-            parsed
-                .info
-                .dependencies
-                .extend(collect_embedded_provides(archive, loader, budget, depth));
-            return parsed;
+            parsed.info.dependencies.extend(collect_embedded_provides(
+                archive, loader, false, budget, depth,
+            ));
+            candidates.push(parsed);
         }
     }
 
@@ -325,11 +439,11 @@ fn parse_from_archive<R: Read + std::io::Seek>(
             file_size,
             &file_name,
         ) {
-            parsed
-                .info
-                .dependencies
-                .extend(collect_embedded_provides(archive, None, budget, depth));
-            return parsed;
+            has_root_forge_toml = true;
+            parsed.info.dependencies.extend(collect_embedded_provides(
+                archive, None, true, budget, depth,
+            ));
+            candidates.push(parsed);
         }
     }
 
@@ -343,17 +457,19 @@ fn parse_from_archive<R: Read + std::io::Seek>(
             file_size,
             &file_name,
         ) {
-            parsed
-                .info
-                .dependencies
-                .extend(collect_embedded_provides(archive, None, budget, depth));
-            return parsed;
+            has_root_forge_toml = true;
+            if !candidates.iter().any(|c| c.info.loader == parsed.info.loader) {
+                parsed.info.dependencies.extend(collect_embedded_provides(
+                    archive, None, true, budget, depth,
+                ));
+                candidates.push(parsed);
+            }
         }
     }
 
-    // Modern NeoForge/Forge GAMELIBRARY / standalone distribution jars often wrap the real mod
-    // inside META-INF/jarjar/metadata.json while placing a compatibility mcmod.info at outer root.
-    if depth < 2 {
+    // Modern NeoForge/Forge GAMELIBRARY / standalone distribution jars (and multiloader jars like
+    // CustomWindowTitle) often wrap the real NeoForge/Forge mod inside META-INF/jarjar/metadata.json.
+    if !has_root_forge_toml && depth < 2 {
         if let Some(mut parsed) = parse_primary_jarjar_mod(
             archive,
             &hash,
@@ -362,33 +478,42 @@ fn parse_from_archive<R: Read + std::io::Seek>(
             budget,
             depth,
         ) {
-            if parsed.icon_bytes.is_none() {
-                if let Some(raw) = read_zip_text(archive, "mcmod.info") {
-                    if let Some(legacy) =
-                        parse_legacy_mcmod(&raw, &manifest, archive, &hash, file_size, &file_name)
-                    {
-                        if legacy.icon_bytes.is_some() {
-                            parsed.icon_bytes = legacy.icon_bytes;
-                            parsed.info.has_icon = true;
+            if !candidates.iter().any(|c| c.info.loader == parsed.info.loader) {
+                if parsed.icon_bytes.is_none() {
+                    if let Some(raw) = read_zip_text(archive, "mcmod.info") {
+                        if let Some(legacy) = parse_legacy_mcmod(
+                            &raw, &manifest, archive, &hash, file_size, &file_name,
+                        ) {
+                            if legacy.icon_bytes.is_some() {
+                                parsed.icon_bytes = legacy.icon_bytes;
+                                parsed.info.has_icon = true;
+                            }
                         }
                     }
                 }
-            }
-            if parsed.icon_bytes.is_none() {
-                if let Some(bytes) = resolve_mod_icon_bytes(archive, &parsed.info.mod_id, &[]) {
-                    parsed.icon_bytes = Some(bytes);
-                    parsed.info.has_icon = true;
+                if parsed.icon_bytes.is_none() {
+                    if let Some(bytes) = resolve_mod_icon_bytes(archive, &parsed.info.mod_id, &[]) {
+                        parsed.icon_bytes = Some(bytes);
+                        parsed.info.has_icon = true;
+                    }
                 }
+                let primary_id = parsed.info.mod_id.to_ascii_lowercase();
+                let extra_provides: Vec<ModDependency> =
+                    collect_embedded_provides(archive, None, true, budget, depth)
+                        .into_iter()
+                        .filter(|d| !d.mod_id.eq_ignore_ascii_case(&primary_id))
+                        .collect();
+                parsed.info.dependencies.extend(extra_provides);
+                candidates.push(parsed);
             }
-            let primary_id = parsed.info.mod_id.to_ascii_lowercase();
-            let extra_provides: Vec<ModDependency> =
-                collect_embedded_provides(archive, None, budget, depth)
-                    .into_iter()
-                    .filter(|d| !d.mod_id.eq_ignore_ascii_case(&primary_id))
-                    .collect();
-            parsed.info.dependencies.extend(extra_provides);
-            return parsed;
         }
+    }
+
+    if candidates.len() == 1 {
+        return candidates.into_iter().next().unwrap();
+    }
+    if candidates.len() > 1 {
+        return merge_multiloader_candidates(candidates, &file_name);
     }
 
     if let Some(raw) = read_zip_text(archive, "mcmod.info") {
@@ -779,6 +904,7 @@ fn parse_fabric<R: Read + std::io::Seek>(
                 version_range: range,
                 mandatory: true,
                 kind: "depends".to_string(),
+                loader: None,
             });
         }
     }
@@ -795,6 +921,7 @@ fn parse_fabric<R: Read + std::io::Seek>(
             description,
             authors,
             loader: ModLoader::Fabric,
+            supported_loaders: Vec::new(),
             mc_version,
             license,
             homepage,
@@ -878,6 +1005,7 @@ fn parse_quilt<R: Read + std::io::Seek>(
                     version_range: "*".to_string(),
                     mandatory: true,
                     kind: "depends".to_string(),
+                    loader: None,
                 });
             } else if let Some(dep_id) = dep.get("id").and_then(|x| x.as_str()) {
                 let versions = match &dep["versions"] {
@@ -900,6 +1028,7 @@ fn parse_quilt<R: Read + std::io::Seek>(
                     version_range: versions,
                     mandatory: !optional,
                     kind: "depends".to_string(),
+                    loader: None,
                 });
             }
         }
@@ -917,6 +1046,7 @@ fn parse_quilt<R: Read + std::io::Seek>(
             description,
             authors,
             loader: ModLoader::Quilt,
+            supported_loaders: Vec::new(),
             mc_version,
             license,
             homepage,
@@ -931,6 +1061,22 @@ fn parse_quilt<R: Read + std::io::Seek>(
         },
         icon_bytes,
     })
+}
+
+fn resolve_toml_version(entry: &toml::Value, manifest: &HashMap<String, String>) -> String {
+    let raw_version = entry
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .trim();
+    if raw_version.contains("${file.jarVersion}") {
+        manifest
+            .get("implementation-version")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        raw_version.to_string()
+    }
 }
 
 fn parse_forge_toml<R: Read + std::io::Seek>(
@@ -957,19 +1103,7 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| mod_id.clone());
 
-    let raw_version = first
-        .get("version")
-        .and_then(|x| x.as_str())
-        .unwrap_or("unknown")
-        .trim();
-    let version = if raw_version.contains("${file.jarVersion}") {
-        manifest
-            .get("implementation-version")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string())
-    } else {
-        raw_version.to_string()
-    };
+    let version = resolve_toml_version(first, manifest);
 
     let description = first
         .get("description")
@@ -1010,22 +1144,35 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
     let mut mc_version = None;
     let mut dependencies = Vec::new();
 
-    // If a single jar declares multiple [[mods]] blocks, record secondary modIds as `provides`
-    for extra in mods.iter().skip(1) {
-        if let Some(extra_id) = extra.get("modId").and_then(|x| x.as_str()) {
-            let trimmed = extra_id.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&mod_id) {
-                dependencies.push(ModDependency {
-                    mod_id: trimmed.to_string(),
-                    version_range: extra
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("*")
-                        .to_string(),
-                    mandatory: false,
-                    kind: "provides".to_string(),
-                });
+    // Record secondary [[mods]] entries and explicit `provides` aliases (used by e.g. Forgified Fabric API)
+    for (idx, entry) in mods.iter().enumerate() {
+        let entry_version = resolve_toml_version(entry, manifest);
+        if idx > 0 {
+            if let Some(extra_id) = entry.get("modId").and_then(|x| x.as_str()) {
+                let trimmed = extra_id.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&mod_id) {
+                    dependencies.push(provide(trimmed, &entry_version));
+                }
             }
+        }
+        match entry.get("provides") {
+            Some(toml::Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(pid) = item.as_str() {
+                        let trimmed = pid.trim();
+                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&mod_id) {
+                            dependencies.push(provide(trimmed, &entry_version));
+                        }
+                    }
+                }
+            }
+            Some(toml::Value::String(pid)) => {
+                let trimmed = pid.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&mod_id) {
+                    dependencies.push(provide(trimmed, &entry_version));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1068,6 +1215,7 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
                     version_range: range,
                     mandatory,
                     kind: "depends".to_string(),
+                    loader: None,
                 });
             }
         }
@@ -1115,6 +1263,7 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
             description,
             authors,
             loader,
+            supported_loaders: Vec::new(),
             mc_version,
             license,
             homepage,
@@ -1209,6 +1358,7 @@ fn parse_legacy_mcmod<R: Read + std::io::Seek>(
                     version_range: "*".to_string(),
                     mandatory: true,
                     kind: "depends".to_string(),
+                    loader: None,
                 })
                 .collect::<Vec<_>>()
         })
@@ -1253,6 +1403,7 @@ fn parse_legacy_mcmod<R: Read + std::io::Seek>(
             description,
             authors,
             loader,
+            supported_loaders: Vec::new(),
             mc_version,
             license: None,
             homepage,
@@ -1305,6 +1456,7 @@ fn fallback_parsed_mod(
             description: "未能从压缩包中读取标准模组清单，按文件名自动识别。".to_string(),
             authors: Vec::new(),
             loader: ModLoader::Unknown,
+            supported_loaders: Vec::new(),
             mc_version: None,
             license: None,
             homepage: None,
