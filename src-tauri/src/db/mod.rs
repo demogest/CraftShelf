@@ -9,6 +9,36 @@ pub struct Database {
     conn: Mutex<Connection>,
 }
 
+#[cfg(test)]
+#[test]
+fn yggdrasil_migration_preserves_legacy_accounts_and_is_idempotent() -> AppResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE accounts (
+            id TEXT PRIMARY KEY, account_type TEXT NOT NULL, username TEXT NOT NULL,
+            uuid TEXT NOT NULL, xuid TEXT, ms_refresh_token_enc TEXT, mc_access_token_enc TEXT,
+            mc_token_expires_at TEXT, skin_url TEXT, has_avatar INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_used_at TEXT
+         );
+         INSERT INTO accounts (id, account_type, username, uuid, created_at, updated_at)
+         VALUES ('old', 'offline', 'Steve', 'uuid', 'then', 'then');",
+    )?;
+    for _ in 0..2 {
+        let db = Database::open(&path)?;
+        db.with_conn(|conn| {
+            let name: String = conn.query_row(
+                "SELECT username FROM accounts WHERE id='old' AND auth_server_url IS NULL
+                 AND auth_server_name IS NULL AND client_token_enc IS NULL AND prefetched_meta_b64 IS NULL",
+                [], |r| r.get(0),
+            )?;
+            assert_eq!(name, "Steve");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 impl Database {
     pub fn open(path: &Path) -> AppResult<Self> {
         let conn = Connection::open(path)?;
@@ -253,6 +283,20 @@ impl Database {
                     ON accounts(account_type, uuid)
                     WHERE account_type = 'microsoft';
                 ",
+            )?;
+            let mut stmt = conn.prepare("PRAGMA table_info(accounts)")?;
+            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for column in ["auth_server_url", "auth_server_name", "client_token_enc", "prefetched_meta_b64"] {
+                if !columns.iter().any(|name| name.eq_ignore_ascii_case(column)) {
+                    conn.execute(&format!("ALTER TABLE accounts ADD COLUMN {column} TEXT"), [])?;
+                }
+            }
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_yggdrasil_server_uuid
+                 ON accounts(auth_server_url, uuid COLLATE NOCASE) WHERE account_type = 'yggdrasil'",
+                [],
             )?;
             let has_supported_loaders: bool = {
                 let mut stmt = conn.prepare("PRAGMA table_info(mods)")?;
