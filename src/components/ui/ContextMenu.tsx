@@ -20,6 +20,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../../api/tauri";
+import { ModpackUpgradeModal } from "../modals/ModpackUpgradeModal";
 import { useAppStore } from "../../store/useAppStore";
 import type { ActionMenuItem } from "./ActionMenu";
 
@@ -128,6 +129,7 @@ export function GlobalContextMenu({
   onImportPresetClick,
 }: GlobalContextMenuProps) {
   const [menu, setMenu] = useState<ContextMenuPayload | null>(null);
+  const [upgrade, setUpgrade] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -270,6 +272,12 @@ export function GlobalContextMenu({
           icon: <FolderUp className="w-3.5 h-3.5" />,
           onSelect: onImportPresetClick,
         },
+        {
+          id: "app-upgrade-modpack",
+          label: "整合包升级",
+          icon: <RefreshCw className="w-3.5 h-3.5" />,
+          onSelect: () => setUpgrade(true),
+        },
       ];
 
       const gameModsDir = store.config?.gameModsDir;
@@ -386,6 +394,7 @@ export function GlobalContextMenu({
     }
   }, []);
 
+  if (upgrade) return <ModpackUpgradeModal onClose={() => setUpgrade(false)} />;
   if (!menu) return null;
 
   return createPortal(

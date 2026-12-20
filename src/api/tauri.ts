@@ -58,6 +58,10 @@ import type {
   MirrorTestResult,
   ModInfo,
   ModpackPreview,
+  InstalledModpack,
+  ModpackUpgradePreview,
+  ModpackUpgradeRequest,
+  ModpackUpgradeResult,
   ModUpdateItem,
   MsAuthConfigStatus,
   MsAuthStageEvent,
@@ -181,6 +185,13 @@ export const api = {
     invoke<string>("export_preset_text", { presetId, format }),
 
   // Universal & Multi-Launcher Modpack Import / Export
+  listInstalledModpacks: () => invoke<InstalledModpack[]>("list_installed_modpacks"),
+  checkModpackUpstreamUpdate: (installedId: string) =>
+    invoke<MarketVersionFile | null>("check_modpack_upstream_update", { installedId }),
+  previewModpackUpgrade: (installedId: string, newPackPath: string) =>
+    invoke<ModpackUpgradePreview>("preview_modpack_upgrade", { installedId, newPackPath }),
+  applyModpackUpgrade: (req: ModpackUpgradeRequest) =>
+    invoke<ModpackUpgradeResult>("apply_modpack_upgrade", { req }),
   previewModpack: (filePath: string) =>
     invoke<ModpackPreview>("preview_modpack", { filePath }),
   installModpack: (req: InstallModpackRequest) =>

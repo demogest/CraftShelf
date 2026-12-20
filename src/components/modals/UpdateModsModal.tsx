@@ -17,6 +17,7 @@ import type {
   ModUpdateV2, PresetSummary, ApplyUpdatesResultV2, PresetUpdateCheckResult, ReleaseChannel,
 } from "../../types";
 import { SnapshotModal } from "./SnapshotModal";
+import { ModpackUpgradeModal } from "./ModpackUpgradeModal";
 import { formatBytes } from "../../utils/format";
 import {
   createCheckingState,
@@ -46,13 +47,14 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
   const [result, setResult] = useState<ApplyUpdatesResultV2>();
   const [autoSnapshot, setAutoSnapshot] = useState(true);
   const [history, setHistory] = useState(false);
+  const [upgrade, setUpgrade] = useState(false);
   const [checkNonce, setCheckNonce] = useState(0);
   const mountedRef = useRef(true);
 
   const checking = checkState.status === "checking";
   const updates = checkState.updates;
 
-  useEscapeKey(onClose, applying || history);
+  useEscapeKey(onClose, applying || history || upgrade);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -120,6 +122,10 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
     }
   };
 
+  if (upgrade) {
+    return <ModpackUpgradeModal presetId={preset.id} onClose={onClose} />;
+  }
+
   if (history) {
     return <SnapshotModal preset={preset} initialId={result?.snapshotId ?? undefined}
       onClose={() => setHistory(false)}
@@ -169,6 +175,9 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
                 <option value="alpha">Alpha · 全部</option>
               </select>
             </label>
+            <button className="btn btn-secondary" disabled={applying} onClick={() => setUpgrade(true)}>
+              整合包升级
+            </button>
             <button className="btn btn-secondary" disabled={applying} onClick={() => setHistory(true)}>
               <History />{result?.snapshotId ? "查看 / 回滚快照" : "预设快照"}
             </button>

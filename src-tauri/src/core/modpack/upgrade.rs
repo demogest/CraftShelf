@@ -1,0 +1,1449 @@
+//! Upgrade plans are calculated from the package baseline, live state and an isolated target.
+//! The same plan is checked again under the storage write locks before committing.
+use super::{
+    archive::{is_disabled_jar_name, is_mod_jar_name},
+    detect::detect_and_parse_modpack,
+    installer, normalize_loader_kind,
+    remote::{build_modpack_download_client, download_remote_file_verified, DownloadVerifySpec},
+    ParsedModpack,
+};
+use crate::{
+    core::{
+        app_config::get_curseforge_api_key, fs_safety::safe_join, marketplace,
+        mod_parser::parse_mod_from_file, snapshots, storage::CasStorage,
+    },
+    db::{
+        queries::{write_pack, InstalledModpack},
+        Database,
+    },
+    error::{AppError, AppResult},
+    models::{CreatePresetInput, DownloadMarketModpackRequest, MarketVersionFile},
+};
+use chrono::Utc;
+use futures_util::{stream, StreamExt, TryStreamExt};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc, Mutex},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackMod {
+    file_name: String,
+    sha256: String,
+    mod_id: String,
+    version: String,
+    #[serde(default = "enabled_default")]
+    enabled: bool,
+}
+fn enabled_default() -> bool {
+    true
+}
+
+impl PackMod {
+    fn disk_name(&self) -> String {
+        if self.enabled && is_disabled_jar_name(&self.file_name) {
+            return self.file_name[..self.file_name.len() - ".disabled".len()].to_owned();
+        }
+        installer::disk_name(&self.file_name, self.enabled)
+    }
+
+    fn same_mod(&self, other: &Self) -> bool {
+        self.file_name.eq_ignore_ascii_case(&other.file_name)
+            || (!matches!(self.mod_id.as_str(), "" | "unknown") && self.mod_id == other.mod_id)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Override {
+    rel_path: String,
+    sha256: String,
+}
+
+fn origin(storage: &CasStorage, path: &Path) -> Option<DownloadMarketModpackRequest> {
+    let parent = path.parent()?;
+    if parent.parent()? != storage.data_dir().join("tmp_modpacks") {
+        return None;
+    }
+    let meta: DownloadMarketModpackRequest =
+        serde_json::from_slice(&fs::read(parent.join(".origin.json")).ok()?).ok()?;
+    (parent.join(&meta.file_name) == path
+        && matches!(meta.source.as_str(), "modrinth" | "curseforge"))
+    .then_some(meta)
+}
+
+fn baseline(
+    db: &Database,
+    files: &installer::BundledExtractOutcome,
+    dir: Option<&Path>,
+) -> AppResult<(Vec<PackMod>, Vec<Override>)> {
+    let mut mods = db.with_conn(|c| {
+        let mut stmt = c.prepare("SELECT mod_id,version FROM mods WHERE hash=?1")?;
+        let mut mods = Vec::new();
+        for (sha256, file_name, enabled) in &files.preset_mods {
+            mods.push(stmt.query_row([sha256], |r| {
+                Ok(PackMod {
+                    sha256: sha256.clone(),
+                    file_name: file_name.clone(),
+                    enabled: *enabled,
+                    mod_id: r.get(0)?,
+                    version: r.get(1)?,
+                })
+            })?);
+        }
+        Ok(mods)
+    })?;
+    mods.sort_by_key(|m| m.file_name.to_lowercase());
+    let mut overrides = Vec::new();
+    if let Some(dir) = dir {
+        for rel_path in &files.overrides {
+            let sha256 = CasStorage::hash_file(&safe_join(dir, rel_path)?)?.0;
+            overrides.push(Override {
+                rel_path: rel_path.clone(),
+                sha256,
+            });
+        }
+    }
+    overrides.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok((mods, overrides))
+}
+
+pub(super) fn record_install(
+    db: &Database,
+    storage: &CasStorage,
+    path: &Path,
+    parsed: &ParsedModpack,
+    files: &installer::BundledExtractOutcome,
+    preset_id: Option<String>,
+    dir: Option<&Path>,
+) -> AppResult<()> {
+    let (mods, overrides) = baseline(db, files, dir)?;
+    let market = origin(storage, path);
+    let now = Utc::now().to_rfc3339();
+    let version_dir = dir.map(|d| d.to_string_lossy().into_owned());
+    let previous = version_dir
+        .as_deref()
+        .map(|d| db.get_installed_modpack_by_version_dir(d))
+        .transpose()?
+        .flatten();
+    db.upsert_installed_modpack(&InstalledModpack {
+        id: previous
+            .map(|p| p.id)
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        preset_id,
+        version_dir,
+        pack_name: parsed.name.clone(),
+        pack_version: parsed.pack_version.clone(),
+        format: parsed.format.as_str().into(),
+        source: Some(
+            market
+                .as_ref()
+                .map(|m| m.source.clone())
+                .unwrap_or_else(|| "local".into()),
+        ),
+        project_id: market.as_ref().map(|m| m.project_id.clone()),
+        source_version_id: market.map(|m| m.version_id),
+        mc_version: parsed.mc_version.clone(),
+        loader: parsed.loader.clone(),
+        loader_version: parsed.loader_version.clone(),
+        mod_baseline_json: serde_json::to_string(&mods)?,
+        override_baseline_json: serde_json::to_string(&overrides)?,
+        installed_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub async fn check_modpack_upstream_update(
+    db: &Database,
+    installed_id: &str,
+) -> AppResult<Option<MarketVersionFile>> {
+    let pack = db.get_installed_modpack(installed_id)?;
+    let (Some(source @ ("modrinth" | "curseforge")), Some(project)) = (
+        pack.source.as_deref(),
+        pack.project_id.as_deref().filter(|p| !p.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let key = if source == "curseforge" {
+        get_curseforge_api_key(db)?
+    } else {
+        None
+    };
+    let versions = marketplace::get_project_versions(
+        db,
+        source,
+        project,
+        pack.mc_version.as_deref(),
+        pack.loader.as_deref(),
+        None,
+        key.as_deref(),
+    )
+    .await?;
+    let latest = versions
+        .into_iter()
+        .filter(|v| {
+            let file = v.file_name.to_ascii_lowercase();
+            (file.ends_with(".mrpack") || file.ends_with(".zip"))
+                && pack.mc_version.as_ref().is_none_or(|mc| {
+                    mc.is_empty() || v.game_versions.is_empty() || v.game_versions.contains(mc)
+                })
+                && pack.loader.as_ref().is_none_or(|l| {
+                    v.loaders.is_empty() || v.loaders.iter().any(|x| x.eq_ignore_ascii_case(l))
+                })
+        })
+        .max_by(|a, b| a.date_published.cmp(&b.date_published));
+    Ok(latest.filter(|v| {
+        pack.source_version_id
+            .as_ref()
+            .map_or(v.version_number != pack.pack_version, |id| {
+                id != &v.version_id
+            })
+    }))
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+struct Target {
+    archive_hash: String,
+    storage: CasStorage,
+    _temp: TempDir,
+    directory: PathBuf,
+    mods: Vec<PackMod>,
+    overrides: Vec<Override>,
+    pack: InstalledModpack,
+}
+
+// Keep only the most recent verified extraction. No locks are held across network I/O.
+static PREVIEW: Mutex<Option<(String, Target)>> = Mutex::new(None);
+
+async fn stage(
+    db: &Database,
+    storage: &CasStorage,
+    base: &InstalledModpack,
+    path: &Path,
+) -> AppResult<Target> {
+    let archive_hash = CasStorage::hash_file(path)?.0;
+    let parsed = detect_and_parse_modpack(path)?;
+    let loader = parsed.loader.as_deref().and_then(normalize_loader_kind);
+    for (old, new) in [
+        (&base.mc_version, &parsed.mc_version),
+        (&base.loader, &loader),
+    ] {
+        if let (Some(a), Some(b)) = (old, new) {
+            if !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b) {
+                return Err(AppError::InvalidInput(format!(
+                    "游戏版本或加载器不兼容：{a} → {b}"
+                )));
+            }
+        }
+    }
+    // The existing startup sweep removes abandoned previews after an interrupted session.
+    let _pending = storage.reserve_install()?;
+    let cache = safe_join(storage.data_dir(), "tmp_modpacks")?;
+    fs::create_dir_all(&cache)?;
+    let root = cache.join(format!("upgrade-{}", Uuid::new_v4()));
+    fs::create_dir(&root)?;
+    let temp = TempDir(root);
+    fs::File::create_new(temp.0.join(".partial"))?;
+    let scratch = CasStorage::new(temp.0.join("cas"))?;
+    let scratch_db = Database::open(Path::new(":memory:"))?;
+    let directory = temp.0.join("files");
+    fs::create_dir(&directory)?;
+    let dir = base.version_dir.as_ref().map(|_| directory.as_path());
+    let version = base
+        .version_dir
+        .as_deref()
+        .and_then(|d| Path::new(d).file_name()?.to_str());
+    let cancel = AtomicBool::new(false);
+    let mut files = installer::extract_bundled_and_overrides(
+        &scratch_db,
+        &scratch,
+        path,
+        &parsed,
+        dir,
+        None,
+        version,
+        &cancel,
+        |_, _, _, _| {},
+    )?;
+    if !parsed.remote_files.is_empty() {
+        let (mut pending, manuals, _) = installer::prepare_pending_remote_downloads(
+            db,
+            &parsed.remote_files,
+            &files,
+            &Arc::new(|_| {}),
+        )
+        .await?;
+        if let Some(item) = manuals.first() {
+            return Err(AppError::Other(format!(
+                "无法获取完整目标包：{} · {}",
+                item.name, item.reason
+            )));
+        }
+        pending.retain(|p| dir.is_some() || p.is_mod_jar);
+        let index = installer::build_cas_secondary_hash_index(db, storage)?;
+        let client = build_modpack_download_client()?;
+        let downloads = stream::iter(pending)
+            .map(|item| {
+                let client = &client;
+                let cancel = &cancel;
+                let cached = index.match_remote(&item).cloned();
+                let dest = temp.0.join(Uuid::new_v4().to_string());
+                async move {
+                    if item.is_mod_jar {
+                        if let Some(hash) = cached {
+                            storage.materialize_blob(&hash, &dest)?;
+                            return Ok::<_, AppError>((item, dest, hash));
+                        }
+                    }
+                    let spec = DownloadVerifySpec {
+                        sha512: item.sha512.clone(),
+                        sha1: item.sha1.clone(),
+                        md5: item.md5.clone(),
+                        expected_size: item.expected_size,
+                        require_zip_magic: item.is_mod_jar,
+                    };
+                    let hashes =
+                        download_remote_file_verified(client, &item.urls, &dest, &spec, cancel)
+                            .await?;
+                    Ok((item, dest, hashes.sha256))
+                }
+            })
+            .buffer_unordered(6)
+            .try_collect::<Vec<_>>()
+            .await?;
+        for (item, src, hash) in downloads {
+            let dest = safe_join(&directory, &item.target_rel_path)?;
+            if item.is_mod_jar {
+                let (_, size, _) = scratch.store_blob_from_reader(
+                    &mut fs::File::open(src)?,
+                    u64::MAX,
+                    Some(&hash),
+                )?;
+                installer::ingest_mod_metadata_if_new(
+                    &scratch_db,
+                    &scratch,
+                    &hash,
+                    size,
+                    &item.file_name,
+                )?;
+                files.preset_mods.push((hash, item.file_name, item.enabled));
+            } else {
+                fs::create_dir_all(dest.parent().unwrap())?;
+                fs::rename(src, dest)?;
+                files.overrides.push(item.target_rel_path);
+            }
+        }
+    }
+    let (mods, overrides) = baseline(&scratch_db, &files, dir)?;
+    let mut pack = base.clone();
+    pack.pack_name = parsed.name;
+    pack.pack_version = parsed.pack_version;
+    pack.format = parsed.format.as_str().into();
+    pack.mod_baseline_json = serde_json::to_string(&mods)?;
+    pack.override_baseline_json = serde_json::to_string(&overrides)?;
+    if let Some(m) = origin(storage, path) {
+        if base.project_id.is_some()
+            && (base.project_id.as_ref() != Some(&m.project_id)
+                || base.source.as_ref() != Some(&m.source))
+        {
+            return Err(AppError::InvalidInput("目标整合包来自其他项目".into()));
+        }
+        pack.source = Some(m.source);
+        pack.project_id = Some(m.project_id);
+        pack.source_version_id = Some(m.version_id);
+    } else {
+        pack.source_version_id = None;
+    }
+    Ok(Target {
+        archive_hash,
+        storage: scratch,
+        _temp: temp,
+        directory,
+        mods,
+        overrides,
+        pack,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModUpdate {
+    old: PackMod,
+    new: PackMod,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackUpgradePreview {
+    preview_id: String,
+    pack_name: String,
+    pack_version: String,
+    added_mods: Vec<PackMod>,
+    removed_pack_mods: Vec<PackMod>,
+    updated_mods: Vec<ModUpdate>,
+    preserved_user_mods: Vec<PackMod>,
+    skipped_mods: Vec<String>,
+    updated_overrides: Vec<String>,
+    deleted_overrides: BTreeSet<String>,
+    config_conflicts: Vec<String>,
+    preserved_user_configs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeRequest {
+    pub(crate) installed_id: String,
+    new_pack_path: String,
+    preview_id: String,
+    #[serde(default)]
+    overwrite_configs: BTreeSet<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackUpgradeResult {
+    snapshot_id: String,
+    added_mods: usize,
+    updated_mods: usize,
+    removed_mods: usize,
+    preserved_user_mods: usize,
+    updated_overrides: usize,
+    preserved_user_configs: usize,
+    failed_files: Vec<String>,
+}
+
+struct Plan {
+    preview: ModpackUpgradePreview,
+    current: Vec<PackMod>,
+    desired: Vec<PackMod>,
+    disk: BTreeMap<String, String>,
+    configs: BTreeMap<String, Option<String>>,
+}
+
+fn file_hash(path: &Path) -> AppResult<Option<String>> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => Ok(Some(CasStorage::hash_file(path)?.0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        _ => Err(AppError::InvalidInput(format!(
+            "目标不是普通文件：{}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_current(
+    db: &Database,
+    base: &InstalledModpack,
+) -> AppResult<(Vec<PackMod>, BTreeMap<String, String>)> {
+    let mut current = Vec::new();
+    if let Some(pid) = &base.preset_id {
+        for item in db.get_preset_mods(pid)? {
+            current.push(PackMod {
+                sha256: item.mod_hash,
+                file_name: item.file_name,
+                enabled: item.enabled,
+                mod_id: item.mod_info.mod_id,
+                version: item.mod_info.version,
+            });
+        }
+    }
+    let mut disk = BTreeMap::new();
+    if let Some(root) = base.version_dir.as_deref().map(Path::new) {
+        if !root.is_dir() {
+            return Err(AppError::NotFound("游戏版本目录不存在".into()));
+        }
+        let mods = safe_join(root, "mods")?;
+        if mods.try_exists()? {
+            for entry in fs::read_dir(mods)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_mod_jar_name(&name) {
+                    continue;
+                }
+                let path = safe_join(root, &format!("mods/{name}"))?;
+                let Some(hash) = file_hash(&path)? else {
+                    continue;
+                };
+                disk.insert(name.clone(), hash.clone());
+                if !current.iter().any(|m| m.sha256 == hash) {
+                    let info =
+                        parse_mod_from_file(&path, hash.clone(), entry.metadata()?.len()).info;
+                    current.push(PackMod {
+                        enabled: !is_disabled_jar_name(&name),
+                        file_name: name,
+                        sha256: hash,
+                        mod_id: info.mod_id,
+                        version: info.version,
+                    });
+                }
+            }
+        }
+    }
+    current.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+    Ok((current, disk))
+}
+
+fn compare(db: &Database, base: &InstalledModpack, target: &Target) -> AppResult<Plan> {
+    let (current, disk) = read_current(db, base)?;
+    let old: Vec<PackMod> = serde_json::from_str(&base.mod_baseline_json)?;
+    let mut preview = ModpackUpgradePreview {
+        pack_name: target.pack.pack_name.clone(),
+        pack_version: target.pack.pack_version.clone(),
+        ..Default::default()
+    };
+    preview.preserved_user_mods = current
+        .iter()
+        .filter(|m| !old.iter().any(|b| b.sha256 == m.sha256))
+        .cloned()
+        .collect();
+    let mut desired = preview.preserved_user_mods.clone();
+    let mut remaining = old.clone();
+    // Match exact content first, even for packs containing several builds of the same mod.
+    let mut pairs = Vec::new();
+    for exact in [true, false] {
+        for next in &target.mods {
+            if exact != old.iter().any(|m| m.sha256 == next.sha256) {
+                continue;
+            }
+            let prev = remaining
+                .iter()
+                .position(|m| {
+                    if exact {
+                        m.sha256 == next.sha256
+                    } else {
+                        m.same_mod(next)
+                    }
+                })
+                .map(|i| remaining.remove(i));
+            pairs.push((prev, next));
+        }
+    }
+    for (prev, next) in pairs {
+        let live = prev
+            .as_ref()
+            .and_then(|p| current.iter().find(|m| m.sha256 == p.sha256));
+        if preview
+            .preserved_user_mods
+            .iter()
+            .any(|u| u.same_mod(next) || u.sha256 == next.sha256)
+            || (prev.is_some() && live.is_none())
+        {
+            preview.skipped_mods.push(next.file_name.clone());
+            if let Some(m) = live {
+                // A replaced on-disk build takes precedence over a stale preset entry.
+                if disk.values().any(|h| h == &m.sha256) || base.version_dir.is_none() {
+                    desired.push(m.clone());
+                }
+            }
+            continue;
+        }
+        let mut m = next.clone();
+        if let (Some(before), Some(actual)) = (&prev, live) {
+            if before.enabled != actual.enabled {
+                m.enabled = actual.enabled;
+            }
+            if before.sha256 != m.sha256
+                || before.file_name != m.file_name
+                || actual.enabled != m.enabled
+            {
+                preview.updated_mods.push(ModUpdate {
+                    old: actual.clone(),
+                    new: m.clone(),
+                });
+            }
+        } else {
+            preview.added_mods.push(m.clone());
+        }
+        desired.push(m);
+    }
+    preview.removed_pack_mods = remaining
+        .into_iter()
+        .filter(|m| current.iter().any(|c| c.sha256 == m.sha256))
+        .collect();
+    let mut names = BTreeSet::new();
+    let mut hashes = BTreeSet::new();
+    for m in &desired {
+        if !names.insert(m.disk_name().to_lowercase()) || !hashes.insert(&m.sha256) {
+            return Err(AppError::InvalidInput(format!(
+                "模组文件重复：{}",
+                m.file_name
+            )));
+        }
+    }
+
+    let mut configs = BTreeMap::new();
+    if let Some(root) = base.version_dir.as_deref().map(Path::new) {
+        let old: Vec<Override> = serde_json::from_str(&base.override_baseline_json)?;
+        let paths: BTreeSet<_> = old
+            .iter()
+            .chain(&target.overrides)
+            .map(|o| o.rel_path.clone())
+            .collect();
+        let mut seen = BTreeSet::new();
+        for rel in paths {
+            let key = rel.to_lowercase();
+            if !seen.insert(key.clone())
+                || key.starts_with("mods/") && is_mod_jar_name(&key)
+                || root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        ["jar", "json"]
+                            .iter()
+                            .any(|ext| rel.eq_ignore_ascii_case(&format!("{name}.{ext}")))
+                    })
+            {
+                return Err(AppError::InvalidInput(format!("覆写路径冲突：{rel}")));
+            }
+            let before = old.iter().find(|o| o.rel_path == rel).map(|o| &o.sha256);
+            let now = file_hash(&safe_join(root, &rel)?)?;
+            let next = target
+                .overrides
+                .iter()
+                .find(|o| o.rel_path == rel)
+                .map(|o| &o.sha256);
+            if now.as_ref() != next {
+                if next.is_none() {
+                    preview.deleted_overrides.insert(rel.clone());
+                }
+                if now.as_ref() == before {
+                    preview.updated_overrides.push(rel.clone());
+                } else if before != next {
+                    preview.config_conflicts.push(rel.clone());
+                } else {
+                    preview.preserved_user_configs.push(rel.clone());
+                }
+            }
+            configs.insert(rel, now);
+        }
+    }
+    preview.preview_id = CasStorage::hash_bytes(&serde_json::to_vec(&(
+        &target.archive_hash,
+        base,
+        &target.pack,
+        &current,
+        &disk,
+        &configs,
+    ))?);
+    Ok(Plan {
+        preview,
+        current,
+        desired,
+        disk,
+        configs,
+    })
+}
+
+pub fn preview_modpack_upgrade(
+    db: &Database,
+    storage: &CasStorage,
+    installed_id: &str,
+    new_pack_path: &Path,
+) -> AppResult<ModpackUpgradePreview> {
+    let base = db.get_installed_modpack(installed_id)?;
+    let target = tauri::async_runtime::block_on(stage(db, storage, &base, new_pack_path))?;
+    let plan = compare(db, &base, &target)?;
+    *PREVIEW
+        .lock()
+        .map_err(|_| AppError::Other("升级缓存锁异常".into()))? =
+        Some((plan.preview.preview_id.clone(), target));
+    Ok(plan.preview)
+}
+
+// A file is never written in place (game files may be hard-linked to CAS).
+// Keep the originals until the matching SQLite transaction has committed.
+#[derive(Default)]
+pub(crate) struct Journal {
+    undo: Vec<(PathBuf, Option<PathBuf>)>,
+}
+impl Journal {
+    fn replace(
+        &mut self,
+        path: &Path,
+        expected: Option<&str>,
+        source: Option<&Path>,
+        hash: Option<&str>,
+    ) -> AppResult<()> {
+        if file_hash(path)?.as_deref() != expected {
+            return Err(AppError::Other(format!("文件已变动：{}", path.display())));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| AppError::InvalidInput("路径无效".into()))?;
+        fs::create_dir_all(parent)?;
+        let original = if expected.is_some() {
+            let backup = parent.join(format!(".upgrade-{}.old", Uuid::new_v4()));
+            if source.is_none() {
+                fs::rename(path, &backup)?;
+            } else if fs::hard_link(path, &backup).is_err() {
+                fs::copy(path, &backup)?;
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        self.undo.push((path.to_owned(), original));
+        if let Some(src) = source {
+            let tmp = parent.join(format!(".upgrade-{}.tmp", Uuid::new_v4()));
+            let result = (|| {
+                fs::copy(src, &tmp)?;
+                if file_hash(&tmp)?.as_deref() != hash {
+                    return Err(AppError::Other("暂存文件校验失败".into()));
+                }
+                fs::rename(&tmp, path)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(tmp);
+            }
+            result?;
+        }
+        Ok(())
+    }
+    pub(crate) fn commit(mut self) {
+        for (_, old) in self.undo.drain(..) {
+            if let Some(p) = old {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+impl Drop for Journal {
+    fn drop(&mut self) {
+        for (path, old) in self.undo.drain(..).rev() {
+            if let Some(src) = old {
+                if let Err(e) = fs::rename(&src, &path) {
+                    eprintln!(
+                        "恢复 {} 失败，原文件位于 {}：{e}",
+                        path.display(),
+                        src.display()
+                    );
+                }
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn store_mod(db: &Database, storage: &CasStorage, m: &PackMod, path: &Path) -> AppResult<()> {
+    let (_, size, _) =
+        storage.store_blob_from_reader(&mut fs::File::open(path)?, u64::MAX, Some(&m.sha256))?;
+    installer::ingest_mod_metadata_if_new(db, storage, &m.sha256, size, &m.file_name)
+}
+
+fn write_mods(tx: &Transaction<'_>, pid: &str, mods: &[PackMod], now: &str) -> AppResult<()> {
+    tx.execute("DELETE FROM preset_mods WHERE preset_id=?1", [pid])?;
+    let mut add = tx.prepare(
+        "INSERT INTO preset_mods(preset_id,mod_hash,file_name,enabled,added_at) VALUES(?,?,?,?,?)",
+    )?;
+    for m in mods {
+        add.execute(params![pid, m.sha256, m.file_name, m.enabled, now])?;
+    }
+    tx.execute(
+        "UPDATE presets SET updated_at=?1 WHERE id=?2",
+        params![now, pid],
+    )?;
+    Ok(())
+}
+
+struct Deployment<'a> {
+    root: &'a Path,
+    snapshot: &'a str,
+    journal: &'a mut Journal,
+}
+impl Deployment<'_> {
+    fn change(
+        &mut self,
+        tx: &Transaction<'_>,
+        rel: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        src: Option<&Path>,
+        is_mod: bool,
+    ) -> AppResult<()> {
+        if old == new {
+            return Ok(());
+        }
+        let path = safe_join(self.root, rel)?;
+        let original = if !is_mod && old.is_some() {
+            Some(fs::read(&path)?)
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO modpack_rollback_files(snapshot_id,rel_path,target_hash,original_mod,original_data)
+             VALUES(?,?,?,?,?)",
+            params![self.snapshot, rel, new, old.filter(|_| is_mod), original],
+        )?;
+        self.journal.replace(&path, old, src, new)
+    }
+
+    fn apply(
+        &mut self,
+        tx: &Transaction<'_>,
+        storage: &CasStorage,
+        target: &Target,
+        plan: &Plan,
+        overwrite: &BTreeSet<String>,
+    ) -> AppResult<()> {
+        let desired: BTreeMap<_, _> = plan
+            .desired
+            .iter()
+            .map(|m| (m.disk_name(), m.sha256.clone()))
+            .collect();
+        let paths: BTreeSet<_> = desired.keys().chain(plan.disk.keys()).collect();
+        for name in paths {
+            let old = plan.disk.get(name).map(String::as_str);
+            let next = desired.get(name).map(String::as_str);
+            if old == next {
+                continue;
+            }
+            if old.is_some_and(|h| {
+                plan.preview
+                    .preserved_user_mods
+                    .iter()
+                    .any(|m| m.sha256 == h)
+            }) {
+                return Err(AppError::InvalidInput(format!(
+                    "无法安全替换用户模组：{name}"
+                )));
+            }
+            let src = next.map(|h| storage.verify_blob(h)).transpose()?;
+            self.change(tx, &format!("mods/{name}"), old, next, src.as_deref(), true)?;
+        }
+        for rel in plan.preview.updated_overrides.iter().chain(overwrite) {
+            let old = plan.configs[rel].as_deref();
+            let next = target
+                .overrides
+                .iter()
+                .find(|o| &o.rel_path == rel)
+                .map(|o| o.sha256.as_str());
+            let src = next
+                .map(|_| safe_join(&target.directory, rel))
+                .transpose()?;
+            if overwrite.contains(rel) && old.is_some() {
+                let backup = format!("{rel}.bak");
+                if plan.configs.keys().any(|p| p.eq_ignore_ascii_case(&backup)) {
+                    return Err(AppError::InvalidInput(format!(
+                        "备份路径与包内文件冲突：{backup}"
+                    )));
+                }
+                let dest = safe_join(self.root, &backup)?;
+                if dest.try_exists()? {
+                    return Err(AppError::InvalidInput(format!(
+                        "请先移走已有备份：{backup}"
+                    )));
+                }
+                self.journal
+                    .replace(&dest, None, Some(&safe_join(self.root, rel)?), old)?;
+            }
+            self.change(tx, rel, old, next, src.as_deref(), false)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_modpack_upgrade(
+    db: &Database,
+    storage: &CasStorage,
+    req: UpgradeRequest,
+) -> AppResult<ModpackUpgradeResult> {
+    storage.ensure_writable()?;
+    let mut base = db.get_installed_modpack(&req.installed_id)?;
+    let cached = {
+        let mut cache = PREVIEW
+            .lock()
+            .map_err(|_| AppError::Other("升级缓存锁异常".into()))?;
+        if cache.as_ref().is_some_and(|(id, _)| *id == req.preview_id) {
+            cache.take()
+        } else {
+            None
+        }
+    };
+    let mut target = match cached {
+        Some((_, t)) => {
+            if t.archive_hash != CasStorage::hash_file(Path::new(&req.new_pack_path))?.0 {
+                return Err(AppError::InvalidInput("目标包已变动，请重新预览".into()));
+            }
+            t
+        }
+        None => tauri::async_runtime::block_on(stage(
+            db,
+            storage,
+            &base,
+            Path::new(&req.new_pack_path),
+        ))?,
+    };
+    // begin_write always takes sync_lock then cas_lock and rechecks the migration freeze.
+    let _guard = storage.begin_write()?;
+    base = db.get_installed_modpack(&req.installed_id)?;
+    let plan = compare(db, &base, &target)?;
+    let preview = &plan.preview;
+    if preview.preview_id != req.preview_id
+        || !req
+            .overwrite_configs
+            .iter()
+            .all(|p| preview.config_conflicts.contains(p))
+    {
+        return Err(AppError::InvalidInput(
+            "预览已过期，请重新预览整合包".into(),
+        ));
+    }
+    let root = base.version_dir.as_deref().map(Path::new);
+    if let Some(dir) = root {
+        for rel in &req.overwrite_configs {
+            if plan.configs[rel].is_some() && safe_join(dir, &format!("{rel}.bak"))?.try_exists()? {
+                return Err(AppError::InvalidInput(format!(
+                    "请先移走已有备份：{rel}.bak"
+                )));
+            }
+        }
+    }
+    for m in &plan.current {
+        if !db.mod_exists(&m.sha256)? || !storage.blob_path(&m.sha256)?.is_file() {
+            let dir = root.ok_or_else(|| AppError::NotFound(m.file_name.clone()))?;
+            store_mod(
+                db,
+                storage,
+                m,
+                &safe_join(dir, &format!("mods/{}", m.disk_name()))?,
+            )?;
+        }
+        storage.verify_blob(&m.sha256)?;
+    }
+    for m in &target.mods {
+        if plan.desired.iter().any(|i| i.sha256 == m.sha256) {
+            store_mod(db, storage, m, &target.storage.verify_blob(&m.sha256)?)?;
+        }
+    }
+    // Version-only installs acquire a linked preset on their first upgrade.
+    let pid = if let Some(pid) = &base.preset_id {
+        pid.clone()
+    } else {
+        let p = db.create_preset(&CreatePresetInput {
+            name: format!("{} · {}", base.pack_name, &Uuid::new_v4().to_string()[..6]),
+            description: "整合包升级前的游戏目录".into(),
+            mc_version: base.mc_version.clone().unwrap_or_default(),
+            loader: base.loader.clone().unwrap_or_else(|| "mixed".into()),
+            accent_color: "#10B981".into(),
+        })?;
+        p.id
+    };
+    let result = (|| {
+        if base.preset_id.is_none() {
+            db.with_conn(|c| {
+                let tx = c.transaction()?;
+                write_mods(&tx, &pid, &plan.current, &Utc::now().to_rfc3339())?;
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+        let snapshot = snapshots::create_preset_snapshot(
+            db,
+            &pid,
+            &format!("整合包升级前 · {} {}", base.pack_name, base.pack_version),
+            "modpack_upgrade",
+        )?;
+        target.pack.preset_id = Some(pid.clone());
+        // A user addition can also appear in a later release. Never take ownership of it.
+        target.pack.mod_baseline_json = serde_json::to_string(
+            &target
+                .mods
+                .iter()
+                .filter(|m| {
+                    !preview
+                        .preserved_user_mods
+                        .iter()
+                        .any(|u| u.sha256 == m.sha256)
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        target.pack.updated_at = Utc::now().to_rfc3339();
+        let mut rollback = base.clone();
+        rollback.preset_id = Some(pid.clone());
+        let mut journal = Journal::default();
+        let commit = db.with_conn(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO modpack_rollbacks(snapshot_id,baseline,target_revision) VALUES(?,?,?)",
+                params![
+                    snapshot,
+                    serde_json::to_string(&rollback)?,
+                    target.pack.updated_at
+                ],
+            )?;
+            if let Some(root) = root {
+                Deployment {
+                    root,
+                    snapshot: &snapshot,
+                    journal: &mut journal,
+                }
+                .apply(&tx, storage, &target, &plan, &req.overwrite_configs)?;
+            }
+            write_mods(&tx, &pid, &plan.desired, &target.pack.updated_at)?;
+            write_pack(&tx, &target.pack)?;
+            tx.commit()?;
+            Ok(())
+        });
+        if let Err(e) = commit {
+            drop(journal);
+            snapshots::delete_preset_snapshot(db, &snapshot)?;
+            return Err(e);
+        }
+        journal.commit();
+        Ok(ModpackUpgradeResult {
+            snapshot_id: snapshot,
+            added_mods: preview.added_mods.len(),
+            updated_mods: preview.updated_mods.len(),
+            removed_mods: preview.removed_pack_mods.len(),
+            preserved_user_mods: preview.preserved_user_mods.len(),
+            updated_overrides: preview.updated_overrides.len() + req.overwrite_configs.len(),
+            preserved_user_configs: preview.preserved_user_configs.len()
+                + preview.config_conflicts.len()
+                - req.overwrite_configs.len(),
+            failed_files: Vec::new(),
+        })
+    })();
+    if result.is_err() && base.preset_id.is_none() {
+        db.delete_preset(&pid)?;
+    }
+    result
+}
+
+// Restore only the immediate predecessor. Never overwrite edits made after the upgrade.
+pub(crate) fn restore_files(
+    tx: &Transaction<'_>,
+    storage: &CasStorage,
+    id: &str,
+    journal: &mut Journal,
+) -> AppResult<bool> {
+    let Some((json, revision)) = tx
+        .query_row(
+            "SELECT baseline,target_revision FROM modpack_rollbacks WHERE snapshot_id=?",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let base: InstalledModpack = serde_json::from_str(&json)?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM installed_modpacks WHERE id=? AND updated_at=? AND preset_id=?)",
+        params![base.id, revision, base.preset_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(AppError::InvalidInput("整合包基线已改变，请按升级逆序恢复快照".into()));
+    }
+    write_pack(tx, &base)?;
+    let Some(root) = base.version_dir.as_deref().map(Path::new) else {
+        return Ok(false);
+    };
+    if !root.is_dir() {
+        return Err(AppError::NotFound("游戏目录不存在".into()));
+    }
+    let mut stmt = tx.prepare(
+        "SELECT rel_path,target_hash,original_mod,original_data
+         FROM modpack_rollback_files WHERE snapshot_id=?",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(r) = rows.next()? {
+        let rel: String = r.get(0)?;
+        let expected: Option<String> = r.get(1)?;
+        let hash: Option<String> = r.get(2)?;
+        let data: Option<Vec<u8>> = r.get(3)?;
+        let path = safe_join(root, &rel)?;
+        if let Some(bytes) = data {
+            let dir = root.join(format!(".restore-{}", Uuid::new_v4()));
+            fs::create_dir(&dir)?;
+            let tmp = TempDir(dir);
+            let src = tmp.0.join("original");
+            fs::write(&src, &bytes)?;
+            journal.replace(
+                &path,
+                expected.as_deref(),
+                Some(&src),
+                Some(&CasStorage::hash_bytes(&bytes)),
+            )?;
+        } else {
+            let src = hash.as_ref().map(|h| storage.verify_blob(h)).transpose()?;
+            journal.replace(&path, expected.as_deref(), src.as_deref(), hash.as_deref())?;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            z.start_file(*name, SimpleFileOptions::default()).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    fn jar(id: &str, v: &str) -> Vec<u8> {
+        let manifest =
+            serde_json::json!({"schemaVersion":1,"id":id,"name":id,"version":v}).to_string();
+        zip(&[("fabric.mod.json", manifest.as_bytes())])
+    }
+
+    struct Fixture {
+        db: Database,
+        storage: CasStorage,
+        base: InstalledModpack,
+        root: PathBuf,
+        pack: PathBuf,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let storage = CasStorage::new(tmp.path()).unwrap();
+            let db = Database::open(&storage.db_path()).unwrap();
+            let root = tmp.path().join("game");
+            fs::create_dir_all(root.join("mods")).unwrap();
+            let first = tmp.path().join("v1.mrpack");
+            let pack = tmp.path().join("v2.mrpack");
+            let index = |v: &str| {
+                serde_json::json!({"formatVersion":1,"game":"minecraft","versionId":v,"name":"Example",
+                "files":[],"dependencies":{"minecraft":"1.20.1","fabric-loader":"0.16.0"}}).to_string()
+            };
+            fs::write(
+                &first,
+                zip(&[
+                    ("modrinth.index.json", index("1").as_bytes()),
+                    ("overrides/mods/example-1.jar", &jar("example", "1")),
+                    ("overrides/mods/gone.jar", &jar("gone", "1")),
+                    ("overrides/config/conflict.txt", b"base"),
+                    ("overrides/config/edited.txt", b"base"),
+                    ("overrides/config/safe.txt", b"base"),
+                    ("overrides/config/obsolete.txt", b"base"),
+                ]),
+            )
+            .unwrap();
+            fs::write(
+                &pack,
+                zip(&[
+                    ("modrinth.index.json", index("2").as_bytes()),
+                    ("overrides/mods/example-2.jar", &jar("example", "2")),
+                    ("overrides/mods/added.jar", &jar("added", "1")),
+                    ("overrides/config/conflict.txt", b"target"),
+                    ("overrides/config/edited.txt", b"base"),
+                    ("overrides/config/safe.txt", b"target"),
+                    ("overrides/config/fresh.txt", b"fresh"),
+                ]),
+            )
+            .unwrap();
+            let parsed = detect_and_parse_modpack(&first).unwrap();
+            let files = installer::extract_bundled_and_overrides(
+                &db,
+                &storage,
+                &first,
+                &parsed,
+                Some(&root),
+                Some(&root.join("mods")),
+                None,
+                &AtomicBool::new(false),
+                |_, _, _, _| {},
+            )
+            .unwrap();
+            let p = db
+                .create_preset(&CreatePresetInput {
+                    name: "Example".into(),
+                    mc_version: "1.20.1".into(),
+                    loader: "fabric".into(),
+                    description: String::new(),
+                    accent_color: "#10B981".into(),
+                })
+                .unwrap();
+            for (hash, name, enabled) in &files.preset_mods {
+                db.add_mod_to_preset(&p.id, hash, name, *enabled).unwrap();
+            }
+            record_install(
+                &db,
+                &storage,
+                &first,
+                &parsed,
+                &files,
+                Some(p.id.clone()),
+                Some(&root),
+            )
+            .unwrap();
+            let base = db.get_installed_modpack_by_preset(&p.id).unwrap().unwrap();
+            fs::write(root.join("config/conflict.txt"), b"mine").unwrap();
+            fs::write(root.join("config/edited.txt"), b"personal").unwrap();
+            fs::write(root.join("mods/user.jar"), jar("user", "1")).unwrap();
+            Self {
+                db,
+                storage,
+                base,
+                root,
+                pack,
+                _tmp: tmp,
+            }
+        }
+        fn preview(&self) -> ModpackUpgradePreview {
+            preview_modpack_upgrade(&self.db, &self.storage, &self.base.id, &self.pack).unwrap()
+        }
+        fn apply(
+            &self,
+            p: ModpackUpgradePreview,
+            overwrite: bool,
+        ) -> AppResult<ModpackUpgradeResult> {
+            apply_modpack_upgrade(
+                &self.db,
+                &self.storage,
+                UpgradeRequest {
+                    installed_id: self.base.id.clone(),
+                    new_pack_path: self.pack.to_string_lossy().into_owned(),
+                    preview_id: p.preview_id,
+                    overwrite_configs: if overwrite {
+                        p.config_conflicts.into_iter().collect()
+                    } else {
+                        Default::default()
+                    },
+                },
+            )
+        }
+        fn read(&self, file: &str) -> String {
+            fs::read_to_string(self.root.join(file)).unwrap()
+        }
+        fn restore(&self, id: &str) -> AppResult<bool> {
+            snapshots::restore_preset_snapshot(
+                &self.db,
+                &self.storage,
+                self.base.preset_id.as_ref().unwrap(),
+                id,
+                None,
+                "rename_disabled",
+            )
+        }
+    }
+
+    #[test]
+    fn three_way_diff_and_default_preservation_then_restore() {
+        let f = Fixture::new();
+        let p = f.preview();
+        assert_eq!(p.added_mods[0].mod_id, "added");
+        assert_eq!(p.removed_pack_mods[0].mod_id, "gone");
+        assert_eq!(p.updated_mods[0].old.version, "1");
+        assert_eq!(p.updated_mods[0].new.version, "2");
+        assert_eq!(p.preserved_user_mods[0].mod_id, "user");
+        assert_eq!(p.config_conflicts, ["config/conflict.txt"]);
+        assert_eq!(p.preserved_user_configs, ["config/edited.txt"]);
+        assert_eq!(f.db.get_all_mods().unwrap().len(), 2);
+        let result = f.apply(p, false).unwrap();
+        assert_eq!(result.preserved_user_configs, 2);
+        assert_eq!(result.updated_overrides, 3);
+        assert_eq!(f.read("config/conflict.txt"), "mine");
+        assert_eq!(f.read("config/edited.txt"), "personal");
+        assert_eq!(f.read("config/safe.txt"), "target");
+        assert!(f.root.join("mods/user.jar").exists());
+        assert!(!f.root.join("mods/gone.jar").exists());
+        assert!(f.root.join("mods/example-2.jar").exists());
+        assert!(f.preview().config_conflicts.is_empty());
+        let pid = f.base.preset_id.as_ref().unwrap();
+        assert_eq!(f.db.get_preset_mods(pid).unwrap().len(), 3);
+        assert_eq!(
+            snapshots::list_preset_snapshots(&f.db, pid).unwrap()[0].id,
+            result.snapshot_id
+        );
+        f.restore(&result.snapshot_id).unwrap();
+        assert_eq!(f.db.get_preset_mods(pid).unwrap().len(), 2);
+        assert_eq!(
+            f.db.get_installed_modpack(&f.base.id).unwrap().pack_version,
+            "1"
+        );
+        assert_eq!(f.read("config/safe.txt"), "base");
+        assert_eq!(f.read("config/obsolete.txt"), "base");
+        assert!(!f.root.join("config/fresh.txt").exists());
+        assert!(f.root.join("mods/user.jar").exists());
+        assert!(f.root.join("mods/gone.jar").exists());
+        assert!(!f.root.join("mods/example-2.jar").exists());
+    }
+
+    #[test]
+    fn explicit_overwrite_backs_up_and_restore_rejects_later_edits() {
+        let f = Fixture::new();
+        let r = f.apply(f.preview(), true).unwrap();
+        assert_eq!(f.read("config/conflict.txt.bak"), "mine");
+        assert_eq!(f.read("config/conflict.txt"), "target");
+        fs::write(f.root.join("config/safe.txt"), b"new edit").unwrap();
+        assert!(f.restore(&r.snapshot_id).is_err());
+        assert_eq!(f.read("config/safe.txt"), "new edit");
+        assert_eq!(f.read("config/conflict.txt"), "target");
+        assert_eq!(
+            f.db.get_installed_modpack(&f.base.id).unwrap().pack_version,
+            "2"
+        );
+    }
+
+    #[test]
+    fn late_database_failure_undoes_file_changes_and_backup() {
+        let f = Fixture::new();
+        f.db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER fail BEFORE UPDATE ON installed_modpacks
+                BEGIN SELECT RAISE(ABORT,'reject'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(f.apply(f.preview(), true).is_err());
+        assert_eq!(f.read("config/conflict.txt"), "mine");
+        assert!(!f.root.join("config/conflict.txt.bak").exists());
+        assert_eq!(f.read("config/safe.txt"), "base");
+        assert!(f.root.join("mods/gone.jar").exists());
+        assert!(!f.root.join("mods/added.jar").exists());
+        assert_eq!(
+            f.db.get_installed_modpack(&f.base.id).unwrap().pack_version,
+            "1"
+        );
+    }
+
+    #[test]
+    fn disk_replacement_wins_over_preset_and_pack_update() {
+        let f = Fixture::new();
+        let mine = jar("example", "custom");
+        let path = f.root.join("mods/example-1.jar");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &mine).unwrap();
+        let p = f.preview();
+        assert_eq!(p.skipped_mods, ["example-2.jar"]);
+        assert!(p.preserved_user_mods.iter().any(|m| m.version == "custom"));
+        f.apply(p, false).unwrap();
+        assert_eq!(fs::read(path).unwrap(), mine);
+        assert!(!f.root.join("mods/example-2.jar").exists());
+        assert!(f
+            .db
+            .get_preset_mods(f.base.preset_id.as_ref().unwrap())
+            .unwrap()
+            .iter()
+            .any(|m| m.mod_info.version == "custom"));
+    }
+
+    #[test]
+    fn preset_install_tracks_market_identity_and_crud() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(CasStorage::new(tmp.path()).unwrap());
+        let db = Arc::new(Database::open(&storage.db_path()).unwrap());
+        let dir = tmp.path().join("tmp_modpacks/test");
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("pack.mrpack");
+        let meta = serde_json::json!({"fileName":"pack.mrpack", "source":"modrinth",
+            "projectId":"project", "versionId":"release", "downloadUrl":"https://cdn.modrinth.com/pack.mrpack"});
+        fs::write(dir.join(".origin.json"), meta.to_string()).unwrap();
+        fs::write(&archive,zip(&[
+            ("modrinth.index.json",br#"{"formatVersion":1,"name":"Pack","versionId":"1","files":[],"dependencies":{"minecraft":"1.20.1"}}"#),
+            ("overrides/mods/one.jar",&jar("one","1")),
+            ("overrides/config/default.txt",b"ignore"),
+        ])).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "filePath":archive, "mode":"preset_only", "versionName":"Pack", "mcVersion":"1.20.1"
+        }))
+        .unwrap();
+        let res = tauri::async_runtime::block_on(installer::install_modpack(
+            db.clone(),
+            storage.clone(),
+            storage.cas_lock.clone(),
+            Arc::new(AtomicBool::new(false)),
+            req,
+            |_| {},
+        ))
+        .unwrap();
+        let pid = res.preset.unwrap().id;
+        let pack = db.get_installed_modpack_by_preset(&pid).unwrap().unwrap();
+        assert_eq!(pack.source.as_deref(), Some("modrinth"));
+        assert_eq!(pack.project_id.as_deref(), Some("project"));
+        assert_eq!(pack.source_version_id.as_deref(), Some("release"));
+        assert_eq!(pack.override_baseline_json, "[]");
+        assert!(pack.mod_baseline_json.contains("one.jar"));
+        assert_eq!(db.list_installed_modpacks().unwrap().len(), 1);
+        db.delete_installed_modpack(&pack.id).unwrap();
+        assert!(db.list_installed_modpacks().unwrap().is_empty());
+        assert_eq!(db.get_preset_mods(&pid).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn standalone_version_creates_a_restorable_preset() {
+        let f = Fixture::new();
+        f.db.delete_preset(f.base.preset_id.as_ref().unwrap())
+            .unwrap();
+        let result = f.apply(f.preview(), false).unwrap();
+        let linked =
+            f.db.get_installed_modpack_by_version_dir(f.root.to_str().unwrap())
+                .unwrap()
+                .unwrap();
+        let pid = linked.preset_id.unwrap();
+        assert_eq!(
+            snapshots::list_preset_snapshots(&f.db, &pid).unwrap()[0].mod_count,
+            3
+        );
+        snapshots::restore_preset_snapshot(
+            &f.db,
+            &f.storage,
+            &pid,
+            &result.snapshot_id,
+            None,
+            "rename_disabled",
+        )
+        .unwrap();
+        assert!(f.root.join("mods/gone.jar").exists());
+        assert_eq!(
+            f.db.get_installed_modpack_by_preset(&pid)
+                .unwrap()
+                .unwrap()
+                .pack_version,
+            "1"
+        );
+    }
+
+    #[test]
+    fn previous_backup_is_never_overwritten() {
+        let f = Fixture::new();
+        fs::write(f.root.join("config/conflict.txt.bak"), b"older").unwrap();
+        assert!(f.apply(f.preview(), true).is_err());
+        assert_eq!(f.read("config/conflict.txt.bak"), "older");
+        assert_eq!(f.read("config/conflict.txt"), "mine");
+        assert_eq!(f.db.get_all_mods().unwrap().len(), 2);
+        assert!(f.root.join("mods/gone.jar").exists());
+    }
+
+    #[test]
+    fn stale_preview_and_migration_freeze_reject_writes() {
+        let f = Fixture::new();
+        let p = f.preview();
+        fs::write(f.root.join("config/safe.txt"), b"late").unwrap();
+        assert!(f.apply(p, false).is_err());
+        let p = f.preview();
+        f.storage.mark_migrated();
+        assert!(f.apply(p, false).is_err());
+        assert_eq!(f.read("config/safe.txt"), "late");
+        assert!(
+            snapshots::list_preset_snapshots(&f.db, f.base.preset_id.as_ref().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

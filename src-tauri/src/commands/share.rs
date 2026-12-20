@@ -199,3 +199,65 @@ pub async fn export_modpack(
     })
     .await
 }
+
+#[tauri::command]
+pub fn list_installed_modpacks(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::db::queries::InstalledModpack>> {
+    state.db.list_installed_modpacks()
+}
+
+#[tauri::command]
+pub async fn check_modpack_upstream_update(
+    state: State<'_, AppState>,
+    installed_id: String,
+) -> AppResult<Option<crate::models::MarketVersionFile>> {
+    modpack::upgrade::check_modpack_upstream_update(&state.db, &installed_id).await
+}
+
+#[tauri::command]
+pub async fn preview_modpack_upgrade(
+    state: State<'_, AppState>,
+    installed_id: String,
+    new_pack_path: String,
+) -> AppResult<modpack::upgrade::ModpackUpgradePreview> {
+    let db = state.db.clone();
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        modpack::upgrade::preview_modpack_upgrade(
+            &db,
+            &storage,
+            &installed_id,
+            &PathBuf::from(new_pack_path),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("升级预览异常：{e}")))?
+}
+
+#[tauri::command]
+pub async fn apply_modpack_upgrade(
+    state: State<'_, AppState>,
+    req: modpack::upgrade::UpgradeRequest,
+) -> AppResult<modpack::upgrade::ModpackUpgradeResult> {
+    let db = state.db.clone();
+    let storage = state.storage.clone();
+    let games = state.running_games.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(dir) = db.get_installed_modpack(&req.installed_id)?.version_dir {
+            if games.list().iter().any(|game| {
+                crate::core::storage::paths_equal(
+                    std::path::Path::new(&dir),
+                    std::path::Path::new(&game.game_dir),
+                )
+            }) {
+                return Err(AppError::InvalidInput(
+                    "请先关闭该版本正在运行的游戏".into(),
+                ));
+            }
+        }
+        modpack::upgrade::apply_modpack_upgrade(&db, &storage, req)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("整合包升级异常：{e}")))?
+}

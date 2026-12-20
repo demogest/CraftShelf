@@ -2933,6 +2933,8 @@ pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
     .map_err(|err| AppError::Other(format!("预览整合包异常: {err}")))??;
     check_download_cancel(cancel)?;
     fs::remove_file(marker)?;
+    // Keep verified market identity with the temporary archive through the preview dialog.
+    fs::write(temp.path.join(".origin.json"), serde_json::to_vec(&req)?)?;
     // The subsequent install command reads the preview's archive path.
     temp.keep();
     Ok(preview)

@@ -178,7 +178,8 @@ pub fn preview_modpack(
 }
 
 /// Information recorded after Stage 1 (bundled JARs & overrides extracted).
-struct BundledExtractOutcome {
+pub(super) struct BundledExtractOutcome {
+    pub(super) overrides: Vec<String>,
     bundled_mods_installed: usize,
     reused_from_library: usize,
     overrides_extracted: usize,
@@ -187,24 +188,24 @@ struct BundledExtractOutcome {
     installed_sha512: HashSet<String>,
     installed_sha1: HashSet<String>,
     /// `(mod_hash, file_name, enabled)` for creating linked CraftShelf preset.
-    preset_mods: Vec<(String, String, bool)>,
+    pub(super) preset_mods: Vec<(String, String, bool)>,
     notes: Vec<String>,
 }
 
 /// A remote file ready to be downloaded (after bundled-JAR filtering & CF API resolution).
 #[derive(Debug, Clone)]
-struct PendingRemoteDownload {
+pub(super) struct PendingRemoteDownload {
     display_name: String,
-    target_rel_path: String,
-    is_mod_jar: bool,
-    file_name: String,
-    enabled: bool,
-    urls: Vec<String>,
-    sha512: Option<String>,
-    sha1: Option<String>,
-    md5: Option<String>,
+    pub(super) target_rel_path: String,
+    pub(super) is_mod_jar: bool,
+    pub(super) file_name: String,
+    pub(super) enabled: bool,
+    pub(super) urls: Vec<String>,
+    pub(super) sha512: Option<String>,
+    pub(super) sha1: Option<String>,
+    pub(super) md5: Option<String>,
     fingerprint: Option<u32>,
-    expected_size: Option<u64>,
+    pub(super) expected_size: Option<u64>,
     cf_project_id: Option<u64>,
     cf_file_id: Option<u64>,
     download_page_url: Option<String>,
@@ -220,7 +221,7 @@ fn check_cancel(flag: &AtomicBool) -> AppResult<()> {
 }
 
 type PresetEntries = Vec<(String, String, bool)>;
-type DeployCommit = (usize, usize, PresetEntries, Vec<ManualModItem>, Vec<String>);
+type DeployCommit = (usize, Vec<String>, PresetEntries, Vec<ManualModItem>, Vec<String>);
 type PresetCommit = (usize, PresetEntries, Vec<ManualModItem>, Vec<String>);
 
 struct DownloadStage(PathBuf);
@@ -238,7 +239,7 @@ impl Drop for DownloadStage {
     }
 }
 
-fn disk_name(name: &str, enabled: bool) -> String {
+pub(super) fn disk_name(name: &str, enabled: bool) -> String {
     if !enabled && !is_disabled_jar_name(name) {
         format!("{name}.disabled")
     } else {
@@ -721,7 +722,7 @@ where
                     let _stage = stage_guard;
                     let _guard = storage_c.begin_write()?;
                     let mut dl_ok_mods = 0usize;
-                    let mut dl_ok_overrides = 0usize;
+                    let mut dl_ok_overrides = Vec::new();
                     let mut keep_failed = false;
                     let mut new_preset_mods = Vec::new();
                     let mut new_manuals = Vec::new();
@@ -793,7 +794,9 @@ where
                                         &item.target_rel_path,
                                         &mut new_failed,
                                     );
-                                    dl_ok_overrides += copied;
+                                    if copied == 1 {
+                                        dl_ok_overrides.push(item.target_rel_path);
+                                    }
                                     keep_failed |= copied == 0;
                                 }
                             }
@@ -829,7 +832,8 @@ where
                 .map_err(|e| AppError::Other(format!("提交下载文件异常: {e}")))??;
 
             downloaded_mods += commit_res.0;
-            bundled_outcome.overrides_extracted += commit_res.1;
+            bundled_outcome.overrides_extracted += commit_res.1.len();
+            bundled_outcome.overrides.extend(commit_res.1);
             bundled_outcome.preset_mods.extend(commit_res.2);
             manual_required_mods.extend(commit_res.3);
             failed_files.extend(commit_res.4);
@@ -866,9 +870,8 @@ where
     };
 
     check_cancel(&cancel_flag)?;
-    storage.ensure_writable()?;
+    let guard = storage.begin_write()?;
     let created_preset = if req.create_preset {
-        let _guard = storage.begin_write()?;
         check_cancel(&cancel_flag)?;
         let desired_preset_name = req
             .preset_name
@@ -910,6 +913,15 @@ where
         None
     };
 
+    let mut metadata = parsed;
+    metadata.mc_version = Some(mc_version);
+    metadata.loader = loader_kind;
+    metadata.loader_version = loader_version;
+    super::upgrade::record_install(
+        &db, &storage, &pack_path, &metadata, &bundled_outcome,
+        created_preset.as_ref().map(|p| p.id.clone()), Some(&ver_dir),
+    )?;
+    drop(guard);
     on_progress(
         ProgressEvent::new(
             "install-modpack",
@@ -926,7 +938,7 @@ where
 
     Ok(InstallModpackResult {
         mode: "deploy_version".to_string(),
-        format: parsed.format,
+        format: metadata.format,
         version_id: Some(version_name),
         root_path: Some(root_str),
         version_dir: Some(ver_dir.to_string_lossy().to_string()),
@@ -1246,13 +1258,13 @@ where
     let mc_ver = if !req.mc_version.trim().is_empty() {
         req.mc_version.trim().to_string()
     } else {
-        parsed.mc_version.unwrap_or_default()
+        parsed.mc_version.clone().unwrap_or_default()
     };
     let loader = req
         .loader_kind
         .as_deref()
         .and_then(normalize_loader_kind)
-        .or(parsed.loader)
+        .or(parsed.loader.clone())
         .unwrap_or_else(|| "mixed".to_string());
 
     on_progress(
@@ -1262,10 +1274,10 @@ where
 
     let preset = db.create_preset(&CreatePresetInput {
         name: preset_name,
-        description: parsed.description,
+        description: parsed.description.clone(),
         mc_version: mc_ver,
         loader,
-        accent_color: parsed.accent_color.unwrap_or_else(|| "#10B981".to_string()),
+        accent_color: parsed.accent_color.clone().unwrap_or_else(|| "#10B981".to_string()),
     })?;
     let summary = finish_preset(
         &db,
@@ -1274,6 +1286,13 @@ where
         &bundled_outcome.preset_mods,
         None,
         &cancel_flag,
+    )?;
+    let mut metadata = parsed;
+    metadata.mc_version = Some(summary.mc_version.clone());
+    metadata.loader = normalize_loader_kind(&summary.loader);
+    metadata.loader_version = req.loader_version.or(metadata.loader_version);
+    super::upgrade::record_install(
+        &db, &storage, &pack_path, &metadata, &bundled_outcome, Some(summary.id.clone()), None,
     )?;
 
     on_progress(
@@ -1292,7 +1311,7 @@ where
 
     Ok(InstallModpackResult {
         mode: "preset_only".to_string(),
-        format: parsed.format,
+        format: metadata.format,
         version_id: None,
         root_path: None,
         version_dir: None,
@@ -1312,7 +1331,7 @@ where
 
 /// Extract bundled mod JARs (into CAS + optional `mods_dir`) and non-mod overrides (into optional `ver_dir`).
 #[allow(clippy::too_many_arguments)]
-fn extract_bundled_and_overrides<F>(
+pub(super) fn extract_bundled_and_overrides<F>(
     db: &Database,
     storage: &CasStorage,
     pack_path: &Path,
@@ -1336,6 +1355,7 @@ where
     }
 
     let mut outcome = BundledExtractOutcome {
+        overrides: Vec::new(),
         bundled_mods_installed: 0,
         reused_from_library: 0,
         overrides_extracted: 0,
@@ -1555,6 +1575,7 @@ where
                 .installed_rel_paths
                 .insert(target_rel.to_ascii_lowercase());
             outcome.overrides_extracted += 1;
+            outcome.overrides.push(target_rel.clone());
             if idx == 0
                 || last_step_emit.elapsed() >= Duration::from_millis(120)
                 || idx + 1 == total
@@ -1573,7 +1594,7 @@ where
     Ok(outcome)
 }
 
-async fn prepare_pending_remote_downloads<F>(
+pub(super) async fn prepare_pending_remote_downloads<F>(
     db: &Database,
     remote_files: &[RemotePackFile],
     bundled: &BundledExtractOutcome,
@@ -1772,7 +1793,7 @@ where
 }
 
 #[derive(Default)]
-struct CasSecondaryIndex {
+pub(super) struct CasSecondaryIndex {
     by_sha512: HashMap<String, String>,
     by_sha1: HashMap<String, String>,
     // Whitespace-normalized fingerprints collide. Only unique CF candidates
@@ -1781,7 +1802,7 @@ struct CasSecondaryIndex {
 }
 
 impl CasSecondaryIndex {
-    fn match_remote(&self, item: &PendingRemoteDownload) -> Option<&String> {
+    pub(super) fn match_remote(&self, item: &PendingRemoteDownload) -> Option<&String> {
         let sha512 = item.sha512.as_ref().map(|s| s.to_ascii_lowercase());
         let sha1 = item.sha1.as_ref().map(|s| s.to_ascii_lowercase());
         match (sha512, sha1) {
@@ -1806,7 +1827,7 @@ impl CasSecondaryIndex {
     }
 }
 
-fn build_cas_secondary_hash_index(
+pub(super) fn build_cas_secondary_hash_index(
     db: &Database,
     storage: &CasStorage,
 ) -> AppResult<CasSecondaryIndex> {
@@ -1838,7 +1859,7 @@ fn build_cas_secondary_hash_index(
     Ok(idx)
 }
 
-fn ingest_mod_metadata_if_new(
+pub(super) fn ingest_mod_metadata_if_new(
     db: &Database,
     storage: &CasStorage,
     sha256: &str,

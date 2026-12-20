@@ -1,3 +1,4 @@
+export type * from "./modpackUpgrade";
 export type { CrashAnalysisReport, CrashCategory } from "./crash";
 export type * from "./updates";
 
