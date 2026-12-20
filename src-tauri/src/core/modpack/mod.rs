@@ -5,6 +5,7 @@ pub mod formats;
 pub mod hash;
 pub mod installer;
 pub mod remote;
+pub mod upgrade;
 
 #[cfg(test)]
 mod tests;

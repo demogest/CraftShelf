@@ -180,9 +180,11 @@ pub fn restore_preset_snapshot(
     for hash in hashes {
         storage.verify_blob(&hash)?;
     }
-    db.with_conn(|c| {
+    let mut journal = super::modpack::upgrade::Journal::default();
+    let deployed = db.with_conn(|c| {
         let tx = c.transaction()?;
         require_snapshot(&tx, pid, id)?;
+        let deployed = super::modpack::upgrade::restore_files(&tx, storage, id, &mut journal)?;
         let now = Utc::now().to_rfc3339();
         tx.execute("DELETE FROM preset_mods WHERE preset_id=?1", [pid])?;
         tx.execute(
@@ -195,8 +197,13 @@ pub fn restore_preset_snapshot(
             params![now, pid],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(deployed)
     })?;
+    journal.commit();
+    if deployed {
+        // The file journal already restored this version without touching untracked JARs.
+        return Ok(true);
+    }
     sync_if_active(db, storage, pid, auto_sync_game_mods_dir, disabled_mode)
         .map_err(|e| AppError::Other(format!("预设已恢复，但同步游戏目录失败：{e}")))
 }

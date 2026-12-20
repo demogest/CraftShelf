@@ -192,6 +192,29 @@ impl Database {
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS installed_modpacks (
+                    id TEXT PRIMARY KEY,
+                    preset_id TEXT UNIQUE REFERENCES presets(id) ON DELETE SET NULL,
+                    version_dir TEXT UNIQUE,
+                    pack_name TEXT NOT NULL,
+                    pack_version TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    source TEXT CHECK(source IN ('modrinth','curseforge','local')),
+                    project_id TEXT,
+                    source_version_id TEXT,
+                    mc_version TEXT,
+                    loader TEXT,
+                    loader_version TEXT,
+                    mod_baseline_json TEXT NOT NULL,
+                    override_baseline_json TEXT NOT NULL,
+                    installed_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS remove_orphan_pack AFTER DELETE ON presets
+                BEGIN
+                    DELETE FROM installed_modpacks WHERE preset_id IS NULL AND version_dir IS NULL;
+                END;
+
                 CREATE TABLE IF NOT EXISTS preset_mods (
                     preset_id TEXT NOT NULL,
                     mod_hash TEXT NOT NULL,
@@ -229,6 +252,19 @@ impl Database {
                     mc_version TEXT, loader TEXT, created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_snapshots_preset ON preset_snapshots(preset_id, created_at);
+                CREATE TABLE IF NOT EXISTS modpack_rollbacks (
+                    snapshot_id TEXT PRIMARY KEY REFERENCES preset_snapshots(id) ON DELETE CASCADE,
+                    baseline TEXT NOT NULL,
+                    target_revision TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS modpack_rollback_files (
+                    snapshot_id TEXT REFERENCES modpack_rollbacks(snapshot_id) ON DELETE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    target_hash TEXT,
+                    original_mod TEXT REFERENCES mods(hash),
+                    original_data BLOB,
+                    PRIMARY KEY (snapshot_id, rel_path)
+                );
                 CREATE TABLE IF NOT EXISTS preset_snapshot_mods (
                     snapshot_id TEXT NOT NULL REFERENCES preset_snapshots(id) ON DELETE CASCADE,
                     mod_hash TEXT NOT NULL REFERENCES mods(hash) ON DELETE RESTRICT,
