@@ -8,6 +8,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderSync,
+  Globe,
   HardDrive,
   LayoutGrid,
   List,
@@ -31,6 +32,8 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { resolveLocale, type LocalePreference, type TranslationKey } from "../../i18n";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
 import type {
   DetectedMcDir,
@@ -49,13 +52,13 @@ export interface SettingsModalProps {
   onClose: () => void;
 }
 
-const NAV_TABS: { id: SettingsTab; label: string; icon: ReactNode }[] = [
-  { id: "appearance", label: "外观与常规", icon: <Palette className="w-4 h-4 shrink-0" /> },
-  { id: "launch", label: "启动配置", icon: <Rocket className="w-4 h-4 shrink-0" /> },
-  { id: "sync", label: "模组同步", icon: <FolderSync className="w-4 h-4 shrink-0" /> },
-  { id: "downloads", label: "下载与服务", icon: <Download className="w-4 h-4 shrink-0" /> },
-  { id: "storage", label: "数据与存储", icon: <HardDrive className="w-4 h-4 shrink-0" /> },
-  { id: "updates", label: "应用更新", icon: <RefreshCw className="w-4 h-4 shrink-0" /> },
+const NAV_TABS: { id: SettingsTab; labelKey: TranslationKey; icon: ReactNode }[] = [
+  { id: "appearance", labelKey: "settings.tabs.appearance", icon: <Palette className="w-4 h-4 shrink-0" /> },
+  { id: "launch", labelKey: "settings.tabs.launch", icon: <Rocket className="w-4 h-4 shrink-0" /> },
+  { id: "sync", labelKey: "settings.tabs.sync", icon: <FolderSync className="w-4 h-4 shrink-0" /> },
+  { id: "downloads", labelKey: "settings.tabs.downloads", icon: <Download className="w-4 h-4 shrink-0" /> },
+  { id: "storage", labelKey: "settings.tabs.storage", icon: <HardDrive className="w-4 h-4 shrink-0" /> },
+  { id: "updates", labelKey: "settings.tabs.updates", icon: <RefreshCw className="w-4 h-4 shrink-0" /> },
 ];
 
 const RAM_PRESETS_MB = [2048, 3072, 4096, 6144, 8192, 12288, 16384];
@@ -80,6 +83,7 @@ function normalizeThemePref(t?: string): ThemePreference {
 }
 
 export function SettingsModal({ initialTab = "appearance", onClose }: SettingsModalProps) {
+  const { t, preference: localePreference, setLocalePreference } = useTranslation();
   const config = useAppStore((s) => s.config);
   const systemEnv = useAppStore((s) => s.systemEnv);
   const runningGames = useAppStore((s) => s.runningGames);
@@ -452,13 +456,13 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
           <div className="flex items-center gap-2 min-w-0">
             <Settings2 className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
             <h2 id="settings-title" className="text-sm font-semibold text-[var(--text-primary)] truncate">
-              设置
+              {t("settings.title")}
             </h2>
           </div>
-          <Tooltip content="关闭 (Esc)" side="bottom">
+          <Tooltip content={t("common.closeWithEsc")} side="bottom">
             <button
               type="button"
-              aria-label="关闭"
+              aria-label={t("common.close")}
               disabled={busy}
               onClick={onClose}
               className="modal-close"
@@ -473,7 +477,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
           <nav
             role="tablist"
             aria-orientation="vertical"
-            aria-label="设置分类"
+            aria-label={t("settings.categoriesAria")}
             className="w-[172px] shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2 flex flex-col gap-0.5 overflow-y-auto"
           >
             {NAV_TABS.map((tab) => {
@@ -496,10 +500,10 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                   <span className={active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"}>
                     {tab.icon}
                   </span>
-                  <span className="flex-1 truncate">{tab.label}</span>
+                  <span className="flex-1 truncate">{t(tab.labelKey)}</span>
                   {tab.id === "updates" && appUpdateInfo?.hasUpdate && (
                     <span
-                      aria-label="有新版本可用"
+                      aria-label={t("settings.updates.hasNewVersionAria")}
                       className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0"
                     />
                   )}
@@ -517,32 +521,106 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
             {/* ── Tab 1: Appearance & General ── */}
             {activeTab === "appearance" && (
               <div className="space-y-6">
-                <section className="space-y-2.5" aria-labelledby="settings-theme-heading">
+                <section className="space-y-2.5" aria-labelledby="settings-language-heading">
+                  <div className="space-y-0.5">
+                    <h3 id="settings-language-heading" className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <Globe className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                      {t("settings.language.heading")}
+                    </h3>
+                    <p className="field-hint">{t("settings.language.hint")}</p>
+                  </div>
+                  <div role="radiogroup" aria-labelledby="settings-language-heading" className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          id: "system" as LocalePreference,
+                          title: t("settings.language.system"),
+                          desc: t("settings.language.systemDesc", {
+                            locale: resolveLocale("system") === "en-US" ? "English" : "简体中文",
+                          }),
+                          icon: <Monitor className="w-4 h-4 shrink-0" />,
+                        },
+                        {
+                          id: "zh-CN" as LocalePreference,
+                          title: t("settings.language.zhCN"),
+                          desc: t("settings.language.zhCNDesc"),
+                          icon: <Globe className="w-4 h-4 shrink-0" />,
+                        },
+                        {
+                          id: "en-US" as LocalePreference,
+                          title: t("settings.language.enUS"),
+                          desc: t("settings.language.enUSDesc"),
+                          icon: <Globe className="w-4 h-4 shrink-0" />,
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = localePreference === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setLocalePreference(opt.id)}
+                          className={`p-3 rounded-[var(--radius-lg)] border text-left space-y-1.5 transition-colors ${
+                            active
+                              ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                              : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={
+                                active ? "text-[var(--accent-text)]" : "text-[var(--text-muted)]"
+                              }
+                            >
+                              {opt.icon}
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              className={`w-3.5 h-3.5 rounded-full border-2 grid place-items-center ${
+                                active ? "border-[var(--accent)]" : "border-[var(--border-strong)]"
+                              }`}
+                            >
+                              {active && <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />}
+                            </span>
+                          </div>
+                          <div>
+                            <div className="font-semibold text-[var(--text-primary)]">{opt.title}</div>
+                            <div className="text-[11px] text-[var(--text-muted)] mt-0.5">{opt.desc}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="space-y-2.5 pt-5 border-t border-[var(--border-subtle)]" aria-labelledby="settings-theme-heading">
                   <div className="space-y-0.5">
                     <h3 id="settings-theme-heading" className="text-xs font-semibold text-[var(--text-primary)]">
-                      主题外观
+                      {t("settings.appearance.themeHeading")}
                     </h3>
-                    <p className="field-hint">选择界面配色方案，默认跟随系统深浅色自动切换。</p>
+                    <p className="field-hint">{t("settings.appearance.themeHint")}</p>
                   </div>
                   <div role="radiogroup" aria-labelledby="settings-theme-heading" className="grid grid-cols-3 gap-2">
                     {(
                       [
                         {
                           id: "system" as ThemePreference,
-                          title: "跟随系统",
-                          desc: "自动适配系统深浅色",
+                          title: t("settings.appearance.themeSystem"),
+                          desc: t("settings.appearance.themeSystemDesc"),
                           icon: <Monitor className="w-4 h-4 shrink-0" />,
                         },
                         {
                           id: "light" as ThemePreference,
-                          title: "浅色",
-                          desc: "明亮清爽的日间模式",
+                          title: t("settings.appearance.themeLight"),
+                          desc: t("settings.appearance.themeLightDesc"),
                           icon: <Sun className="w-4 h-4 shrink-0" />,
                         },
                         {
                           id: "dark" as ThemePreference,
-                          title: "深色",
-                          desc: "柔和低眩光暗色模式",
+                          title: t("settings.appearance.themeDark"),
+                          desc: t("settings.appearance.themeDarkDesc"),
                           icon: <Moon className="w-4 h-4 shrink-0" />,
                         },
                       ] as const
@@ -594,23 +672,23 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                 >
                   <div className="space-y-0.5">
                     <h3 id="settings-viewmode-heading" className="text-xs font-semibold text-[var(--text-primary)]">
-                      预设默认视图
+                      {t("settings.appearance.viewModeHeading")}
                     </h3>
-                    <p className="field-hint">切换预设模组清单的默认展示密度，跨预设持久记忆。</p>
+                    <p className="field-hint">{t("settings.appearance.viewModeHint")}</p>
                   </div>
                   <div role="radiogroup" aria-labelledby="settings-viewmode-heading" className="grid grid-cols-2 gap-2">
                     {(
                       [
                         {
                           id: "list" as ModListViewMode,
-                          title: "紧凑列表（默认）",
-                          desc: "紧凑单行布局，一屏显示更多模组",
+                          title: t("settings.appearance.viewListTitle"),
+                          desc: t("settings.appearance.viewListDesc"),
                           icon: <List className="w-4 h-4 shrink-0" />,
                         },
                         {
                           id: "grid" as ModListViewMode,
-                          title: "卡片视图",
-                          desc: "多列网格展示模组图标、简介与状态",
+                          title: t("settings.appearance.viewGridTitle"),
+                          desc: t("settings.appearance.viewGridDesc"),
                           icon: <LayoutGrid className="w-4 h-4 shrink-0" />,
                         },
                       ] as const
@@ -654,9 +732,9 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                 >
                   <div className="space-y-0.5">
                     <h3 id="settings-guide-heading" className="text-xs font-semibold text-[var(--text-primary)]">
-                      新手引导
+                      {t("settings.appearance.guideHeading")}
                     </h3>
-                    <p className="field-hint">随时重新查看核心功能导览，或运行环境初始化配置向导。</p>
+                    <p className="field-hint">{t("settings.appearance.guideHint")}</p>
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <button
@@ -669,7 +747,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                       className="btn btn-secondary"
                     >
                       <Compass />
-                      重看功能导览
+                      {t("settings.appearance.replayTour")}
                     </button>
                     <button
                       type="button"
@@ -681,7 +759,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                       className="btn btn-secondary"
                     >
                       <Wand2 />
-                      打开配置向导
+                      {t("settings.appearance.openWizard")}
                     </button>
                   </div>
                 </section>

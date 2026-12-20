@@ -318,8 +318,10 @@ pub struct ModrinthHashMatch {
     pub sha512: String,
     pub file_size: u64,
     pub project_id: Option<String>,
-    pub client_side: String,
-    pub server_side: String,
+    /// Validated Modrinth `client_side` (`required` | `optional` | `unsupported`), or `None` if unknown/missing.
+    pub client_side: Option<String>,
+    /// Validated Modrinth `server_side` (`required` | `optional` | `unsupported`), or `None` if unknown/missing.
+    pub server_side: Option<String>,
 }
 
 /// Parse a Modrinth `client_side` / `server_side` value strictly, returning `None` if missing or unrecognized.
@@ -342,12 +344,32 @@ pub fn normalize_modrinth_env_side(raw: Option<&str>) -> String {
     parse_valid_modrinth_env_side(raw).unwrap_or_else(|| "optional".to_string())
 }
 
+/// Merge version-level and project-level Modrinth side values field-by-field,
+/// preserving `None` when neither source provides a valid explicit side.
+/// Explicit opposite declarations (`unsupported` vs `required`/`optional`) never
+/// let the broader project-level field overwrite the version-level value.
+pub fn merge_modrinth_env_side_opt(
+    version_side: Option<&str>,
+    project_side: Option<&str>,
+) -> Option<String> {
+    let ver = parse_valid_modrinth_env_side(version_side);
+    let proj = parse_valid_modrinth_env_side(project_side);
+    match (ver, proj) {
+        (None, p) => p,
+        (Some(v), None) => Some(v),
+        (Some(v), Some(p)) if v == p => Some(v),
+        (Some(v), Some(p)) if v == "unsupported" || p == "unsupported" => Some(v),
+        (Some(v), Some(p)) if v == "optional" && p == "required" => Some(p),
+        (Some(v), Some(_)) => Some(v),
+    }
+}
+
 /// Merge version-level and project-level Modrinth side values field-by-field.
-/// Valid project-level values update the corresponding side, while missing/unknown
-/// project-level values never overwrite an existing valid version-level field with `"optional"`.
+/// Valid project-level values fill missing fields or refine compatible `"optional"`
+/// to `"required"`, while never overwriting an existing valid version-level field
+/// with `"optional"` or an explicit opposite declaration.
 pub fn merge_modrinth_env_side(version_side: Option<&str>, project_side: Option<&str>) -> String {
-    parse_valid_modrinth_env_side(project_side)
-        .or_else(|| parse_valid_modrinth_env_side(version_side))
+    merge_modrinth_env_side_opt(version_side, project_side)
         .unwrap_or_else(|| "optional".to_string())
 }
 
@@ -432,8 +454,8 @@ pub async fn lookup_modrinth_by_sha512(
                 .get("server_side")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let client_side = normalize_modrinth_env_side(raw_client_side.as_deref());
-            let server_side = normalize_modrinth_env_side(raw_server_side.as_deref());
+            let client_side = parse_valid_modrinth_env_side(raw_client_side.as_deref());
+            let server_side = parse_valid_modrinth_env_side(raw_server_side.as_deref());
             if !sha1.is_empty() && validate_modpack_download_url(url).is_ok() {
                 let sha512_key = queried_sha512.to_ascii_lowercase();
                 raw_ver_sides.insert(sha512_key.clone(), (raw_client_side, raw_server_side));
@@ -498,8 +520,8 @@ pub async fn lookup_modrinth_by_sha512(
                         .get(hash_key)
                         .map(|(c, s)| (c.as_deref(), s.as_deref()))
                         .unwrap_or((None, None));
-                    matched.client_side = merge_modrinth_env_side(ver_cs, proj_cs.as_deref());
-                    matched.server_side = merge_modrinth_env_side(ver_ss, proj_ss.as_deref());
+                    matched.client_side = merge_modrinth_env_side_opt(ver_cs, proj_cs.as_deref());
+                    matched.server_side = merge_modrinth_env_side_opt(ver_ss, proj_ss.as_deref());
                 }
             }
         }

@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FileText,
@@ -8,6 +9,7 @@ import {
   HardDrive,
   Loader2,
   Package,
+  Server,
   Share2,
   Wifi,
   X,
@@ -15,9 +17,11 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
 import type {
   ExportModpackFormat,
+  ExportModpackResult,
   InstalledVersion,
   PresetSummary,
   VersionExportInspect,
@@ -84,6 +88,7 @@ const LOADER_OPTIONS = [
 ];
 
 export function ExportModal({ preset, version, onClose }: ExportModalProps) {
+  const { t } = useTranslation();
   const pushToast = useAppStore((s) => s.pushToast);
   const setProgress = useAppStore((s) => s.setProgress);
 
@@ -124,6 +129,8 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
   const [loader, setLoader] = useState(initialLoader);
   const [loaderVersion, setLoaderVersion] = useState(initialLoaderVer);
   const [includeDisabled, setIncludeDisabled] = useState(true);
+  const [serverSubsetOnly, setServerSubsetOnly] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportModpackResult | null>(null);
   const [exporting, setExporting] = useState(false);
 
   // Version override inspection
@@ -220,21 +227,48 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
         loaderVersion: loaderVersion.trim() || null,
         includeDisabled,
         includeOverrides: isVersionMode && format !== "craftshelf" ? selectedOverrides : [],
+        serverSubsetOnly,
       });
       setProgress(null);
+      const excludedMods = res.excludedClientOnlyMods ?? [];
       const parts = [
-        res.bundledModCount > 0 ? `内嵌 ${res.bundledModCount} 个模组` : null,
-        res.remoteModCount > 0 ? `直链 ${res.remoteModCount} 个模组` : null,
-        res.overrideFileCount > 0 ? `${res.overrideFileCount} 个覆盖文件` : null,
+        res.bundledModCount > 0
+          ? t("presets.exportModal.serverResultBundled", {
+              count: res.bundledModCount,
+            })
+          : null,
+        res.remoteModCount > 0
+          ? t("presets.exportModal.serverResultRemote", {
+              count: res.remoteModCount,
+            })
+          : null,
+        res.overrideFileCount > 0
+          ? t("presets.exportModal.serverResultOverrides", {
+              count: res.overrideFileCount,
+            })
+          : null,
+        excludedMods.length > 0
+          ? t("presets.exportModal.filteredClientOnlyToast", {
+              count: excludedMods.length,
+            })
+          : null,
       ].filter(Boolean);
       pushToast(
         "success",
-        `已导出 ${currentFormatMeta.title}（${parts.join("，")}，${formatBytes(res.totalBytes)}）`,
+        t("presets.exportModal.exportSuccessToast", {
+          format: currentFormatMeta.title,
+          summary: parts.join(t("presets.exportModal.listSeparator")),
+          size: formatBytes(res.totalBytes),
+        }),
       );
-      if (res.warnings.length > 0) {
-        pushToast("info", res.warnings[0]);
+      if (serverSubsetOnly) {
+        setExportResult(res);
+      } else {
+        if (res.warnings.length > 0) {
+          pushToast("info", res.warnings[0]);
+        }
+        onClose();
       }
-      onClose();
     } catch (e) {
       setProgress(null);
       pushToast("error", `导出失败: ${String(e)}`);
@@ -261,6 +295,9 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
         pushToast("error", `复制失败: ${String(e)}`);
       });
   };
+
+  const excludedClientOnlyMods = exportResult?.excludedClientOnlyMods ?? [];
+  const unknownSideMods = exportResult?.unknownSideMods ?? [];
 
   const totalMods = isVersionMode ? (versionInspect?.modCount ?? version?.modCount ?? 0) : (preset?.totalMods ?? 0);
   const enabledMods = isVersionMode
@@ -326,7 +363,7 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
         </div>
 
         {/* Tabs (only show Text tab for Preset export) */}
-        {!isVersionMode && (
+        {!isVersionMode && !exportResult && (
           <div className="shrink-0 px-5 pt-4">
             <div
               role="tablist"
@@ -359,7 +396,100 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
 
         {/* Body */}
         <div role="tabpanel" className="modal-body space-y-4">
-          {tab === "pack" ? (
+          {exportResult ? (
+            <div className="space-y-3.5">
+              <div className="callout callout-success">
+                <CheckCircle2 />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-xs">
+                    {t("presets.exportModal.serverResultTitle")}
+                  </div>
+                  <div className="text-[11px] opacity-90 tabular-nums">
+                    {t("presets.exportModal.serverResultBundled", {
+                      count: exportResult.bundledModCount,
+                    })}
+                    {exportResult.remoteModCount > 0
+                      ? ` · ${t("presets.exportModal.serverResultRemote", {
+                          count: exportResult.remoteModCount,
+                        })}`
+                      : ""}
+                    {exportResult.overrideFileCount > 0
+                      ? ` · ${t("presets.exportModal.serverResultOverrides", {
+                          count: exportResult.overrideFileCount,
+                        })}`
+                      : ""}
+                    {` · ${formatBytes(exportResult.totalBytes)}`}
+                  </div>
+                  <div className="text-[11px] font-mono break-all opacity-80">
+                    {exportResult.outputPath}
+                  </div>
+                </div>
+              </div>
+
+              <div className="well p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                    <Server className="w-3.5 h-3.5 text-emerald-500" />
+                    {t("presets.exportModal.excludedClientOnlyTitle")}
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
+                    {t("presets.exportModal.modCountUnit", {
+                      count: excludedClientOnlyMods.length,
+                    })}
+                  </span>
+                </div>
+                {excludedClientOnlyMods.length > 0 ? (
+                  <ul className="max-h-32 overflow-y-auto space-y-1 text-[11px] font-mono text-[var(--text-secondary)]">
+                    {excludedClientOnlyMods.map((name, i) => (
+                      <li key={`${name}-${i}`} className="truncate">
+                        • {name}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    {t("presets.exportModal.excludedClientOnlyEmpty")}
+                  </p>
+                )}
+              </div>
+
+              {unknownSideMods.length > 0 && (
+                <div className="well p-3 space-y-2 border-amber-500/35 bg-amber-500/6">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      {t("presets.exportModal.unknownSideTitle")}
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                      {t("presets.exportModal.modCountUnit", {
+                        count: unknownSideMods.length,
+                      })}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    {t("presets.exportModal.unknownSideDesc")}
+                  </p>
+                  <ul className="max-h-32 overflow-y-auto space-y-1 text-[11px] font-mono text-[var(--text-secondary)]">
+                    {unknownSideMods.map((name, i) => (
+                      <li key={`${name}-${i}`} className="truncate">
+                        • {name}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {exportResult.warnings.length > 0 && (
+                <div className="space-y-1">
+                  {exportResult.warnings.map((w, i) => (
+                    <p key={i} className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                      • {w}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : tab === "pack" ? (
             <>
               {/* Target format cards */}
               <div className="space-y-1.5">
@@ -595,6 +725,25 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
                 </div>
               )}
 
+              {/* Server-only mod subset toggle */}
+              <label className="well flex items-center justify-between gap-3 px-3 py-2.5 hover:border-[var(--border-strong)] transition-colors cursor-pointer">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                    <Server className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    {t("presets.exportModal.serverSubsetLabel")}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    {t("presets.exportModal.serverSubsetDesc")}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={serverSubsetOnly}
+                  onChange={(e) => setServerSubsetOnly(e.target.checked)}
+                  className="w-4 h-4 shrink-0 accent-emerald-500"
+                />
+              </label>
+
               {/* Include disabled mods */}
               <label className="well flex items-center justify-between gap-3 px-3 py-2.5 hover:border-[var(--border-strong)] transition-colors cursor-pointer">
                 <div className="min-w-0">
@@ -658,24 +807,33 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
 
         {/* Footer */}
         <div className="modal-footer">
-          <button type="button" onClick={onClose} disabled={exporting} className="btn btn-ghost">
-            关闭
-          </button>
-          {tab === "pack" ? (
-            <button
-              type="button"
-              disabled={exporting || (totalMods === 0 && selectedOverrides.length === 0)}
-              onClick={() => void handleExportModpack()}
-              className="btn btn-primary"
-            >
-              {exporting ? <Loader2 className="animate-spin" /> : <Download />}
-              {exporting ? "正在打包整合包..." : `导出 ${currentFormatMeta.ext}`}
+          {exportResult ? (
+            <button type="button" onClick={onClose} className="btn btn-primary">
+              <Check />
+              {t("common.done")}
             </button>
           ) : (
-            <button type="button" onClick={handleCopyText} className="btn btn-primary">
-              {copied ? <Check /> : <Copy />}
-              {copied ? "已复制" : "一键复制"}
-            </button>
+            <>
+              <button type="button" onClick={onClose} disabled={exporting} className="btn btn-ghost">
+                关闭
+              </button>
+              {tab === "pack" ? (
+                <button
+                  type="button"
+                  disabled={exporting || (totalMods === 0 && selectedOverrides.length === 0)}
+                  onClick={() => void handleExportModpack()}
+                  className="btn btn-primary"
+                >
+                  {exporting ? <Loader2 className="animate-spin" /> : <Download />}
+                  {exporting ? "正在打包整合包..." : `导出 ${currentFormatMeta.ext}`}
+                </button>
+              ) : (
+                <button type="button" onClick={handleCopyText} className="btn btn-primary">
+                  {copied ? <Check /> : <Copy />}
+                  {copied ? "已复制" : "一键复制"}
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
