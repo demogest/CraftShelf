@@ -21,12 +21,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
-import type { AccountSummary, DeviceCodeStartInfo } from "../../types";
+import type { AccountSummary, AccountTab, DeviceCodeStartInfo, YggdrasilProfile, YggdrasilServer } from "../../types";
+import {
+  isMigrationLocked,
+  MIGRATION_LOCK_MESSAGE,
+  shouldBlockMicrosoftLogin,
+} from "../../utils/migrationGuards";
 import { PlayerAvatar } from "../PlayerAvatar";
 import { Tooltip } from "../ui/Tooltip";
 
 interface AccountManagerModalProps {
-  initialTab?: "microsoft" | "offline";
+  initialTab?: AccountTab;
   onClose: () => void;
 }
 
@@ -45,7 +50,7 @@ function getTokenStatusMeta(acc: AccountSummary): {
   label: string;
   className: string;
 } {
-  if (acc.accountType !== "microsoft") {
+  if (acc.accountType === "offline") {
     return {
       label: "本地离线",
       className: "bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]",
@@ -59,7 +64,7 @@ function getTokenStatusMeta(acc: AccountSummary): {
       };
     case "needs_refresh":
       return {
-        label: "启动自动续期",
+        label: acc.accountType === "yggdrasil" ? "启动时校验" : "启动自动续期",
         className: "bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/25",
       };
     default:
@@ -68,6 +73,143 @@ function getTokenStatusMeta(acc: AccountSummary): {
         className: "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/30",
       };
   }
+}
+
+function ExternalLoginForm({ busy, setBusy }: { busy: boolean; setBusy: (busy: boolean) => void }) {
+  const [url, setUrl] = useState("");
+  const [server, setServer] = useState<YggdrasilServer | null>(null);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [profiles, setProfiles] = useState<YggdrasilProfile[]>([]);
+  const [error, setError] = useState("");
+  const pushToast = useAppStore((s) => s.pushToast);
+  const loadAccounts = useAppStore((s) => s.loadAccounts);
+
+  const submit = async (profileId?: string) => {
+    if (busy || isMigrationLocked(useAppStore.getState().migrationPendingRestart)) return;
+    setBusy(true);
+    setError("");
+    try {
+      if (!server) {
+        setServer(await api.discoverYggdrasilServer(url.trim()));
+        return;
+      }
+      const result = await api.loginYggdrasilAccount(server, username.trim(), password, profileId);
+      if ("availableProfiles" in result) {
+        setProfiles(result.availableProfiles);
+        return;
+      }
+      setPassword("");
+      setProfiles([]);
+      setUsername("");
+      await loadAccounts();
+      pushToast("success", `已登录 ${server.serverName}，当前角色为「${result.username}」`);
+    } catch (err) {
+      setPassword("");
+      setProfiles([]);
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="space-y-2.5">
+      <fieldset disabled={busy} className="space-y-2.5 min-w-0">
+        {!server ? (
+          <>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="auth-server" className="text-xs font-medium">Yggdrasil / Blessing Skin 地址</label>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => { setUrl("https://littleskin.cn/api/yggdrasil/"); setError(""); }}
+              >
+                填入 LittleSkin
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <input
+                id="auth-server"
+                className="input flex-1 min-w-0"
+                placeholder="https://example.com/api/yggdrasil/"
+                value={url}
+                onChange={(e) => { setUrl(e.target.value); setError(""); }}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={2048}
+              />
+              <button className="btn btn-primary shrink-0" disabled={!url.trim()}>
+                {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
+                探测服务器
+              </button>
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              支持自动发现 API 地址。首次启动会下载并校验 authlib-injector。
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+              <div className="min-w-0 break-all">
+                <p className="text-xs font-semibold">{server.serverName}</p>
+                <p className="mt-1 text-[11px] text-[var(--text-secondary)] select-text" dir="ltr">{server.apiRoot}</p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost shrink-0"
+                onClick={() => { setServer(null); setPassword(""); setUsername(""); setProfiles([]); setError(""); }}
+              >
+                更换服务器
+              </button>
+            </div>
+            {profiles.length > 0 ? (
+              <>
+                <p className="text-xs">选择要登录的角色</p>
+                <div className="space-y-1 max-h-36 overflow-y-auto">
+                  {profiles.map((profile) => (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      onClick={() => void submit(profile.id)}
+                      className="btn btn-secondary w-full justify-between"
+                    >
+                      <span className="truncate">{profile.name}</span>
+                      <span className="text-[11px] font-mono text-[var(--text-muted)]">{profile.id.slice(0, 8)}</span>
+                    </button>
+                  ))}
+                </div>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => { setProfiles([]); setPassword(""); }}>
+                  返回登录
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  请核对上方地址。仅输入该皮肤站的账号和密码，请勿使用微软密码。
+                </p>
+                <input
+                  className="input w-full" aria-label="邮箱或用户名" placeholder="邮箱或用户名"
+                  autoComplete="off" value={username} onChange={(e) => setUsername(e.target.value)}
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="password" className="input flex-1 min-w-0" aria-label="皮肤站密码" placeholder="皮肤站密码"
+                    autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)}
+                  />
+                  <button className="btn btn-primary shrink-0" disabled={!username.trim() || !password}>
+                    {busy ? <Loader2 className="animate-spin" /> : <KeyRound />}
+                    登录
+                  </button>
+                </div>
+              </>
+            )}
+          </>
+        )}
+      </fieldset>
+      {error && <p role="alert" className="text-xs break-words text-rose-500">{error}</p>}
+    </form>
+  );
 }
 
 export function AccountManagerModal({
@@ -88,8 +230,11 @@ export function AccountManagerModal({
   const refreshMicrosoftAccount = useAppStore((s) => s.refreshMicrosoftAccount);
   const bumpAvatarVersion = useAppStore((s) => s.bumpAvatarVersion);
   const pushToast = useAppStore((s) => s.pushToast);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
+  const migrationLocked = isMigrationLocked(migrationPendingRestart);
 
-  const [addTab, setAddTab] = useState<"microsoft" | "offline">(initialTab);
+  const [addTab, setAddTab] = useState<AccountTab>(initialTab);
+  const [externalBusy, setExternalBusy] = useState(false);
   const [offlineNameInput, setOfflineNameInput] = useState("");
   const [creatingOffline, setCreatingOffline] = useState(false);
 
@@ -164,9 +309,10 @@ export function AccountManagerModal({
     };
   }, []);
 
-  const isBusyLogin = startingLogin || deviceInfo !== null;
+  const isBusyLogin = startingLogin || deviceInfo !== null || externalBusy;
 
   const handleClose = () => {
+    if (externalBusy) return;
     if (pollingRef.current) {
       void api.cancelMicrosoftLogin().catch(() => {});
       pollingRef.current = false;
@@ -226,6 +372,10 @@ export function AccountManagerModal({
   };
 
   const handleStartMicrosoftLogin = async () => {
+    if (shouldBlockMicrosoftLogin(useAppStore.getState().migrationPendingRestart)) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     setStartingLogin(true);
     setLoginError(null);
     setStageLabel("正在向微软申请登录设备码...");
@@ -235,6 +385,14 @@ export function AccountManagerModal({
       setRemainingSec(info.expiresIn);
       setStageLabel("请在浏览器输入下方设备码并确认登录...");
       setStartingLogin(false);
+
+      if (shouldBlockMicrosoftLogin(useAppStore.getState().migrationPendingRestart)) {
+        await api.cancelMicrosoftLogin().catch(() => {});
+        setDeviceInfo(null);
+        setStageLabel("");
+        pushToast("info", MIGRATION_LOCK_MESSAGE);
+        return;
+      }
 
       pollingRef.current = true;
       try {
@@ -311,11 +469,21 @@ export function AccountManagerModal({
     }
   };
 
-  const handleRefreshAccount = async (accountId: string) => {
-    if (refreshingId) return;
-    setRefreshingId(accountId);
+  const handleRefreshAccount = async (acc: AccountSummary) => {
+    if (refreshingId || isMigrationLocked(useAppStore.getState().migrationPendingRestart)) return;
+    setRefreshingId(acc.id);
     try {
-      await refreshMicrosoftAccount(accountId);
+      if (acc.accountType === "yggdrasil") {
+        const updated = await api.refreshYggdrasilAccount(acc.id);
+        useAppStore.setState((s) => ({
+          accounts: s.accounts.map((row) => row.id === acc.id ? { ...updated, isActive: row.isActive } : row),
+        }));
+        pushToast("success", `外置账号「${updated.username}」的凭证有效`);
+      } else {
+        await refreshMicrosoftAccount(acc.id);
+      }
+    } catch (err) {
+      pushToast("error", String(err));
     } finally {
       setRefreshingId(null);
     }
@@ -348,13 +516,13 @@ export function AccountManagerModal({
               </h2>
               <p className="modal-subtitle">
                 {msAuthEnabled
-                  ? "管理微软正版与离线账号，启动游戏时自动验证并续期正版登录凭证"
-                  : "管理与切换多个离线启动账号（当前构建暂未开放微软正版登录）"}
+                  ? "管理微软正版、外置登录与离线账号"
+                  : "管理外置登录与离线账号（当前构建暂未开放微软正版登录）"}
               </p>
             </div>
           </div>
-          <Tooltip content={isBusyLogin ? "取消登录并关闭" : "关闭 (Esc)"} side="bottom">
-            <button type="button" aria-label="关闭" onClick={handleClose} className="modal-close">
+          <Tooltip content={externalBusy ? "正在连接认证服务器" : isBusyLogin ? "取消登录并关闭" : "关闭 (Esc)"} side="bottom">
+            <button type="button" disabled={externalBusy} aria-label="关闭" onClick={handleClose} className="modal-close">
               <X />
             </button>
           </Tooltip>
@@ -362,6 +530,12 @@ export function AccountManagerModal({
 
         {/* Body */}
         <div className="modal-body space-y-5">
+          {migrationLocked && (
+            <div className="callout callout-warning text-[11px] leading-relaxed" role="status">
+              <AlertTriangle className="shrink-0 mt-0.5" />
+              <span>{MIGRATION_LOCK_MESSAGE}</span>
+            </div>
+          )}
           {/* ── Saved Accounts List ── */}
           <section className="space-y-2.5" aria-labelledby="saved-accounts-heading">
             <div className="flex items-center justify-between gap-2">
@@ -379,13 +553,14 @@ export function AccountManagerModal({
             {accounts.length === 0 ? (
               <div className="callout text-xs">
                 <User />
-                <span>暂无已保存账号，请在下方登录微软正版账号或创建一个离线账号。</span>
+                <span>暂无已保存账号，请在下方添加账号。</span>
               </div>
             ) : (
               <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
                 {accounts.map((acc) => {
                   const isMs = acc.accountType === "microsoft";
-                  const isMsBlocked = isMs && !msAuthEnabled;
+                  const external = acc.accountType === "yggdrasil";
+                  const blocked = migrationLocked || externalBusy || (isMs && !msAuthEnabled);
                   const statusMeta = getTokenStatusMeta(acc);
                   const isEditing = editingId === acc.id;
                   const isDeleting = deletingId === acc.id;
@@ -395,22 +570,22 @@ export function AccountManagerModal({
                     <div
                       key={acc.id}
                       role="button"
-                      tabIndex={isMsBlocked ? -1 : 0}
-                      aria-disabled={isMsBlocked || undefined}
+                      tabIndex={blocked ? -1 : 0}
+                      aria-disabled={blocked || undefined}
                       onClick={() => {
-                        if (!isEditing && !isDeleting && !acc.isActive && !isMsBlocked) {
+                        if (!isEditing && !isDeleting && !acc.isActive && !blocked) {
                           void setActiveAccount(acc.id);
                         }
                       }}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget) return;
-                        if ((e.key === "Enter" || e.key === " ") && !acc.isActive && !isMsBlocked) {
+                        if ((e.key === "Enter" || e.key === " ") && !acc.isActive && !blocked) {
                           e.preventDefault();
                           void setActiveAccount(acc.id);
                         }
                       }}
                       className={`p-3 rounded-xl border transition-colors flex items-center justify-between gap-3 ${
-                        isMsBlocked
+                        blocked
                           ? "bg-[var(--bg-elevated)] border-[var(--border-subtle)] opacity-70 cursor-not-allowed"
                           : acc.isActive
                             ? "bg-[var(--accent-soft)] border-[var(--accent-border)] cursor-pointer"
@@ -472,7 +647,7 @@ export function AccountManagerModal({
                                     : ""
                                 }`}
                               >
-                                {isMs ? "微软正版" : "离线"}
+                                {isMs ? "微软正版" : external ? "外置登录" : "离线"}
                               </span>
                               {acc.isActive && (
                                 <span className="badge badge-accent text-[10px]">
@@ -483,6 +658,11 @@ export function AccountManagerModal({
                             </div>
                           )}
 
+                          {external && (
+                            <p className="truncate text-[11px] text-[var(--text-secondary)]" title={acc.authServerUrl ?? undefined}>
+                              {acc.authServerName} · {acc.authServerUrl}
+                            </p>
+                          )}
                           <div
                             className="flex items-center gap-2 flex-wrap text-[11px] text-[var(--text-muted)]"
                             onClick={(e) => e.stopPropagation()}
@@ -511,35 +691,51 @@ export function AccountManagerModal({
                         className="flex items-center gap-1 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {isMs ? (
-                          <Tooltip
-                            content={
-                              !msAuthEnabled
-                                ? "当前构建暂未开放微软正版登录，无法刷新或使用此账号"
-                                : acc.tokenStatus === "relogin_required"
-                                  ? "凭证已失效，请在下方重新登录该微软账号"
-                                  : "刷新微软登录凭证、正版昵称与皮肤"
-                            }
-                          >
+                        {external ? (
+                          <Tooltip content={migrationLocked ? MIGRATION_LOCK_MESSAGE : "校验并按需刷新外置登录凭证"}>
                             <button
                               type="button"
-                              disabled={!msAuthEnabled || isRefreshing || isBusyLogin}
-                              aria-label="刷新微软账号凭证"
-                              onClick={() => {
-                                if (!msAuthEnabled) return;
-                                if (acc.tokenStatus === "relogin_required") {
-                                  setAddTab("microsoft");
-                                  if (configured) void handleStartMicrosoftLogin();
-                                } else {
-                                  void handleRefreshAccount(acc.id);
-                                }
-                              }}
+                              aria-label="刷新外置账号凭证"
+                              disabled={migrationLocked || !!refreshingId || isBusyLogin}
+                              onClick={() => void handleRefreshAccount(acc)}
                               className="btn-icon disabled:opacity-40"
                             >
-                              <RefreshCw
-                                className={`!w-3.5 !h-3.5 ${isRefreshing ? "animate-spin text-[var(--accent)]" : ""}`}
-                              />
+                              <RefreshCw className={`!w-3.5 !h-3.5 ${isRefreshing ? "animate-spin text-[var(--accent)]" : ""}`} />
                             </button>
+                          </Tooltip>
+                        ) : isMs ? (
+                          <Tooltip
+                            content={
+                              migrationLocked
+                                ? MIGRATION_LOCK_MESSAGE
+                                : !msAuthEnabled
+                                  ? "当前构建暂未开放微软正版登录，无法刷新或使用此账号"
+                                  : acc.tokenStatus === "relogin_required"
+                                    ? "凭证已失效，请在下方重新登录该微软账号"
+                                    : "刷新微软登录凭证、正版昵称与皮肤"
+                            }
+                          >
+                            <span className="inline-flex">
+                              <button
+                                type="button"
+                                disabled={!msAuthEnabled || isRefreshing || isBusyLogin || migrationLocked}
+                                aria-label="刷新微软账号凭证"
+                                onClick={() => {
+                                  if (!msAuthEnabled || migrationLocked) return;
+                                  if (acc.tokenStatus === "relogin_required") {
+                                    setAddTab("microsoft");
+                                    if (configured) void handleStartMicrosoftLogin();
+                                  } else {
+                                    void handleRefreshAccount(acc);
+                                  }
+                                }}
+                                className="btn-icon disabled:opacity-40"
+                              >
+                                <RefreshCw
+                                  className={`!w-3.5 !h-3.5 ${isRefreshing ? "animate-spin text-[var(--accent)]" : ""}`}
+                                />
+                              </button>
+                            </span>
                           </Tooltip>
                         ) : (
                           !isEditing && (
@@ -563,6 +759,7 @@ export function AccountManagerModal({
                           <div className="flex items-center gap-1 pl-2 pr-0.5 h-7 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px]">
                             <button
                               type="button"
+                              disabled={migrationLocked || isRefreshing || externalBusy}
                               onClick={() => {
                                 setDeletingId(null);
                                 void deleteAccount(acc.id);
@@ -584,6 +781,7 @@ export function AccountManagerModal({
                             <button
                               type="button"
                               aria-label="移除该账号"
+                              disabled={migrationLocked || isRefreshing || externalBusy}
                               onClick={() => setDeletingId(acc.id)}
                               className="btn-icon hover:!text-rose-500 hover:!bg-rose-500/10"
                             >
@@ -634,6 +832,20 @@ export function AccountManagerModal({
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={addTab === "yggdrasil"}
+                  disabled={isBusyLogin || migrationLocked}
+                  onClick={() => setAddTab("yggdrasil")}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    addTab === "yggdrasil"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  外置登录
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={addTab === "microsoft"}
                   disabled={isBusyLogin}
                   onClick={() => setAddTab("microsoft")}
@@ -653,7 +865,9 @@ export function AccountManagerModal({
               </div>
             </div>
 
-            {addTab === "microsoft" ? (
+            {addTab === "yggdrasil" ? (
+              !migrationLocked && <ExternalLoginForm busy={externalBusy} setBusy={setExternalBusy} />
+            ) : addTab === "microsoft" ? (
               msConfigLoading ? (
                 <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                   <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[var(--accent)]" />
@@ -744,15 +958,19 @@ export function AccountManagerModal({
                         aria-label="Azure Client ID"
                         className="input flex-1 min-w-0 font-mono text-[11px]"
                       />
-                      <button
-                        type="button"
-                        disabled={savingClientId || !clientIdInput.trim()}
-                        onClick={() => void handleSaveClientId()}
-                        className="btn btn-primary shrink-0"
-                      >
-                        {savingClientId ? <Loader2 className="animate-spin" /> : <Check />}
-                        保存配置
-                      </button>
+                      <Tooltip content={migrationLocked ? MIGRATION_LOCK_MESSAGE : null}>
+                        <span className="inline-flex shrink-0">
+                          <button
+                            type="button"
+                            disabled={savingClientId || migrationLocked || !clientIdInput.trim()}
+                            onClick={() => void handleSaveClientId()}
+                            className="btn btn-primary shrink-0"
+                          >
+                            {savingClientId ? <Loader2 className="animate-spin" /> : <Check />}
+                            保存配置
+                          </button>
+                        </span>
+                      </Tooltip>
                     </div>
                     {clientIdError && (
                       <p className="text-[11px] text-rose-500">{clientIdError}</p>
@@ -825,15 +1043,19 @@ export function AccountManagerModal({
                         通过系统默认浏览器完成授权，凭证经 Windows DPAPI 加密存储在本地，启动游戏时自动无感续期。
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={startingLogin}
-                      onClick={() => void handleStartMicrosoftLogin()}
-                      className="btn btn-primary shrink-0"
-                    >
-                      {startingLogin ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
-                      {startingLogin ? "获取设备码..." : "微软正版登录"}
-                    </button>
+                    <Tooltip content={migrationLocked ? MIGRATION_LOCK_MESSAGE : null}>
+                      <span className="inline-flex shrink-0">
+                        <button
+                          type="button"
+                          disabled={startingLogin || migrationLocked}
+                          onClick={() => void handleStartMicrosoftLogin()}
+                          className="btn btn-primary shrink-0"
+                        >
+                          {startingLogin ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
+                          {startingLogin ? "获取设备码..." : "微软正版登录"}
+                        </button>
+                      </span>
+                    </Tooltip>
                   </div>
                 )}
 
@@ -887,26 +1109,34 @@ export function AccountManagerModal({
                           aria-label="自定义 Azure Client ID"
                           className="input flex-1 min-w-0 font-mono text-[11px]"
                         />
-                        <button
-                          type="button"
-                          disabled={savingClientId}
-                          onClick={() => void handleSaveClientId()}
-                          className="btn btn-secondary shrink-0"
-                        >
-                          {savingClientId ? <Loader2 className="animate-spin" /> : "保存"}
-                        </button>
+                        <Tooltip content={migrationLocked ? MIGRATION_LOCK_MESSAGE : null}>
+                          <span className="inline-flex shrink-0">
+                            <button
+                              type="button"
+                              disabled={savingClientId || migrationLocked}
+                              onClick={() => void handleSaveClientId()}
+                              className="btn btn-secondary shrink-0"
+                            >
+                              {savingClientId ? <Loader2 className="animate-spin" /> : "保存"}
+                            </button>
+                          </span>
+                        </Tooltip>
                         {msAuthConfig?.customClientId && (
-                          <button
-                            type="button"
-                            disabled={savingClientId}
-                            onClick={() => {
-                              setClientIdInput("");
-                              void setMsAuthClientId(null);
-                            }}
-                            className="btn btn-ghost shrink-0 text-rose-500"
-                          >
-                            清除
-                          </button>
+                          <Tooltip content={migrationLocked ? MIGRATION_LOCK_MESSAGE : null}>
+                            <span className="inline-flex shrink-0">
+                              <button
+                                type="button"
+                                disabled={savingClientId || migrationLocked}
+                                onClick={() => {
+                                  setClientIdInput("");
+                                  void setMsAuthClientId(null);
+                                }}
+                                className="btn btn-ghost shrink-0 text-rose-500"
+                              >
+                                清除
+                              </button>
+                            </span>
+                          </Tooltip>
                         )}
                       </div>
                       {clientIdError && (
@@ -929,14 +1159,18 @@ export function AccountManagerModal({
                     aria-label="离线玩家名"
                     className="input flex-1 min-w-0"
                   />
-                  <button
-                    type="submit"
-                    disabled={creatingOffline || !offlineNameInput.trim()}
-                    className="btn btn-primary shrink-0"
-                  >
-                    {creatingOffline ? <Loader2 className="animate-spin" /> : <Plus />}
-                    添加并使用
-                  </button>
+                  <Tooltip content={migrationLocked ? MIGRATION_LOCK_MESSAGE : null}>
+                    <span className="inline-flex shrink-0">
+                      <button
+                        type="submit"
+                        disabled={creatingOffline || migrationLocked || !offlineNameInput.trim()}
+                        className="btn btn-primary shrink-0"
+                      >
+                        {creatingOffline ? <Loader2 className="animate-spin" /> : <Plus />}
+                        添加并使用
+                      </button>
+                    </span>
+                  </Tooltip>
                 </div>
                 {offlineNameWarning ? (
                   <p className="text-[11px] text-amber-600 dark:text-amber-300 flex items-center gap-1">
@@ -955,8 +1189,8 @@ export function AccountManagerModal({
 
         {/* Footer */}
         <div className="modal-footer">
-          <button type="button" onClick={handleClose} className="btn btn-ghost">
-            {isBusyLogin ? "取消登录并关闭" : "关闭"}
+          <button type="button" disabled={externalBusy} onClick={handleClose} className="btn btn-ghost">
+            {externalBusy ? "正在连接认证服务器…" : isBusyLogin ? "取消登录并关闭" : "关闭"}
           </button>
         </div>
       </div>

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { TOUR_ANCHORS } from "../config/onboarding";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import { Tooltip } from "./ui/Tooltip";
 
@@ -22,6 +23,7 @@ const winBtn =
   "h-full w-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-offset-[-2px]";
 
 export function TitleBar() {
+  const { t } = useTranslation();
   const openSettings = useAppStore((s) => s.openSettings);
   const startFeatureTour = useAppStore((s) => s.startFeatureTour);
   const startSetupWizard = useAppStore((s) => s.startSetupWizard);
@@ -113,7 +115,7 @@ export function TitleBar() {
           data-tauri-drag-region
           className="font-semibold text-[13px] tracking-tight text-[var(--text-primary)]"
         >
-          CraftShelf
+          {t("titleBar.appName")}
         </span>
       </div>
 
@@ -127,8 +129,8 @@ export function TitleBar() {
             side="bottom"
             content={
               updatingApp
-                ? `正在更新至 CraftShelf v${appUpdateInfo.latestVersion}，点击查看详情`
-                : `发现新版本 CraftShelf v${appUpdateInfo.latestVersion}，点击查看更新日志`
+                ? t("titleBar.updatingTooltip", { version: appUpdateInfo.latestVersion })
+                : t("titleBar.updateAvailableTooltip", { version: appUpdateInfo.latestVersion })
             }
           >
             <button
@@ -140,7 +142,7 @@ export function TitleBar() {
                 <>
                   <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                   <span className="tabular-nums font-mono">
-                    {updatePct !== null ? `${updatePct}%` : "更新中"}
+                    {updatePct !== null ? `${updatePct}%` : t("titleBar.updatingLabel")}
                   </span>
                 </>
               ) : (
@@ -159,11 +161,11 @@ export function TitleBar() {
         )}
 
         <div ref={helpMenuRef} className="relative">
-          <Tooltip side="bottom" content={helpOpen ? null : "新手引导与配置向导"}>
+          <Tooltip side="bottom" content={helpOpen ? null : t("titleBar.helpTooltip")}>
             <button
               type="button"
               data-tour={TOUR_ANCHORS.titlebarHelp}
-              aria-label="新手引导与配置向导"
+              aria-label={t("titleBar.helpTooltip")}
               aria-expanded={helpOpen}
               aria-haspopup="menu"
               onClick={() => setHelpOpen((v) => !v)}
@@ -176,7 +178,7 @@ export function TitleBar() {
           {helpOpen && (
             <div
               role="menu"
-              aria-label="新手引导菜单"
+              aria-label={t("titleBar.helpMenuLabel")}
               className="absolute right-0 top-full mt-1 w-56 p-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-xl)] z-50 animate-fade-in"
             >
               <button
@@ -193,10 +195,10 @@ export function TitleBar() {
                 </span>
                 <span className="min-w-0 space-y-0.5">
                   <span className="block text-xs font-medium text-[var(--text-primary)]">
-                    快速功能导览
+                    {t("titleBar.featureTourTitle")}
                   </span>
                   <span className="block text-[11px] leading-snug text-[var(--text-muted)]">
-                    30 秒聚光灯漫游核心功能区
+                    {t("titleBar.featureTourDesc")}
                   </span>
                 </span>
               </button>
@@ -215,10 +217,10 @@ export function TitleBar() {
                 </span>
                 <span className="min-w-0 space-y-0.5">
                   <span className="block text-xs font-medium text-[var(--text-primary)]">
-                    全套配置向导
+                    {t("titleBar.setupWizardTitle")}
                   </span>
                   <span className="block text-[11px] leading-snug text-[var(--text-muted)]">
-                    分步配置 Java、游戏目录与首个预设
+                    {t("titleBar.setupWizardDesc")}
                   </span>
                 </span>
               </button>
@@ -226,12 +228,12 @@ export function TitleBar() {
           )}
         </div>
 
-        <Tooltip side="bottom" content="偏好设置">
+        <Tooltip side="bottom" content={t("titleBar.settingsTooltip")}>
           <button
             type="button"
             data-tour={TOUR_ANCHORS.titlebarSettings}
             onClick={() => openSettings("appearance")}
-            aria-label="偏好设置"
+            aria-label={t("titleBar.settingsTooltip")}
             className={toolBtn}
           >
             <Settings className="w-4 h-4" />
@@ -244,7 +246,7 @@ export function TitleBar() {
           <button
             type="button"
             onClick={() => void win.minimize()}
-            aria-label="最小化"
+            aria-label={t("titleBar.minimize")}
             className={winBtn}
           >
             <Minus className="w-3.5 h-3.5" />
@@ -252,7 +254,7 @@ export function TitleBar() {
           <button
             type="button"
             onClick={() => void win.toggleMaximize()}
-            aria-label={maximized ? "向下还原" : "最大化"}
+            aria-label={maximized ? t("titleBar.restore") : t("titleBar.maximize")}
             className={winBtn}
           >
             {maximized ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
@@ -260,7 +262,7 @@ export function TitleBar() {
           <button
             type="button"
             onClick={() => void win.close()}
-            aria-label="关闭"
+            aria-label={t("titleBar.close")}
             className="h-full w-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-white hover:bg-rose-600 active:bg-rose-700 transition-colors focus-visible:outline-offset-[-2px]"
           >
             <X className="w-3.5 h-3.5" />

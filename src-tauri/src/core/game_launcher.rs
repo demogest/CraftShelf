@@ -1,15 +1,14 @@
 use crate::core::env_detector;
 use crate::core::marketplace::detect_windows_system_proxy;
-use crate::core::ms_auth;
+use crate::core::{auth_crypto, authlib_injector, ms_auth, storage::CasStorage, yggdrasil_auth};
 use crate::core::version_installer::{
-    self as installer, download, download_cancellable, urls_for, verified, verified_cached,
-    StagingDir, TempFile,
+    self as installer, download, urls_for, verified, verified_cached, StagingDir, TempFile,
 };
 use crate::core::version_scanner;
 use crate::core::version_scanner::{safe_join_under, validate_version_id, version_dir};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::models::JavaRuntime;
+use crate::models::{AccountRecord, JavaRuntime};
 use crate::models::{
     GameExitEvent, GameLogEvent, LaunchGameRequest, LaunchProfileConfig, ProgressEvent,
     RunningGameInfo,
@@ -21,7 +20,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -39,9 +38,196 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
 
+const LAUNCH_ARGFILE_FALLBACK_CLEANUP_DELAY: Duration = Duration::from_secs(120);
+const STALE_ARGFILE_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Return true only when `path` exists as a regular file (never a symlink or Windows reparse point).
+fn is_regular_non_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Remove a file only if `symlink_metadata()` confirms it is a regular non-symlink file.
+/// Never reopens or overwrites unknown files by path.
+fn remove_regular_file(path: &Path) -> bool {
+    if !is_regular_non_symlink(path) {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
+}
+
+struct LaunchArgFile {
+    path: PathBuf,
+    handle: Option<File>,
+}
+
+impl LaunchArgFile {
+    fn wipe_and_remove(&mut self) {
+        if let Some(mut file) = self.handle.take() {
+            let can_wipe = file
+                .metadata()
+                .map(|m| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        m.nlink() == 1
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = m;
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if can_wipe {
+                if let Ok(len) = file.metadata().map(|m| m.len()) {
+                    if len > 0 && file.seek(SeekFrom::Start(0)).is_ok() {
+                        let zeros = [0u8; 8192];
+                        let mut remaining = len.min(4 * 1024 * 1024);
+                        while remaining > 0 {
+                            let chunk = remaining.min(zeros.len() as u64) as usize;
+                            if file.write_all(&zeros[..chunk]).is_err() {
+                                break;
+                            }
+                            remaining -= chunk as u64;
+                        }
+                        let _ = file.flush();
+                        let _ = file.sync_all();
+                    }
+                }
+            }
+            drop(file);
+        }
+        remove_regular_file(&self.path);
+    }
+}
+
+impl Drop for LaunchArgFile {
+    fn drop(&mut self) {
+        self.wipe_and_remove();
+    }
+}
+
+fn create_launch_argfile(path: &Path, content: &[u8]) -> AppResult<LaunchArgFile> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    // Arm the RAII guard immediately after create_new succeeds so partial writes are wiped & unlinked on error.
+    let mut guard = LaunchArgFile {
+        path: path.to_path_buf(),
+        handle: Some(file),
+    };
+    if let Some(ref mut f) = guard.handle {
+        f.write_all(content)?;
+        f.flush()?;
+    }
+    Ok(guard)
+}
+
+fn cleanup_stale_launch_argfiles(
+    args_dir: &Path,
+    active_instance_ids: &HashSet<String>,
+    max_age: Duration,
+) -> usize {
+    let Ok(dir_meta) = fs::symlink_metadata(args_dir) else {
+        return 0;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return 0;
+        }
+    }
+    let cutoff = std::time::SystemTime::now().checked_sub(max_age);
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(args_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(instance_id) = fname
+            .strip_prefix(".craftshelf-")
+            .and_then(|rest| rest.strip_suffix(".args"))
+        else {
+            continue;
+        };
+        if active_instance_ids.contains(instance_id) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+        }
+        let is_stale = cutoff
+            .and_then(|c| meta.modified().ok().map(|m| m <= c))
+            .unwrap_or(true);
+        if is_stale && remove_regular_file(&path) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn classify_game_exit(
+    version_id: &str,
+    result: &Result<Option<i32>, String>,
+    user_stopped: bool,
+) -> (Option<i32>, bool, String) {
+    let exit_code = result.as_ref().ok().copied().flatten();
+    if user_stopped {
+        return (exit_code, false, format!("游戏 {version_id} 已手动停止"));
+    }
+    let crashed = exit_code != Some(0);
+    let msg = match result {
+        Ok(Some(0)) => format!("游戏 {version_id} 已正常退出"),
+        Ok(Some(code)) => format!("游戏 {version_id} 异常退出（退出码 {code}），请查看日志"),
+        Ok(None) => format!("游戏 {version_id} 已被强制终止"),
+        Err(e) => format!("无法获取游戏 {version_id} 进程状态：{e}"),
+    };
+    (exit_code, crashed, msg)
+}
+
 pub struct RunningGameEntry {
     pub info: RunningGameInfo,
     pub child: Arc<Mutex<Child>>,
+    pub user_stopped: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -59,30 +245,54 @@ impl RunningGameRegistry {
 
     pub fn insert(&self, info: RunningGameInfo, child: Arc<Mutex<Child>>) {
         if let Ok(mut m) = self.entries.lock() {
-            m.insert(info.instance_id.clone(), RunningGameEntry { info, child });
+            m.insert(
+                info.instance_id.clone(),
+                RunningGameEntry {
+                    info,
+                    child,
+                    user_stopped: Arc::new(AtomicBool::new(false)),
+                },
+            );
         }
     }
 
     pub fn remove(&self, instance_id: &str) {
-        if let Ok(mut m) = self.entries.lock() {
-            m.remove(instance_id);
-        }
+        let _ = self.remove_and_check_stopped(instance_id);
+    }
+
+    pub fn remove_and_check_stopped(&self, instance_id: &str) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(instance_id))
+            .is_some_and(|e| e.user_stopped.load(Ordering::SeqCst))
+    }
+
+    pub fn is_user_stopped(&self, instance_id: &str) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|m| m.get(instance_id).map(|e| e.user_stopped.load(Ordering::SeqCst)))
+            .unwrap_or(false)
     }
 
     pub fn stop(&self, instance_id: &str) -> AppResult<()> {
-        let child_arc = self
+        let (child, user_stopped) = self
             .entries
             .lock()
             .map_err(|_| AppError::Other("进程注册表锁异常".into()))?
             .get(instance_id)
-            .map(|e| e.child.clone());
-        let Some(child) = child_arc else {
-            return Err(AppError::NotFound("该游戏实例未在运行或已退出".into()));
-        };
-        child
+            .map(|e| (e.child.clone(), e.user_stopped.clone()))
+            .ok_or_else(|| AppError::NotFound("该游戏实例未在运行或已退出".into()))?;
+        let mut proc = child
             .lock()
-            .map_err(|_| AppError::Other("游戏进程锁异常".into()))?
-            .kill()?;
+            .map_err(|_| AppError::Other("游戏进程锁异常".into()))?;
+        if proc.try_wait()?.is_some() {
+            return Err(AppError::NotFound("该游戏实例已退出".into()));
+        }
+        proc.kill()?;
+        // Only record user stop intent after confirming the process was still alive and kill() succeeded.
+        user_stopped.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -990,6 +1200,7 @@ where
     fs::write(work.join("launcher_profiles.json"), r#"{"profiles":{}}"#)?;
     let jar = work.join("installer.jar");
 
+    let _ = client;
     if let Some(src_installer) = existing_installer.filter(|p| p.is_file()) {
         on_progress(
             5,
@@ -1004,11 +1215,12 @@ where
             None,
         );
         let prog_dl = on_progress.clone();
-        download_cancellable(
-            client,
-            &installer::installer_urls(loader_kind, mc_ver, loader_ver, mirror),
+        installer::download_verified_installer(
+            loader_kind,
+            mc_ver,
+            loader_ver,
+            mirror,
             &jar,
-            &json!({"installer":true}),
             "forge-installer",
             &format!("正在下载 {loader_kind} {loader_ver} 补丁安装包"),
             cancel_flag.map(Arc::as_ref),
@@ -1025,14 +1237,19 @@ where
     }
     check_cancelled()?;
 
-    let (ip, profile) = installer::installer_metadata(&jar)?;
-    if !ip.get("processors").is_some_and(Value::is_array)
-        || installer::loader_version(&ip, &profile, loader_kind, mc_ver)? != loader_ver
-    {
+    let (ip, profile) = installer::validate_downloaded_installer(&jar)?;
+    if !ip.get("processors").is_some_and(Value::is_array) {
         return Err(AppError::InvalidInput(
-            "加载器安装包的版本或处理器配置不符".into(),
+            "加载器安装包缺少 processors 处理器配置".into(),
         ));
     }
+    installer::validate_installer_matches_target(
+        &ip,
+        &profile,
+        loader_kind,
+        mc_ver,
+        Some(loader_ver),
+    )?;
     validate_metadata_paths(root, &profile)?;
     validate_metadata_paths(root, &ip)?;
     installer::bundled_artifacts(&ZipArchive::new(File::open(&jar)?)?, &libs, &ip)?;
@@ -1401,8 +1618,77 @@ fn substitute_vars(template: &str, vars: &HashMap<&str, String>) -> String {
     result
 }
 
+pub(crate) async fn ensure_injector(
+    db: &Database,
+    storage: &CasStorage,
+) -> AppResult<authlib_injector::InstalledAuthlibMeta> {
+    storage.ensure_writable()?;
+    let _reservation = storage.reserve_install()?;
+    let mirror = db.get_setting("download_mirror")?;
+    let prefer_mirror = mirror.as_deref().unwrap_or("bmclapi") == "bmclapi";
+    authlib_injector::ensure_authlib_injector(storage.data_dir(), prefer_mirror, false).await
+}
+
+fn external_secret(value: Option<&str>) -> AppResult<String> {
+    value
+        .and_then(|enc| auth_crypto::decrypt_secret(enc).ok())
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .ok_or_else(|| AppError::Other("无法读取外置登录凭证，请重新登录".into()))
+}
+
+fn external_root(account: &AccountRecord) -> AppResult<&str> {
+    account
+        .auth_server_url
+        .as_deref()
+        .filter(|_| account.account_type == "yggdrasil")
+        .ok_or_else(|| AppError::InvalidInput("外置账号或认证服务器地址无效，请重新登录".into()))
+}
+
+pub(crate) async fn ensure_yggdrasil_session(
+    db: &Database,
+    storage: &CasStorage,
+    id: &str,
+) -> AppResult<AccountRecord> {
+    storage.ensure_writable()?;
+    let account = db
+        .get_account_record(id)?
+        .ok_or_else(|| AppError::NotFound("未找到外置账号".into()))?;
+    let root = external_root(&account)?;
+    let access = external_secret(account.mc_access_token_enc.as_deref())?;
+    let client = external_secret(account.client_token_enc.as_deref())?;
+    if yggdrasil_auth::validate(root, &access, &client)
+        .await
+        .map_err(|_| AppError::Other("无法校验外置登录凭证，请检查网络和认证服务器".into()))?
+    {
+        storage.ensure_writable()?;
+        return Ok(account);
+    }
+    storage.ensure_writable()?;
+    let renewed = yggdrasil_auth::refresh(root, &access, &client, None)
+        .await
+        .map_err(|_| AppError::Other("外置登录续期失败，请检查网络或重新登录".into()))?;
+    let new_access = external_secret(Some(&renewed.access_token_enc))?;
+    if renewed
+        .selected_profile
+        .as_ref()
+        .is_some_and(|p| p.exposes_secret(&access) || p.exposes_secret(&new_access))
+    {
+        return Err(AppError::Other("认证服务器返回了不安全的角色信息".into()));
+    }
+    let _guard = storage.begin_write()?;
+    db.update_yggdrasil_tokens(&account, &renewed)
+}
+
+fn redact_game_line(line: &str, token: &str) -> String {
+    if token.is_empty() {
+        line.to_owned()
+    } else {
+        line.replace(token, "<redacted>")
+    }
+}
+
 /// Resolved authentication payload passed into Minecraft JVM/game argument expansion.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LaunchAuthContext {
     pub player_name: String,
     pub uuid_arg: String,
@@ -1412,6 +1698,7 @@ pub struct LaunchAuthContext {
     pub xuid: String,
     pub client_id: String,
     pub account_type: String,
+    agent_args: Vec<String>,
 }
 
 impl LaunchAuthContext {
@@ -1425,6 +1712,7 @@ impl LaunchAuthContext {
             xuid: "0".to_string(),
             client_id: "0".to_string(),
             account_type: "offline".to_string(),
+            agent_args: Vec::new(),
         }
     }
 
@@ -1447,7 +1735,30 @@ impl LaunchAuthContext {
             xuid: xuid.into(),
             client_id: client_id.into(),
             account_type: "microsoft".to_string(),
+            agent_args: Vec::new(),
         }
+    }
+
+    pub(crate) fn yggdrasil(account: &AccountRecord, jar_path: &Path) -> AppResult<Self> {
+        let api_root = external_root(account)?;
+        let agent_args = authlib_injector::build_authlib_jvm_args(
+            jar_path,
+            api_root,
+            account.prefetched_meta_b64.as_deref(),
+        )?;
+        let uuid_arg = ms_auth::strip_uuid_dashes(&account.uuid)?;
+        let access_token = external_secret(account.mc_access_token_enc.as_deref())?;
+        Ok(Self {
+            player_name: account.username.clone(),
+            auth_session: format!("token:{access_token}:{uuid_arg}"),
+            uuid_arg,
+            access_token,
+            user_type: "mojang".into(),
+            xuid: "0".into(),
+            client_id: "0".into(),
+            account_type: "yggdrasil".into(),
+            agent_args,
+        })
     }
 }
 
@@ -1651,6 +1962,7 @@ fn build_for_arch(
         args.push(classpath_str.to_string());
     }
 
+    args.extend_from_slice(&auth.agent_args);
     args.push(main_class.clone());
 
     // Game arguments
@@ -1901,6 +2213,14 @@ pub async fn launch_game(
     };
 
     let (auth_ctx, active_account_id) = match resolved_account {
+        Some(acc) if acc.account_type == "yggdrasil" => {
+            emit_prog(1, 5, "正在检查 authlib-injector…".into());
+            let installed = ensure_injector(db, storage).await?;
+            emit_prog(1, 5, "正在验证外置登录凭证…".into());
+            let updated = ensure_yggdrasil_session(db, storage, &acc.id).await?;
+            let auth = LaunchAuthContext::yggdrasil(&updated, Path::new(&installed.jar_path))?;
+            (auth, Some(updated.id))
+        }
         Some(acc) if acc.account_type == "microsoft" => {
             emit_prog(1, 5, format!("正在验证/刷新微软正版凭证 ({})...", acc.username));
             let (_updated_rec, session) =
@@ -2287,44 +2607,44 @@ pub async fn launch_game(
     cmd.current_dir(&game_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut launch_file = None;
+    // Always clean up stale launch argfiles from previous abnormal exits on every launch.
+    let args_dir = std::env::temp_dir().join("craftshelf-launch");
+    let active_ids: HashSet<String> = registry
+        .list()
+        .into_iter()
+        .map(|g| g.instance_id)
+        .collect();
+    cleanup_stale_launch_argfiles(&args_dir, &active_ids, STALE_ARGFILE_MAX_AGE);
+
+    let mut classpath_jar_file: Option<TempFile> = None;
+    let mut argfile_guard: Option<LaunchArgFile> = None;
     let total: usize = args.iter().map(|a| a.encode_utf16().count() + 3).sum();
     if cfg!(windows) && total > 20_000 {
         if java.major_version >= 9 {
-            let args_dir = std::env::temp_dir().join("craftshelf-launch");
-            fs::create_dir_all(&args_dir)?;
-            // Best-effort cleanup of stale launch arg files from previous abnormal exits (>24h).
-            if let Ok(entries) = fs::read_dir(&args_dir) {
-                let cutoff = std::time::SystemTime::now()
-                    .checked_sub(Duration::from_secs(24 * 60 * 60));
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let is_craftshelf_args = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(".craftshelf-") && n.ends_with(".args"));
-                    if is_craftshelf_args {
-                        let is_stale = cutoff
-                            .and_then(|c| entry.metadata().ok()?.modified().ok().map(|m| m < c))
-                            .unwrap_or(false);
-                        if is_stale {
-                            let _ = fs::remove_file(&p);
-                        }
-                    }
-                }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&args_dir)?;
             }
-            let temp = TempFile(safe_join_under(
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&args_dir)?;
+            }
+            let argfile_path = safe_join_under(
                 &args_dir,
                 &format!(".craftshelf-{instance_id}.args"),
-            )?);
+            )?;
             let content = args
                 .iter()
                 .map(|s| quote_java_argfile_token(s))
                 .collect::<Vec<_>>()
                 .join("\n");
-            File::create_new(&temp.0)?.write_all(content.as_bytes())?;
-            cmd.arg(format!("@{}", temp.0.display()));
-            launch_file = Some(temp);
+            let temp = create_launch_argfile(&argfile_path, content.as_bytes())?;
+            cmd.arg(format!("@{}", temp.path.display()));
+            argfile_guard = Some(temp);
         } else {
             let temp = TempFile(safe_join_under(
                 &ver_dir,
@@ -2338,7 +2658,7 @@ pub async fn launch_game(
                 }
             }
             cmd.args(&args);
-            launch_file = Some(temp);
+            classpath_jar_file = Some(temp);
         }
     } else {
         cmd.args(&args);
@@ -2386,10 +2706,10 @@ pub async fn launch_game(
     let child_arc = Arc::new(Mutex::new(child));
     registry.insert(info.clone(), child_arc.clone());
 
-    let account_mode_label = if auth_ctx.account_type == "microsoft" {
-        "微软正版"
-    } else {
-        "离线模式"
+    let account_mode_label = match auth_ctx.account_type.as_str() {
+        "microsoft" => "微软正版",
+        "yggdrasil" => "外置登录",
+        _ => "离线模式",
     };
     let _ = app.emit(
         "game-log",
@@ -2404,24 +2724,41 @@ pub async fn launch_game(
         },
     );
 
+    // Clean up Java 9+ @argfile on process exit, with a generous fallback delay so OpenJDK
+    // finishes parsing @argfile even if startup prints JDK_JAVA_OPTIONS / stderr lines early.
+    let argfile_notify_tx = if let Some(guard) = argfile_guard.take() {
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = rx.recv_timeout(LAUNCH_ARGFILE_FALLBACK_CLEANUP_DELAY);
+            drop(guard);
+        });
+        Some(tx)
+    } else {
+        None
+    };
+
+    let log_token = if auth_ctx.account_type == "offline" {
+        String::new()
+    } else {
+        auth_ctx.access_token
+    };
     // Stream stdout
     if let Some(out) = stdout {
+        let token = log_token.clone();
         let app_c = app.clone();
         let iid = instance_id.clone();
         let vid = ver_id.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(out);
             for bytes in reader.split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches('\r')
-                    .to_owned();
+                let line = String::from_utf8_lossy(&bytes);
                 let _ = app_c.emit(
                     "game-log",
                     GameLogEvent {
                         instance_id: iid.clone(),
                         version_id: vid.clone(),
                         stream: "stdout".to_string(),
-                        line,
+                        line: redact_game_line(line.trim_end_matches('\r'), &token),
                     },
                 );
             }
@@ -2430,22 +2767,21 @@ pub async fn launch_game(
 
     // Stream stderr
     if let Some(err) = stderr {
+        let token = log_token;
         let app_c = app.clone();
         let iid = instance_id.clone();
         let vid = ver_id.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(err);
             for bytes in reader.split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches('\r')
-                    .to_owned();
+                let line = String::from_utf8_lossy(&bytes);
                 let _ = app_c.emit(
                     "game-log",
                     GameLogEvent {
                         instance_id: iid.clone(),
                         version_id: vid.clone(),
                         stream: "stderr".to_string(),
-                        line,
+                        line: redact_game_line(line.trim_end_matches('\r'), &token),
                     },
                 );
             }
@@ -2471,17 +2807,13 @@ pub async fn launch_game(
                     Err(e) => break Err(e),
                 }
             };
-            reg_c.remove(&iid);
-            drop(launch_file);
+            let user_stopped = reg_c.remove_and_check_stopped(&iid);
+            if let Some(tx) = argfile_notify_tx {
+                let _ = tx.send(());
+            }
+            drop(classpath_jar_file);
             drop(native_stage);
-            let exit_code = result.as_ref().ok().copied().flatten();
-            let crashed = exit_code != Some(0);
-            let msg = match result {
-                Ok(Some(0)) => format!("游戏 {vid} 已正常退出"),
-                Ok(Some(code)) => format!("游戏 {vid} 异常退出（退出码 {code}），请查看日志"),
-                Ok(None) => format!("游戏 {vid} 已被强制终止"),
-                Err(e) => format!("无法获取游戏 {vid} 进程状态：{e}"),
-            };
+            let (exit_code, crashed, msg) = classify_game_exit(&vid, &result, user_stopped);
             let _ = app_c.emit(
                 "game-exit",
                 GameExitEvent {
@@ -2501,6 +2833,60 @@ pub async fn launch_game(
 #[cfg(test)]
 mod launcher_regressions {
     use super::*;
+
+    #[test]
+    fn yggdrasil_agent_precedes_main_class_and_logs_hide_tokens() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path();
+        let jar = p.join("agent with spaces.jar");
+        fs::write(&jar, b"PK\x03\x04")?;
+        let db = Database::open(&p.join("accounts.db"))?;
+        let session = crate::core::yggdrasil_auth::YggdrasilAuthResult {
+            api_root: "https://skin.example/api/".into(),
+            access_token_enc: crate::core::auth_crypto::encrypt_secret("private-access")?,
+            client_token: "private-client".into(),
+            selected_profile: Some(crate::core::yggdrasil_auth::YggdrasilProfile {
+                name: "Alex".into(),
+                id: "123456781234123412341234567890ab".into(),
+                uuid_dashed: "12345678-1234-1234-1234-1234567890ab".into(),
+            }),
+            available_profiles: vec![],
+            user_id: None,
+        };
+        let account = db.upsert_yggdrasil_account(&session, "Skin", Some("e30="))?;
+        let auth = LaunchAuthContext::yggdrasil(&account, &jar)?;
+        let doc = json!({"mainClass":"Main","arguments":{"game":[
+            "${auth_player_name}", "${auth_uuid}", "${user_type}", "--accessToken", "${auth_access_token}"
+        ]}});
+        let (_, args) = build_jvm_and_game_args_with_auth(
+            &doc, p, p, "test", p, p, "cp", &auth, 2048, 512, 0, 0, "",
+        )?;
+        let main = args.iter().position(|arg| arg == "Main").unwrap();
+        assert!(args[..main].iter().any(|a| a.starts_with("-javaagent:")
+            && a.ends_with("agent with spaces.jar=https://skin.example/api/")));
+        assert!(args[..main]
+            .iter()
+            .any(|a| a == "-Dauthlibinjector.yggdrasil.prefetched=e30="));
+        assert_eq!(
+            &args[main + 1..],
+            [
+                "Alex",
+                "123456781234123412341234567890ab",
+                "mojang",
+                "--accessToken",
+                "private-access"
+            ]
+        );
+        assert!(!args[..main].join(" ").contains("private-access"));
+        assert!(!args.join(" ").contains("private-client"));
+        let log = redact_game_line(
+            "token:private-access:uuid private-access",
+            &auth.access_token,
+        );
+        assert!(!log.contains("private-access"));
+        Ok(())
+    }
+
     #[test]
     fn windows_arguments_and_manifest() -> AppResult<()> {
         assert_eq!(
@@ -2639,5 +3025,231 @@ mod launcher_regressions {
         let serialized_rich = serde_json::to_value(&evt_rich).unwrap();
         assert_eq!(serialized_rich["stage"], "env");
         assert_eq!(serialized_rich["detail"], "Task: BINPATCH");
+    }
+
+    #[test]
+    fn manual_stop_is_not_classified_as_crash() -> AppResult<()> {
+        // Pure exit classification checks
+        let (code, crashed, msg) = classify_game_exit("1.21.1", &Ok(Some(1)), true);
+        assert_eq!(code, Some(1));
+        assert!(!crashed);
+        assert!(msg.contains("已手动停止"));
+
+        let (_, crashed_none, _) = classify_game_exit("1.21.1", &Ok(None), true);
+        assert!(!crashed_none);
+
+        let (_, crashed_err, _) = classify_game_exit("1.21.1", &Err("wait err".into()), true);
+        assert!(!crashed_err);
+
+        let (_, crashed_normal, msg_normal) = classify_game_exit("1.21.1", &Ok(Some(0)), false);
+        assert!(!crashed_normal);
+        assert!(msg_normal.contains("正常退出"));
+
+        let (_, crashed_unexpected, msg_crash) = classify_game_exit("1.21.1", &Ok(Some(1)), false);
+        assert!(crashed_unexpected);
+        assert!(msg_crash.contains("异常退出"));
+
+        // End-to-end RunningGameRegistry stop-intent check with a real short-lived process
+        #[cfg(target_os = "windows")]
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        #[cfg(not(target_os = "windows"))]
+        let child = Command::new("sleep").arg("30").spawn()?;
+
+        let pid = child.id();
+        let registry = RunningGameRegistry::default();
+        let instance_id = "test-stop-intent".to_string();
+        let child_arc = Arc::new(Mutex::new(child));
+        registry.insert(
+            RunningGameInfo {
+                instance_id: instance_id.clone(),
+                version_id: "1.21.1".to_string(),
+                root_path: String::new(),
+                pid,
+                player_name: "Tester".to_string(),
+                account_type: "offline".to_string(),
+                java_path: String::new(),
+                game_dir: String::new(),
+                started_at: Utc::now().to_rfc3339(),
+            },
+            child_arc.clone(),
+        );
+
+        assert!(!registry.is_user_stopped(&instance_id));
+        registry.stop(&instance_id)?;
+        assert!(registry.is_user_stopped(&instance_id));
+
+        let status = child_arc.lock().unwrap().wait()?;
+        let user_stopped = registry.remove_and_check_stopped(&instance_id);
+        assert!(user_stopped);
+
+        let (_, crashed_after_stop, _) =
+            classify_game_exit("1.21.1", &Ok(status.code()), user_stopped);
+        assert!(!crashed_after_stop);
+        assert!(registry.stop(&instance_id).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn argfile_secure_removal_and_stale_cleanup() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = dir.path().join(".craftshelf-active-1.args");
+        let stale_path = dir.path().join(".craftshelf-stale-2.args");
+        let other_path = dir.path().join("unrelated.txt");
+
+        let argfile_path = dir.path().join(".craftshelf-guard-3.args");
+        {
+            let _guard = create_launch_argfile(&argfile_path, b"--accessToken secret-token")?;
+            assert!(argfile_path.is_file());
+        }
+        assert!(!argfile_path.exists());
+
+        fs::write(&active_path, b"--accessToken active")?;
+        fs::write(&stale_path, b"--accessToken stale")?;
+        fs::write(&other_path, b"keep-me")?;
+
+        let mut active = HashSet::new();
+        active.insert("active-1".to_string());
+
+        // With large max_age, fresh stale file is preserved to avoid racing concurrent spawns
+        let removed_none = cleanup_stale_launch_argfiles(dir.path(), &active, Duration::from_secs(3600));
+        assert_eq!(removed_none, 0);
+        assert!(stale_path.is_file());
+
+        // With zero max_age, inactive stale file is removed while active & unrelated files survive
+        let removed_one = cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO);
+        assert_eq!(removed_one, 1);
+        assert!(!stale_path.exists());
+        assert!(active_path.is_file());
+        assert!(other_path.is_file());
+
+        // Safe no-op on non-existent directory/file and directories
+        assert!(!remove_regular_file(&dir.path().join("does-not-exist.args")));
+        assert!(!remove_regular_file(dir.path()));
+        assert_eq!(
+            cleanup_stale_launch_argfiles(&dir.path().join("missing-dir"), &active, Duration::ZERO),
+            0
+        );
+
+        // create_launch_argfile must refuse to clobber an existing file at the same path
+        let collision = dir.path().join(".craftshelf-collision.args");
+        fs::write(&collision, b"pre-existing-content")?;
+        assert!(create_launch_argfile(&collision, b"new-secret").is_err());
+        assert_eq!(fs::read(&collision)?, b"pre-existing-content");
+        let _ = fs::remove_file(&collision);
+
+        // cleanup_stale_launch_argfiles must never follow or delete symlinks
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.txt");
+            let link = dir.path().join(".craftshelf-symlink.args");
+            fs::write(&target, b"keep-target")?;
+            std::os::unix::fs::symlink(&target, &link)?;
+            assert_eq!(cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO), 0);
+            assert!(target.is_file());
+            assert_eq!(fs::read(&target)?, b"keep-target");
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+            assert!(!is_regular_non_symlink(&link));
+        }
+        #[cfg(windows)]
+        {
+            let target = dir.path().join("target.txt");
+            let link = dir.path().join(".craftshelf-symlink.args");
+            fs::write(&target, b"keep-target")?;
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                assert_eq!(cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO), 0);
+                assert!(target.is_file());
+                assert_eq!(fs::read(&target)?, b"keep-target");
+                assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+                assert!(!is_regular_non_symlink(&link));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn stop_does_not_mask_already_exited_process_as_user_stopped() -> AppResult<()> {
+        #[cfg(target_os = "windows")]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        #[cfg(not(target_os = "windows"))]
+        let child = Command::new("sh").args(["-c", "exit 1"]).spawn()?;
+
+        let pid = child.id();
+        let child_arc = Arc::new(Mutex::new(child));
+        // Wait until the process has actually exited while still registered.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child_arc.lock().unwrap().try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(child_arc.lock().unwrap().try_wait()?.is_some());
+
+        let registry = RunningGameRegistry::default();
+        let instance_id = "test-already-crashed".to_string();
+        registry.insert(
+            RunningGameInfo {
+                instance_id: instance_id.clone(),
+                version_id: "1.21.1".to_string(),
+                root_path: String::new(),
+                pid,
+                player_name: "Tester".to_string(),
+                account_type: "offline".to_string(),
+                java_path: String::new(),
+                game_dir: String::new(),
+                started_at: Utc::now().to_rfc3339(),
+            },
+            child_arc.clone(),
+        );
+
+        let stop_res = registry.stop(&instance_id);
+        assert!(matches!(stop_res, Err(AppError::NotFound(_))));
+        assert!(!registry.is_user_stopped(&instance_id));
+
+        let exit_code = child_arc.lock().unwrap().try_wait()?.and_then(|s| s.code());
+        let user_stopped = registry.remove_and_check_stopped(&instance_id);
+        assert!(!user_stopped);
+
+        let (code, crashed, _) = classify_game_exit("1.21.1", &Ok(exit_code), user_stopped);
+        assert_eq!(code, Some(1));
+        assert!(crashed);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn java_can_read_argfile_while_launch_guard_holds_handle() -> AppResult<()> {
+        let java_check = Command::new("java")
+            .arg("-version")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if !matches!(java_check, Ok(ref o) if o.status.success()) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let argfile_path = dir.path().join(".craftshelf-jdk-test.args");
+        let guard = create_launch_argfile(&argfile_path, b"-version\n")?;
+        let out = Command::new("java")
+            .env("JDK_JAVA_OPTIONS", "-Dcraftshelf.test=1")
+            .arg(format!("@{}", guard.path.display()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "java @argfile failed while LaunchArgFile held handle open: stderr={stderr}"
+        );
+        assert!(argfile_path.exists(), "argfile should persist until guard drops");
+        drop(guard);
+        assert!(!argfile_path.exists(), "argfile must be removed when guard drops");
+        Ok(())
     }
 }

@@ -36,6 +36,7 @@ import { ModIcon } from "./ModIcon";
 import { PageHeader } from "./layout/PageHeader";
 import { openContextMenu } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
+import { VirtualList, type VirtualListHandle } from "./ui/VirtualList";
 
 type SortKey = "name" | "version" | "loader" | "presetCount" | "fileSize";
 type SortDir = "asc" | "desc";
@@ -45,6 +46,7 @@ interface RefPopoverState {
   anchorRect: DOMRect;
 }
 
+const LIBRARY_ROW_HEIGHT = 44;
 const TABLE_GRID =
   "grid grid-cols-[minmax(0,1fr)_120px_76px_88px_76px] @[780px]:grid-cols-[minmax(0,1fr)_148px_88px_96px_84px] items-center gap-3 px-4";
 
@@ -71,6 +73,7 @@ export function LibraryView() {
   const [refPopoverPos, setRefPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const refPopoverEl = useRef<HTMLDivElement | null>(null);
   const refTriggerEl = useRef<HTMLButtonElement | null>(null);
+  const virtualListRef = useRef<VirtualListHandle | null>(null);
 
   const orphanMods = useMemo(
     () => libraryMods.filter((m) => m.presetCount === 0),
@@ -248,11 +251,28 @@ export function LibraryView() {
     }
   };
 
-  const handleRowKeyDown = (e: KeyboardEvent<HTMLDivElement>, mod: ModInfo) => {
+  const selectedIndex = useMemo(() => {
+    if (!selectedMod) return -1;
+    return filteredAndSorted.findIndex((m) => m.hash === selectedMod.hash);
+  }, [filteredAndSorted, selectedMod]);
+
+  const getModKey = useCallback((mod: ModInfo) => mod.hash, []);
+
+  const handleRowKeyDown = (e: KeyboardEvent<HTMLDivElement>, mod: ModInfo, index: number) => {
     if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       setSelectedMod(mod, null);
+      return;
+    }
+    // When detail drawer is open, ModDetailDrawer handles ArrowUp/ArrowDown stepping
+    // and VirtualList scrolls the activeIndex into view automatically.
+    if (!selectedMod && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      const nextIndex = index + (e.key === "ArrowDown" ? 1 : -1);
+      if (nextIndex >= 0 && nextIndex < filteredAndSorted.length) {
+        e.preventDefault();
+        virtualListRef.current?.focusIndex(nextIndex, "auto");
+      }
     }
   };
 
@@ -488,15 +508,24 @@ export function LibraryView() {
             </div>
 
             {/* Scrollable Body Rows */}
-            <div role="rowgroup" className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-subtle)]">
-              {filteredAndSorted.map((mod) => {
+            <VirtualList
+              ref={virtualListRef}
+              items={filteredAndSorted}
+              getKey={getModKey}
+              itemHeight={LIBRARY_ROW_HEIGHT}
+              overscan={4}
+              rowDivider
+              activeIndex={selectedIndex >= 0 ? selectedIndex : null}
+              role="rowgroup"
+              ariaLabel="中央模组库文件列表内容"
+              className="flex-1 min-h-0"
+              renderItem={(mod, index) => {
                 const loaderStyle = getLoaderStyle(mod.loader);
                 const isSelected = selectedMod?.hash === mod.hash;
                 const isPopoverOpen = refPopover?.mod.hash === mod.hash;
 
                 return (
                   <div
-                    key={mod.hash}
                     role="row"
                     data-library-row="true"
                     tabIndex={0}
@@ -538,8 +567,8 @@ export function LibraryView() {
                         `模组「${mod.name}」操作`,
                       );
                     }}
-                    onKeyDown={(e) => handleRowKeyDown(e, mod)}
-                    className={`${TABLE_GRID} relative h-11 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
+                    onKeyDown={(e) => handleRowKeyDown(e, mod, index)}
+                    className={`${TABLE_GRID} relative h-full cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
                       isSelected
                         ? "bg-[var(--accent-soft)] before:absolute before:left-0 before:inset-y-0 before:w-0.5 before:bg-[var(--accent)]"
                         : "hover:bg-[var(--bg-hover)]"
@@ -599,8 +628,8 @@ export function LibraryView() {
                     </div>
                   </div>
                 );
-              })}
-            </div>
+              }}
+            />
           </div>
         )}
       </div>

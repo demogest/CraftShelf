@@ -1,3 +1,4 @@
+use crate::core::mod_updates;
 use crate::core::{app_config, dep_resolver, marketplace};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -23,6 +24,7 @@ pub async fn set_curseforge_api_key(
         marketplace::verify_curseforge_api_key(key).await?;
     }
 
+    let _guard = state.storage.begin_write()?;
     app_config::set_curseforge_api_key(&state.db, cleaned.as_deref())?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
@@ -69,6 +71,38 @@ pub async fn install_market_item(
     marketplace::install_market_item(&state.db, &state.storage, &req, cf_key.as_deref(), |evt| {
         let _ = app.emit("task-progress", evt);
     })
+    .await
+}
+
+#[tauri::command]
+pub async fn check_preset_updates_v2(
+    state: State<'_, AppState>,
+    preset_id: String,
+    release_channel: mod_updates::Channel,
+) -> AppResult<mod_updates::PresetUpdateCheckResult> {
+    mod_updates::check_preset_updates_v2(&state.db, &state.storage, &preset_id, release_channel)
+        .await
+}
+
+#[tauri::command]
+pub async fn apply_preset_updates_v2(
+    state: State<'_, AppState>,
+    preset_id: String,
+    items: Vec<mod_updates::Selection>,
+    create_snapshot_first: bool,
+) -> AppResult<mod_updates::ApplyUpdatesResult> {
+    let cfg = state
+        .db
+        .get_config(&state.storage.data_dir().to_string_lossy())?;
+    mod_updates::apply_preset_updates_v2(
+        &state.db,
+        &state.storage,
+        &preset_id,
+        &items,
+        create_snapshot_first,
+        cfg.game_mods_dir.as_deref().map(std::path::Path::new),
+        &cfg.disabled_mode,
+    )
     .await
 }
 
@@ -146,6 +180,7 @@ pub async fn install_resolved_dependencies(
                 .local_mod_hash
                 .as_deref()
                 .ok_or_else(|| crate::error::AppError::InvalidInput("缺少仓库哈希".into()))?;
+            let _guard = state.storage.begin_write()?;
             let info = dep_resolver::reuse_checked(
                 &state.db,
                 &state.storage,
@@ -196,11 +231,9 @@ pub async fn install_resolved_dependencies(
                 &sub_req,
                 cf_key.as_deref(),
                 Some(requested),
-                1,
-                1,
-                &|evt| {
+                (1, 1, &|evt| {
                     let _ = app.emit("task-progress", evt);
-                },
+                }),
             )
             .await
             {

@@ -16,6 +16,11 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { RemoteAddonsBundle, RemoteMcVersion } from "../../types";
 import { joinPath } from "../../utils/format";
+import {
+  MIGRATION_LOCK_MESSAGE,
+  shouldBlockVersionInstall,
+} from "../../utils/migrationGuards";
+import { CancelInstallButton } from "../ProgressToast";
 import { Tooltip } from "../ui/Tooltip";
 
 interface InstallVersionModalProps {
@@ -27,13 +32,13 @@ type LoaderChoice = "none" | "fabric" | "neoforge" | "forge" | "quilt";
 
 export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalProps) {
   const pushToast = useAppStore((s) => s.pushToast);
-  const setProgress = useAppStore((s) => s.setProgress);
   const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const addGameRoot = useAppStore((s) => s.addGameRoot);
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
   const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
   const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const [targetRoot, setTargetRoot] = useState(rootPath);
   const [mcVersions, setMcVersions] = useState<RemoteMcVersion[]>([]);
@@ -52,7 +57,8 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   const [isCustomName, setIsCustomName] = useState(false);
   const [isolated, setIsolated] = useState(true);
   const [createPreset, setCreatePreset] = useState(true);
-  const [installing, setInstalling] = useState(false);
+  const [phase, setPhase] = useState<"installing" | "refreshing" | null>(null);
+  const installing = phase !== null;
 
   useEscapeKey(onClose, installing || showInstallJavaModal);
 
@@ -149,6 +155,10 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   };
 
   const handlePickTargetRoot = async () => {
+    if (useAppStore.getState().migrationPendingRestart) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     const picked = await api.pickFolder("选择游戏安装目录（.minecraft 根目录，可放 D:/E: 盘）");
     if (picked) {
       try {
@@ -161,6 +171,10 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   };
 
   const handleUsePortableRoot = async () => {
+    if (useAppStore.getState().migrationPendingRestart) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     try {
       const exeDir = await api.getExeDir();
       const portableMc = joinPath(exeDir, ".minecraft");
@@ -171,9 +185,16 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
     }
   };
 
+  const migrationLocked = Boolean(migrationPendingRestart);
+  const installBlockedByMigration = shouldBlockVersionInstall(migrationPendingRestart, createPreset);
+
   const handleInstall = async () => {
     if (!selectedMc || !versionName.trim()) return;
-    setInstalling(true);
+    if (shouldBlockVersionInstall(useAppStore.getState().migrationPendingRestart, createPreset)) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
+    setPhase("installing");
     try {
       const res = await api.installGameVersion({
         rootPath: targetRoot,
@@ -185,7 +206,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
         isolated,
         createPreset,
       });
-      setProgress(null);
+      setPhase("refreshing");
       await refreshEnvironment();
       if (res.createdPresetId) {
         await refreshAll(res.createdPresetId);
@@ -199,10 +220,13 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
       }
       onClose();
     } catch (e) {
-      setProgress(null);
-      pushToast("error", `安装失败: ${String(e)}`);
+      if (String(e).startsWith("已取消:")) {
+        pushToast("info", "已取消安装并清理临时文件");
+      } else {
+        pushToast("error", `安装失败: ${String(e)}`);
+      }
     } finally {
-      setInstalling(false);
+      setPhase(null);
     }
   };
 
@@ -243,38 +267,58 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                     {targetRoot}
                   </span>
                 </Tooltip>
-                <Tooltip content="选择其他 .minecraft 根目录（可放 D:/E: 盘）" side="bottom">
-                  <button
-                    type="button"
-                    onClick={() => void handlePickTargetRoot()}
-                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-sky-600 dark:text-sky-400 hover:bg-sky-500/12 transition-colors"
-                  >
-                    <FolderOpen className="w-3 h-3" />
-                    换到其他盘
-                  </button>
+                <Tooltip
+                  content={
+                    migrationLocked
+                      ? MIGRATION_LOCK_MESSAGE
+                      : "选择其他 .minecraft 根目录（可放 D:/E: 盘）"
+                  }
+                  side="bottom"
+                >
+                  <span className="inline-flex shrink-0">
+                    <button
+                      type="button"
+                      disabled={migrationLocked}
+                      onClick={() => void handlePickTargetRoot()}
+                      className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-sky-600 dark:text-sky-400 enabled:hover:bg-sky-500/12 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                      换到其他盘
+                    </button>
+                  </span>
                 </Tooltip>
-                <Tooltip content="在本程序所在目录下创建便携 .minecraft" side="bottom">
-                  <button
-                    type="button"
-                    onClick={() => void handleUsePortableRoot()}
-                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--accent-text)] hover:bg-[var(--accent-soft)] transition-colors"
-                  >
-                    <HardDrive className="w-3 h-3" />
-                    放当前程序目录
-                  </button>
+                <Tooltip
+                  content={
+                    migrationLocked
+                      ? MIGRATION_LOCK_MESSAGE
+                      : "在本程序所在目录下创建便携 .minecraft"
+                  }
+                  side="bottom"
+                >
+                  <span className="inline-flex shrink-0">
+                    <button
+                      type="button"
+                      disabled={migrationLocked}
+                      onClick={() => void handleUsePortableRoot()}
+                      className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--accent-text)] enabled:hover:bg-[var(--accent-soft)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <HardDrive className="w-3 h-3" />
+                      放当前程序目录
+                    </button>
+                  </span>
                 </Tooltip>
               </div>
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+            <button type="button" className="modal-close" aria-label="关闭" disabled={installing} onClick={onClose}>
               <X />
             </button>
           </Tooltip>
         </div>
 
         {/* Body */}
-        <div className="modal-body grid grid-cols-1 md:grid-cols-12 gap-5">
+        <div inert={installing} className="modal-body grid grid-cols-1 md:grid-cols-12 gap-5">
           {/* Left 5 cols: MC Version Picker */}
           <section className="md:col-span-5 flex flex-col gap-2.5 min-w-0">
             <div className="flex items-center justify-between gap-2 h-6">
@@ -557,6 +601,14 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                   />
                   <span>安装完成后自动创建并绑定对应的 CraftShelf Mod 预设</span>
                 </label>
+                {migrationLocked && createPreset && (
+                  <div className="callout callout-warning text-[11px] leading-relaxed">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      数据目录已迁移，请先重启应用后再创建并绑定预设；如需仅安装游戏版本文件，可取消勾选上方选项。
+                    </span>
+                  </div>
+                )}
               </div>
             </section>
           </div>
@@ -570,27 +622,35 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
               <span className="font-mono text-[var(--text-secondary)]">{versionName.trim()}</span>
             </span>
           )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn btn-ghost shrink-0"
-          >
-            取消
-          </button>
+          {phase === "installing" ? (
+            <CancelInstallButton cancel={api.cancelVersionInstall} />
+          ) : (
+            <button type="button" onClick={onClose} disabled={installing} className="btn btn-ghost shrink-0">
+              取消
+            </button>
+          )}
           <Tooltip
             content={
-              installing ? null : !selectedMc ? "请先选择 MC 版本" : !versionName.trim() ? "请填写版本名称" : null
+              installing
+                ? null
+                : installBlockedByMigration
+                  ? MIGRATION_LOCK_MESSAGE
+                  : !selectedMc
+                    ? "请先选择 MC 版本"
+                    : !versionName.trim()
+                      ? "请填写版本名称"
+                      : null
             }
           >
             <span className="inline-flex shrink-0">
               <button
                 type="button"
-                disabled={installing || !selectedMc || !versionName.trim()}
+                disabled={installing || installBlockedByMigration || !selectedMc || !versionName.trim()}
                 onClick={() => void handleInstall()}
                 className="btn btn-primary"
               >
                 {installing ? <Loader2 className="animate-spin" /> : <Download />}
-                {installing ? "正在下载安装..." : "开始安装"}
+                {phase === "refreshing" ? "正在刷新..." : installing ? "正在下载安装..." : "开始安装"}
               </button>
             </span>
           </Tooltip>

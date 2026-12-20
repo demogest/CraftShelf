@@ -1,4 +1,17 @@
-import type { ModLoader } from "../types";
+import type { TranslationKey } from "../i18n";
+import type { AccountSummary, ModLoader } from "../types";
+
+export function formatAccountProvider(
+  account: Pick<AccountSummary, "accountType" | "authServerName">,
+  t: (key: TranslationKey) => string,
+): string {
+  if (account.accountType === "yggdrasil") {
+    return account.authServerName?.trim() || t("accounts.tabs.external");
+  }
+  return account.accountType === "microsoft"
+    ? t("accounts.types.microsoft")
+    : t("accounts.types.offline");
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -156,5 +169,16 @@ export function joinPath(base: string, ...segments: string[]): string {
 }
 
 export function normalizePathForCompare(path: string): string {
-  return path.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+  let normalized = path.trim();
+  if (/^(?:\\\\|\/\/)\?(?:\\|\/)unc(?:\\|\/)/i.test(normalized)) {
+    normalized = "//" + normalized.replace(/^(?:\\\\|\/\/)\?(?:\\|\/)unc(?:\\|\/)+/i, "");
+  } else if (/^(?:\\\\|\/\/)\?(?:\\|\/)/i.test(normalized)) {
+    normalized = normalized.replace(/^(?:\\\\|\/\/)\?(?:\\|\/)/i, "");
+  }
+  const isUnc = /^(?:\\\\|\/\/(?!\/))/.test(normalized);
+  normalized = normalized.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (isUnc && normalized.length > 0 && !normalized.startsWith("//")) {
+    normalized = `/${normalized}`;
+  }
+  return normalized;
 }

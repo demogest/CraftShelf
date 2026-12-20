@@ -13,6 +13,7 @@ pub fn get_config(state: State<'_, AppState>) -> AppResult<AppConfig> {
 
 #[tauri::command]
 pub fn set_game_mods_dir(state: State<'_, AppState>, path: String) -> AppResult<AppConfig> {
+    let _guard = state.storage.begin_write()?;
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("目录路径不能为空".into()));
@@ -31,6 +32,7 @@ pub fn set_game_mods_dir(state: State<'_, AppState>, path: String) -> AppResult<
 
 #[tauri::command]
 pub fn set_disabled_mode(state: State<'_, AppState>, mode: String) -> AppResult<AppConfig> {
+    let _guard = state.storage.begin_write()?;
     if mode != "omit" && mode != "rename_disabled" {
         return Err(AppError::InvalidInput(format!("不支持的禁用策略: {mode}")));
     }
@@ -41,6 +43,7 @@ pub fn set_disabled_mode(state: State<'_, AppState>, mode: String) -> AppResult<
 
 #[tauri::command]
 pub fn set_theme(state: State<'_, AppState>, theme: String) -> AppResult<AppConfig> {
+    let _guard = state.storage.begin_write()?;
     if !matches!(theme.as_str(), "system" | "dark" | "light") {
         return Err(AppError::InvalidInput(format!("不支持的主题: {theme}")));
     }
@@ -54,9 +57,11 @@ pub fn set_onboarding_completed(
     state: State<'_, AppState>,
     completed: bool,
 ) -> AppResult<AppConfig> {
-    state
-        .db
-        .set_setting("onboarding_completed", Some(if completed { "1" } else { "0" }))?;
+    let _guard = state.storage.begin_write()?;
+    state.db.set_setting(
+        "onboarding_completed",
+        Some(if completed { "1" } else { "0" }),
+    )?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }
@@ -176,20 +181,11 @@ pub async fn migrate_data_dir(
     };
 
     let db = state.db.clone();
-    let cas_lock = state.cas_lock.clone();
+    let storage = state.storage.clone();
 
     let (copied_files, old_dir, dest) = tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
-        storage::migrate_data_directory_with_db(
-            Some(&db),
-            &old_dir,
-            &default_app_data,
-            &dest,
-            use_portable,
-        )
-        .map(|copied| (copied, old_dir, dest))
+        let copied = migrate_and_freeze(&storage, &db, &default_app_data, &dest, use_portable)?;
+        Ok::<_, AppError>((copied, old_dir, dest))
     })
     .await
     .map_err(|e| AppError::Other(format!("数据目录迁移任务异常: {e}")))??;
@@ -205,4 +201,53 @@ pub async fn migrate_data_dir(
 #[tauri::command]
 pub fn restart_app(app: AppHandle) {
     app.restart();
+}
+
+// Also freeze writes through the shared SQLite connection from commands outside
+// the CAS pipeline. VACUUM INTO uses a separate connection to the same WAL.
+fn migrate_and_freeze(
+    storage: &storage::CasStorage,
+    db: &crate::db::Database,
+    app_data: &std::path::Path,
+    dest: &std::path::Path,
+    portable: bool,
+) -> AppResult<usize> {
+    let _guard = storage.begin_maintenance()?;
+    db.with_conn(|c| {
+        c.pragma_update(None, "query_only", true)?;
+        Ok(())
+    })?;
+    match storage::migrate_data_directory(storage.data_dir(), app_data, dest, portable) {
+        Ok(count) => {
+            storage.mark_migrated();
+            Ok(count)
+        }
+        Err(err) => {
+            db.with_conn(|c| {
+                c.pragma_update(None, "query_only", false)?;
+                Ok(())
+            })?;
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn only_successful_migration_freezes_old_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        let dst = tmp.path().join("dest");
+        let storage = storage::CasStorage::new(&src).unwrap();
+        let db = crate::db::Database::open(&storage.db_path()).unwrap();
+        assert!(migrate_and_freeze(&storage, &db, &src, &src, false).is_err());
+        db.set_setting("test", Some("first")).unwrap();
+        migrate_and_freeze(&storage, &db, &src, &dst, false).unwrap();
+        assert!(db.set_setting("test", Some("late")).is_err());
+        assert!(storage.begin_write().is_err());
+        let next = crate::db::Database::open(&dst.join("craftshelf.db")).unwrap();
+        assert_eq!(next.get_setting("test").unwrap().as_deref(), Some("first"));
+    }
 }

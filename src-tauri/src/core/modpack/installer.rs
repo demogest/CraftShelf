@@ -47,7 +47,8 @@ pub fn preview_modpack(
 ) -> AppResult<ModpackPreview> {
     let parsed = detect_and_parse_modpack(pack_path)?;
 
-    let mut bundled_paths_lower: HashSet<String> = HashSet::with_capacity(parsed.bundled_mods.len());
+    let mut bundled_paths_lower: HashSet<String> =
+        HashSet::with_capacity(parsed.bundled_mods.len());
     let mut mods_preview: Vec<ModpackPreviewItem> = Vec::new();
     let mut already_in_library = 0usize;
     let mut total_size = parsed.override_total_bytes;
@@ -55,10 +56,10 @@ pub fn preview_modpack(
     for b in &parsed.bundled_mods {
         bundled_paths_lower.insert(b.target_rel_path.to_ascii_lowercase());
         total_size = total_size.saturating_add(b.file_size);
-        let in_lib = b
-            .expected_sha256
-            .as_deref()
-            .is_some_and(|h| db.mod_exists(h).unwrap_or(false) && storage.blob_path(h).is_ok_and(|p| p.is_file()));
+        let in_lib = match b.expected_sha256.as_deref() {
+            Some(h) => db.mod_exists(h)? && storage.blob_path(h)?.is_file(),
+            None => false,
+        };
         if in_lib {
             already_in_library += 1;
         }
@@ -161,9 +162,7 @@ pub fn preview_modpack(
         loader: parsed.loader.unwrap_or_default(),
         loader_version: parsed.loader_version.unwrap_or_default(),
         optifine_version: parsed.optifine_version,
-        accent_color: parsed
-            .accent_color
-            .unwrap_or_else(|| "#10B981".to_string()),
+        accent_color: parsed.accent_color.unwrap_or_else(|| "#10B981".to_string()),
         min_memory_mb: parsed.min_memory_mb,
         bundled_mod_count: parsed.bundled_mods.len(),
         remote_mod_count,
@@ -179,7 +178,8 @@ pub fn preview_modpack(
 }
 
 /// Information recorded after Stage 1 (bundled JARs & overrides extracted).
-struct BundledExtractOutcome {
+pub(super) struct BundledExtractOutcome {
+    pub(super) overrides: Vec<String>,
     bundled_mods_installed: usize,
     reused_from_library: usize,
     overrides_extracted: usize,
@@ -187,29 +187,132 @@ struct BundledExtractOutcome {
     installed_sha256: HashSet<String>,
     installed_sha512: HashSet<String>,
     installed_sha1: HashSet<String>,
-    installed_murmur2: HashSet<u32>,
     /// `(mod_hash, file_name, enabled)` for creating linked CraftShelf preset.
-    preset_mods: Vec<(String, String, bool)>,
+    pub(super) preset_mods: Vec<(String, String, bool)>,
     notes: Vec<String>,
 }
 
 /// A remote file ready to be downloaded (after bundled-JAR filtering & CF API resolution).
 #[derive(Debug, Clone)]
-struct PendingRemoteDownload {
+pub(super) struct PendingRemoteDownload {
     display_name: String,
-    target_rel_path: String,
-    is_mod_jar: bool,
-    file_name: String,
-    enabled: bool,
-    urls: Vec<String>,
-    sha512: Option<String>,
-    sha1: Option<String>,
-    md5: Option<String>,
+    pub(super) target_rel_path: String,
+    pub(super) is_mod_jar: bool,
+    pub(super) file_name: String,
+    pub(super) enabled: bool,
+    pub(super) urls: Vec<String>,
+    pub(super) sha512: Option<String>,
+    pub(super) sha1: Option<String>,
+    pub(super) md5: Option<String>,
     fingerprint: Option<u32>,
-    expected_size: Option<u64>,
+    pub(super) expected_size: Option<u64>,
     cf_project_id: Option<u64>,
     cf_file_id: Option<u64>,
     download_page_url: Option<String>,
+}
+
+fn check_cancel(flag: &AtomicBool) -> AppResult<()> {
+    if flag.load(Ordering::Acquire) {
+        return Err(AppError::Cancelled(
+            "整合包安装已取消，未完成的版本请在游戏版本页检查".into(),
+        ));
+    }
+    Ok(())
+}
+
+type PresetEntries = Vec<(String, String, bool)>;
+type DeployCommit = (usize, Vec<String>, PresetEntries, Vec<ManualModItem>, Vec<String>);
+type PresetCommit = (usize, PresetEntries, Vec<ManualModItem>, Vec<String>);
+
+struct DownloadStage(PathBuf);
+impl DownloadStage {
+    fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for DownloadStage {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+pub(super) fn disk_name(name: &str, enabled: bool) -> String {
+    if !enabled && !is_disabled_jar_name(name) {
+        format!("{name}.disabled")
+    } else {
+        name.into()
+    }
+}
+
+fn store_download(
+    storage: &CasStorage,
+    path: &Path,
+    expected: &str,
+) -> AppResult<(String, u64, bool)> {
+    let mut file = File::open(path)?;
+    storage.store_blob_from_reader(&mut file, u64::MAX, Some(expected))
+}
+
+fn commit_override(src: &Path, root: &Path, rel: &str, failed: &mut Vec<String>) -> usize {
+    let result = (|| -> AppResult<()> {
+        let dest = fs_safety::safe_join(root, rel)?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| AppError::InvalidInput(rel.into()))?;
+        fs::create_dir_all(parent)?;
+        if fs::rename(src, &dest).is_err() {
+            // Cross-volume: copy to a sibling first so a partial copy never replaces an existing file.
+            let tmp = parent.join(format!(".override-{}.tmp", Uuid::new_v4()));
+            if let Err(e) = fs::copy(src, &tmp).and_then(|_| fs::rename(&tmp, &dest)) {
+                let _ = fs::remove_file(tmp);
+                return Err(e.into());
+            }
+            let _ = fs::remove_file(src);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 1,
+        Err(e) => {
+            failed.push(format!("{rel} ({e})，暂存文件: {}", src.display()));
+            0
+        }
+    }
+}
+
+fn finish_preset(
+    db: &Database,
+    storage: &CasStorage,
+    id: &str,
+    mods: &[(String, String, bool)],
+    dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> AppResult<crate::models::PresetSummary> {
+    let result = (|| {
+        for (hash, name, enabled) in mods {
+            check_cancel(cancel)?;
+            storage.verify_blob(hash)?;
+            db.add_mod_to_preset(id, hash, name, *enabled)?;
+        }
+        let summary = db.get_preset_summary(id)?;
+        check_cancel(cancel)?;
+        if let Some(dir) = dir {
+            db.set_settings_atomic(&[
+                ("game_mods_dir", Some(&dir.to_string_lossy())),
+                ("active_preset_id", Some(id)),
+            ])?;
+        }
+        Ok(summary)
+    })();
+    if result.is_err() {
+        if let Err(e) = db.delete_preset(id) {
+            eprintln!("清理未完成预设 {id} 失败: {e}");
+        }
+    }
+    result
 }
 
 /// Install a modpack either as a fully playable isolated game version (`deploy_version`)
@@ -217,7 +320,7 @@ struct PendingRemoteDownload {
 pub async fn install_modpack<F>(
     db: Arc<Database>,
     storage: Arc<CasStorage>,
-    cas_lock: Arc<RwLock<()>>,
+    _cas_lock: Arc<RwLock<()>>,
     cancel_flag: Arc<AtomicBool>,
     req: InstallModpackRequest,
     on_progress: F,
@@ -225,18 +328,15 @@ pub async fn install_modpack<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static,
 {
+    let _pending = storage.reserve_install()?;
+    check_cancel(&cancel_flag)?;
     let start = Instant::now();
     let on_progress = Arc::new(on_progress);
     let deploy_mode = !req.mode.eq_ignore_ascii_case("preset_only");
     let init_stage = if deploy_mode { "env" } else { "bundled" };
     on_progress(
-        ProgressEvent::new(
-            "install-modpack",
-            1,
-            100,
-            "正在读取并解析整合包清单...",
-        )
-        .with_stage(init_stage),
+        ProgressEvent::new("install-modpack", 1, 100, "正在读取并解析整合包清单...")
+            .with_stage(init_stage),
     );
     let pack_path = PathBuf::from(req.file_path.trim());
     let parsed = {
@@ -247,7 +347,7 @@ where
     };
 
     if cancel_flag.load(Ordering::Relaxed) {
-        return Err(AppError::Other("用户已取消整合包安装".into()));
+        return Err(AppError::Cancelled("用户已取消整合包安装".into()));
     }
 
     // ------------------------------------------------------------------
@@ -257,9 +357,7 @@ where
         return install_modpack_preset_only(
             db,
             storage,
-            cas_lock,
             cancel_flag,
-            pack_path,
             parsed,
             req,
             on_progress,
@@ -301,10 +399,7 @@ where
         )));
     }
 
-    let loader_kind = req
-        .loader_kind
-        .as_deref()
-        .and_then(normalize_loader_kind);
+    let loader_kind = req.loader_kind.as_deref().and_then(normalize_loader_kind);
     let mut loader_version = req
         .loader_version
         .as_deref()
@@ -357,7 +452,7 @@ where
     }
 
     if cancel_flag.load(Ordering::Relaxed) {
-        return Err(AppError::Other("用户已取消整合包安装".into()));
+        return Err(AppError::Cancelled("用户已取消整合包安装".into()));
     }
 
     // Step 1: Install isolated MC version + Loader (+ optional OptiFine)
@@ -403,15 +498,19 @@ where
             );
         },
     )
-    .await?;
+    .await
+    .map_err(|e| check_cancel(&cancel_flag).err().unwrap_or(e))?;
 
     notes.extend(ver_res.notes);
     let ver_dir = PathBuf::from(&ver_res.version_dir);
     let mods_dir = PathBuf::from(&ver_res.mods_dir);
-    fs::create_dir_all(&mods_dir)?;
+    {
+        let _guard = storage.begin_write()?;
+        fs::create_dir_all(&mods_dir)?;
+    }
 
     if cancel_flag.load(Ordering::Relaxed) {
-        return Err(AppError::Other(format!(
+        return Err(AppError::Cancelled(format!(
             "已取消整合包安装（基础游戏版本「{version_name}」已创建，可在游戏版本页删除）"
         )));
     }
@@ -430,7 +529,6 @@ where
     let mut bundled_outcome = {
         let db_c = db.clone();
         let storage_c = storage.clone();
-        let cas_lock_c = cas_lock.clone();
         let pack_c = pack_path.clone();
         let parsed_c = parsed.clone();
         let ver_dir_c = ver_dir.clone();
@@ -439,9 +537,7 @@ where
         let cancel_c = cancel_flag.clone();
         let prog_c = on_progress.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let _guard = cas_lock_c
-                .read()
-                .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+            let _guard = storage_c.begin_write()?;
             extract_bundled_and_overrides(
                 &db_c,
                 &storage_c,
@@ -464,7 +560,7 @@ where
         .await
         .map_err(|e| AppError::Other(format!("解压内置文件异常: {e}")))??
     };
-    notes.extend(bundled_outcome.notes.drain(..));
+    notes.append(&mut bundled_outcome.notes);
 
     // Step 3: Resolve & download ONLY missing remote files (skipping anything satisfied by bundled JAR or local CAS)
     let mut manual_required_mods = Vec::new();
@@ -488,10 +584,10 @@ where
             let cas_index = {
                 let db_c = db.clone();
                 let storage_c = storage.clone();
-                let cas_lock_c = cas_lock.clone();
-                let need_sha_lookup = pending
-                    .iter()
-                    .any(|p| p.is_mod_jar && (p.sha512.is_some() || p.sha1.is_some() || p.fingerprint.is_some()));
+                let need_sha_lookup = pending.iter().any(|p| {
+                    p.is_mod_jar
+                        && (p.sha512.is_some() || p.sha1.is_some() || p.fingerprint.is_some())
+                });
                 if need_sha_lookup {
                     on_progress(
                         ProgressEvent::new(
@@ -503,39 +599,33 @@ where
                         .with_stage("remote"),
                     );
                     tauri::async_runtime::spawn_blocking(move || {
-                        let _guard = cas_lock_c.read().ok();
+                        let _guard = storage_c.begin_write()?;
                         build_cas_secondary_hash_index(&db_c, &storage_c)
                     })
                     .await
-                    .unwrap_or_default()
+                    .map_err(|e| AppError::Other(format!("索引构建异常: {e}")))??
                 } else {
                     CasSecondaryIndex::default()
                 }
             };
 
+            let _guard = storage.begin_write()?;
             for item in pending {
+                check_cancel(&cancel_flag)?;
                 if item.is_mod_jar {
-                    let matched_sha256 = item
-                        .sha512
-                        .as_deref()
-                        .and_then(|s| cas_index.by_sha512.get(&s.to_ascii_lowercase()))
-                        .or_else(|| {
-                            item.sha1
-                                .as_deref()
-                                .and_then(|s| cas_index.by_sha1.get(&s.to_ascii_lowercase()))
-                        })
-                        .or_else(|| {
-                            item.fingerprint
-                                .and_then(|fp| cas_index.by_murmur2.get(&fp))
-                        });
+                    let matched_sha256 = cas_index.match_remote(&item);
                     if let Some(existing_sha256) = matched_sha256 {
-                        if let Ok(safe_name) = fs_safety::sanitize_single_filename(&item.file_name) {
-                            let dest = mods_dir.join(&safe_name);
-                            if storage.materialize_blob(existing_sha256, &dest).is_ok() {
+                        if let Ok(safe_name) = fs_safety::sanitize_single_filename(&item.file_name)
+                        {
+                            let dest = mods_dir.join(disk_name(&safe_name, item.enabled));
+                            if db.mod_exists(existing_sha256)? {
+                                storage.materialize_blob(existing_sha256, &dest)?;
                                 bundled_outcome.reused_from_library += 1;
-                                bundled_outcome
-                                    .preset_mods
-                                    .push((existing_sha256.clone(), safe_name, item.enabled));
+                                bundled_outcome.preset_mods.push((
+                                    existing_sha256.clone(),
+                                    safe_name,
+                                    item.enabled,
+                                ));
                                 continue;
                             }
                         }
@@ -548,12 +638,10 @@ where
         // Concurrent bounded downloads for truly missing files
         if !to_download.is_empty() {
             let client = build_modpack_download_client()?;
-            let dl_stage_dir = storage
-                .data_dir()
-                .join("vault")
-                .join("blobs")
-                .join(format!("modpack-dl-{}", Uuid::new_v4()));
-            fs::create_dir_all(&dl_stage_dir)?;
+            let dl_stage_dir = std::env::temp_dir().join(format!("modpack-dl-{}", Uuid::new_v4()));
+            check_cancel(&cancel_flag)?;
+            fs::create_dir(&dl_stage_dir)?;
+            let stage_guard = DownloadStage(dl_stage_dir.clone());
 
             let total_dl = to_download.len();
             on_progress(
@@ -566,58 +654,55 @@ where
                 .with_stage("remote"),
             );
             let completed = Arc::new(AtomicUsize::new(0));
-            let dl_results: Vec<(PendingRemoteDownload, AppResult<(PathBuf, crate::core::modpack::hash::FileHashes)>)> =
-                stream::iter(to_download.into_iter().enumerate())
-                    .map(|(idx, item)| {
-                        let client = client.clone();
-                        let stage = dl_stage_dir.clone();
-                        let cancel = cancel_flag.clone();
-                        let completed = completed.clone();
-                        let prog = on_progress.clone();
-                        async move {
-                            let tmp_dest = stage.join(format!("{idx}-{}.bin", Uuid::new_v4()));
-                            let spec = DownloadVerifySpec {
-                                sha512: item.sha512.clone(),
-                                sha1: item.sha1.clone(),
-                                md5: item.md5.clone(),
-                                expected_size: item.expected_size,
-                                require_zip_magic: item.is_mod_jar,
-                            };
-                            let res = download_remote_file_verified(
-                                &client,
-                                &item.urls,
-                                &tmp_dest,
-                                &spec,
-                                &cancel,
+            let dl_results: Vec<(
+                PendingRemoteDownload,
+                AppResult<(PathBuf, crate::core::modpack::hash::FileHashes)>,
+            )> = stream::iter(to_download.into_iter().enumerate())
+                .map(|(idx, item)| {
+                    let client = client.clone();
+                    let stage = dl_stage_dir.clone();
+                    let cancel = cancel_flag.clone();
+                    let completed = completed.clone();
+                    let prog = on_progress.clone();
+                    async move {
+                        let tmp_dest = stage.join(format!("{idx}-{}.bin", Uuid::new_v4()));
+                        let spec = DownloadVerifySpec {
+                            sha512: item.sha512.clone(),
+                            sha1: item.sha1.clone(),
+                            md5: item.md5.clone(),
+                            expected_size: item.expected_size,
+                            require_zip_magic: item.is_mod_jar,
+                        };
+                        let res = download_remote_file_verified(
+                            &client, &item.urls, &tmp_dest, &spec, &cancel,
+                        )
+                        .await
+                        .map(|h| (tmp_dest, h));
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        let pct = 62 + ((done.saturating_mul(28)) / total_dl.max(1));
+                        prog(
+                            ProgressEvent::new(
+                                "install-modpack",
+                                pct.min(90),
+                                100,
+                                format!(
+                                    "正在下载缺失模组 [{done}/{total_dl}] {}",
+                                    item.display_name
+                                ),
                             )
-                            .await
-                            .map(|h| (tmp_dest, h));
-                            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                            let pct = 62 + ((done.saturating_mul(28)) / total_dl.max(1));
-                            prog(
-                                ProgressEvent::new(
-                                    "install-modpack",
-                                    pct.min(90),
-                                    100,
-                                    format!("正在下载缺失模组 [{done}/{total_dl}] {}", item.display_name),
-                                )
-                                .with_stage("remote")
-                                .with_detail(Some(format!(
-                                    "[{done}/{total_dl}] {}",
-                                    item.file_name
-                                ))),
-                            );
-                            (item, res)
-                        }
-                    })
-                    .buffer_unordered(6)
-                    .collect()
-                    .await;
+                            .with_stage("remote")
+                            .with_detail(Some(format!("[{done}/{total_dl}] {}", item.file_name))),
+                        );
+                        (item, res)
+                    }
+                })
+                .buffer_unordered(6)
+                .collect()
+                .await;
 
             // Commit downloaded files to CAS & version directory
             let db_c = db.clone();
             let storage_c = storage.clone();
-            let cas_lock_c = cas_lock.clone();
             let ver_dir_c = ver_dir.clone();
             let mods_dir_c = mods_dir.clone();
             let prog_commit = on_progress.clone();
@@ -631,116 +716,124 @@ where
                 )
                 .with_stage("remote"),
             );
-            let commit_res = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, usize, Vec<(String, String, bool)>, Vec<ManualModItem>, Vec<String>)> {
-                let _guard = cas_lock_c
-                    .read()
-                    .map_err(|_| AppError::Other("仓库锁异常".into()))?;
-                let mut dl_ok_mods = 0usize;
-                let mut dl_ok_overrides = 0usize;
-                let mut new_preset_mods = Vec::new();
-                let mut new_manuals = Vec::new();
-                let mut new_failed = Vec::new();
-                let mut last_emit = Instant::now();
+            let cancel_commit = cancel_flag.clone();
+            let commit_res =
+                tauri::async_runtime::spawn_blocking(move || -> AppResult<DeployCommit> {
+                    let _stage = stage_guard;
+                    let _guard = storage_c.begin_write()?;
+                    let mut dl_ok_mods = 0usize;
+                    let mut dl_ok_overrides = Vec::new();
+                    let mut keep_failed = false;
+                    let mut new_preset_mods = Vec::new();
+                    let mut new_manuals = Vec::new();
+                    let mut new_failed = Vec::new();
+                    let mut last_emit = Instant::now();
 
-                for (idx, (item, res)) in dl_results.into_iter().enumerate() {
-                    if last_emit.elapsed() >= Duration::from_millis(180) || idx + 1 == commit_total {
-                        let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
-                        prog_commit(
-                            ProgressEvent::new(
-                                "install-modpack",
-                                pct,
-                                100,
-                                format!("正在校验并入库已下载文件 [{}/{commit_total}]", idx + 1),
-                            )
-                            .with_stage("remote"),
-                        );
-                        last_emit = Instant::now();
-                    }
-                    match res {
-                        Ok((tmp_file, hashes)) => {
-                            if item.is_mod_jar {
-                                let safe_name = match fs_safety::sanitize_single_filename(&item.file_name) {
-                                    Ok(n) => n,
-                                    Err(e) => {
-                                        let _ = fs::remove_file(&tmp_file);
-                                        new_failed.push(format!("{} ({e})", item.file_name));
-                                        continue;
-                                    }
-                                };
-                                let (sha256, size, _newly) = match storage_c.store_blob_from_file(&tmp_file) {
-                                    Ok(t) => t,
-                                    Err(e) => {
-                                        let _ = fs::remove_file(&tmp_file);
-                                        new_failed.push(format!("{} ({e})", item.file_name));
-                                        continue;
-                                    }
-                                };
-                                let _ = fs::remove_file(&tmp_file);
-                                if !db_c.mod_exists(&sha256).unwrap_or(false) {
-                                    if let Ok(blob_path) = storage_c.blob_path(&sha256) {
-                                        let mut parsed_mod =
-                                            parse_mod_from_file(&blob_path, sha256.clone(), size);
-                                        parsed_mod.info.default_file_name = safe_name.clone();
-                                        if let Some(icon) = &parsed_mod.icon_bytes {
-                                            let _ = storage_c.store_icon(&sha256, icon);
-                                        }
-                                        let _ = db_c.upsert_mod(&parsed_mod.info);
-                                    }
-                                }
-                                let dest = mods_dir_c.join(&safe_name);
-                                if let Err(e) = storage_c.materialize_blob(&sha256, &dest) {
-                                    new_failed.push(format!("{safe_name} ({e})"));
-                                    continue;
-                                }
-                                new_preset_mods.push((sha256, safe_name, item.enabled));
-                                dl_ok_mods += 1;
-                                let _ = hashes;
-                            } else {
-                                match fs_safety::safe_join(&ver_dir_c, &item.target_rel_path) {
-                                    Ok(dest) => {
-                                        if let Some(p) = dest.parent() {
-                                            let _ = fs::create_dir_all(p);
-                                        }
-                                        if dest.symlink_metadata().is_ok() {
-                                            let _ = fs::remove_file(&dest);
-                                        }
-                                        if fs::rename(&tmp_file, &dest).is_err() {
-                                            let _ = fs::copy(&tmp_file, &dest);
+                    for (idx, (item, res)) in dl_results.into_iter().enumerate() {
+                        check_cancel(&cancel_commit)?;
+                        if last_emit.elapsed() >= Duration::from_millis(180)
+                            || idx + 1 == commit_total
+                        {
+                            let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
+                            prog_commit(
+                                ProgressEvent::new(
+                                    "install-modpack",
+                                    pct,
+                                    100,
+                                    format!(
+                                        "正在校验并入库已下载文件 [{}/{commit_total}]",
+                                        idx + 1
+                                    ),
+                                )
+                                .with_stage("remote"),
+                            );
+                            last_emit = Instant::now();
+                        }
+                        match res {
+                            Ok((tmp_file, hashes)) => {
+                                if item.is_mod_jar {
+                                    let safe_name = match fs_safety::sanitize_single_filename(
+                                        &item.file_name,
+                                    ) {
+                                        Ok(n) => n,
+                                        Err(e) => {
                                             let _ = fs::remove_file(&tmp_file);
+                                            new_failed.push(format!("{} ({e})", item.file_name));
+                                            continue;
                                         }
-                                        dl_ok_overrides += 1;
+                                    };
+                                    let (sha256, size, _newly) =
+                                        match store_download(&storage_c, &tmp_file, &hashes.sha256)
+                                        {
+                                            Ok(t) => t,
+                                            Err(e) => {
+                                                let _ = fs::remove_file(&tmp_file);
+                                                new_failed
+                                                    .push(format!("{} ({e})", item.file_name));
+                                                continue;
+                                            }
+                                        };
+                                    let _ = fs::remove_file(&tmp_file);
+                                    if let Err(e) = ingest_mod_metadata_if_new(
+                                        &db_c, &storage_c, &sha256, size, &safe_name,
+                                    ) {
+                                        new_failed.push(format!("{safe_name} ({e})"));
+                                        continue;
                                     }
-                                    Err(e) => {
-                                        let _ = fs::remove_file(&tmp_file);
-                                        new_failed.push(format!("{} ({e})", item.target_rel_path));
+                                    let dest = mods_dir_c.join(disk_name(&safe_name, item.enabled));
+                                    if let Err(e) = storage_c.materialize_blob(&sha256, &dest) {
+                                        new_failed.push(format!("{safe_name} ({e})"));
+                                        continue;
                                     }
+                                    new_preset_mods.push((sha256, safe_name, item.enabled));
+                                    dl_ok_mods += 1;
+                                } else {
+                                    let copied = commit_override(
+                                        &tmp_file,
+                                        &ver_dir_c,
+                                        &item.target_rel_path,
+                                        &mut new_failed,
+                                    );
+                                    if copied == 1 {
+                                        dl_ok_overrides.push(item.target_rel_path);
+                                    }
+                                    keep_failed |= copied == 0;
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(page_url) = item.download_page_url {
+                                    new_manuals.push(ManualModItem {
+                                        name: item.display_name,
+                                        file_name: item.file_name,
+                                        project_id: item.cf_project_id,
+                                        file_id: item.cf_file_id,
+                                        download_page_url: page_url,
+                                        reason: e.to_string(),
+                                    });
+                                } else {
+                                    new_failed.push(format!("{} ({e})", item.display_name));
                                 }
                             }
                         }
-                        Err(e) => {
-                            if let Some(page_url) = item.download_page_url {
-                                new_manuals.push(ManualModItem {
-                                    name: item.display_name,
-                                    file_name: item.file_name,
-                                    project_id: item.cf_project_id,
-                                    file_id: item.cf_file_id,
-                                    download_page_url: page_url,
-                                    reason: e.to_string(),
-                                });
-                            } else {
-                                new_failed.push(format!("{} ({e})", item.display_name));
-                            }
-                        }
                     }
-                }
-                Ok((dl_ok_mods, dl_ok_overrides, new_preset_mods, new_manuals, new_failed))
-            })
-            .await
-            .map_err(|e| AppError::Other(format!("提交下载文件异常: {e}")))??;
+                    check_cancel(&cancel_commit)?;
+                    if keep_failed {
+                        _stage.keep();
+                    }
+                    Ok((
+                        dl_ok_mods,
+                        dl_ok_overrides,
+                        new_preset_mods,
+                        new_manuals,
+                        new_failed,
+                    ))
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("提交下载文件异常: {e}")))??;
 
-            let _ = fs::remove_dir_all(&dl_stage_dir);
             downloaded_mods += commit_res.0;
-            bundled_outcome.overrides_extracted += commit_res.1;
+            bundled_outcome.overrides_extracted += commit_res.1.len();
+            bundled_outcome.overrides.extend(commit_res.1);
             bundled_outcome.preset_mods.extend(commit_res.2);
             manual_required_mods.extend(commit_res.3);
             failed_files.extend(commit_res.4);
@@ -758,7 +851,28 @@ where
         .with_stage("preset"),
     );
 
+    check_cancel(&cancel_flag)?;
+    // Check Java compatibility so UI can offer "Launch Now" or "Install Java X"
+    let java_compat = {
+        let custom_javas = db.list_custom_javas().unwrap_or_default();
+        let managed_javas = db.list_managed_javas().unwrap_or_default();
+        let runtimes =
+            detect_java_runtimes_with_managed(&custom_javas, &managed_javas, storage.data_dir());
+        let default_java = resolve_default_java_path(&db, storage.data_dir())
+            .ok()
+            .flatten();
+        Some(check_java_requirement(
+            &mc_version,
+            &runtimes,
+            default_java.as_deref(),
+            None,
+        ))
+    };
+
+    check_cancel(&cancel_flag)?;
+    let guard = storage.begin_write()?;
     let created_preset = if req.create_preset {
+        check_cancel(&cancel_flag)?;
         let desired_preset_name = req
             .preset_name
             .as_deref()
@@ -766,12 +880,16 @@ where
             .filter(|s| !s.is_empty())
             .unwrap_or(&version_name)
             .to_string();
-        let preset_name = disambiguate_preset_name(&db, &desired_preset_name);
+        let preset_name = disambiguate_preset_name(&db, &desired_preset_name)?;
         let preset_loader = loader_kind.clone().unwrap_or_else(|| "mixed".to_string());
         let desc = if !parsed.description.trim().is_empty() {
             parsed.description.trim().to_string()
         } else {
-            format!("导入自 {} · 绑定游戏版本 {}", parsed.format.display_label(), version_name)
+            format!(
+                "导入自 {} · 绑定游戏版本 {}",
+                parsed.format.display_label(),
+                version_name
+            )
         };
         let preset = db.create_preset(&CreatePresetInput {
             name: preset_name,
@@ -783,47 +901,44 @@ where
                 .clone()
                 .unwrap_or_else(|| "#10B981".to_string()),
         })?;
-        for (hash, fname, enabled) in &bundled_outcome.preset_mods {
-            let _ = db.add_mod_to_preset(&preset.id, hash, fname, *enabled);
-        }
-        let _ = db.set_setting("game_mods_dir", Some(&mods_dir.to_string_lossy()));
-        let _ = db.set_setting("active_preset_id", Some(&preset.id));
-        db.get_preset_summary(&preset.id).ok()
+        Some(finish_preset(
+            &db,
+            &storage,
+            &preset.id,
+            &bundled_outcome.preset_mods,
+            Some(&mods_dir),
+            &cancel_flag,
+        )?)
     } else {
         None
     };
 
-    // Step 5: Check Java compatibility so UI can offer "Launch Now" or "Install Java X"
-    let java_compat = {
-        let custom_javas = db.list_custom_javas().unwrap_or_default();
-        let managed_javas = db.list_managed_javas().unwrap_or_default();
-        let runtimes = detect_java_runtimes_with_managed(
-            &custom_javas,
-            &managed_javas,
-            storage.data_dir(),
-        );
-        let default_java = resolve_default_java_path(&db, storage.data_dir()).ok().flatten();
-        Some(check_java_requirement(
-            &mc_version,
-            &runtimes,
-            default_java.as_deref(),
-            None,
-        ))
-    };
-
+    let mut metadata = parsed;
+    metadata.mc_version = Some(mc_version);
+    metadata.loader = loader_kind;
+    metadata.loader_version = loader_version;
+    super::upgrade::record_install(
+        &db, &storage, &pack_path, &metadata, &bundled_outcome,
+        created_preset.as_ref().map(|p| p.id.clone()), Some(&ver_dir),
+    )?;
+    drop(guard);
     on_progress(
         ProgressEvent::new(
             "install-modpack",
             100,
             100,
-            format!("整合包「{version_name}」部署完成"),
+            if failed_files.is_empty() && manual_required_mods.is_empty() {
+                format!("整合包「{version_name}」部署完成")
+            } else {
+                format!("整合包「{version_name}」仍有失败或待补齐文件")
+            },
         )
         .with_stage("preset"),
     );
 
     Ok(InstallModpackResult {
         mode: "deploy_version".to_string(),
-        format: parsed.format,
+        format: metadata.format,
         version_id: Some(version_name),
         root_path: Some(root_str),
         version_dir: Some(ver_dir.to_string_lossy().to_string()),
@@ -844,9 +959,7 @@ where
 async fn install_modpack_preset_only<F>(
     db: Arc<Database>,
     storage: Arc<CasStorage>,
-    cas_lock: Arc<RwLock<()>>,
     cancel_flag: Arc<AtomicBool>,
-    pack_path: PathBuf,
     parsed: ParsedModpack,
     req: InstallModpackRequest,
     on_progress: Arc<F>,
@@ -855,6 +968,7 @@ async fn install_modpack_preset_only<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static,
 {
+    let pack_path = PathBuf::from(req.file_path.trim());
     on_progress(
         ProgressEvent::new(
             "install-modpack",
@@ -868,15 +982,12 @@ where
     let mut bundled_outcome = {
         let db_c = db.clone();
         let storage_c = storage.clone();
-        let cas_lock_c = cas_lock.clone();
         let pack_c = pack_path.clone();
         let parsed_c = parsed.clone();
         let cancel_c = cancel_flag.clone();
         let prog_c = on_progress.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let _guard = cas_lock_c
-                .read()
-                .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+            let _guard = storage_c.begin_write()?;
             extract_bundled_and_overrides(
                 &db_c,
                 &storage_c,
@@ -934,34 +1045,30 @@ where
             let cas_index = {
                 let db_c = db.clone();
                 let storage_c = storage.clone();
-                let cas_lock_c = cas_lock.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let _guard = cas_lock_c.read().ok();
+                    let _guard = storage_c.begin_write()?;
                     build_cas_secondary_hash_index(&db_c, &storage_c)
                 })
                 .await
-                .unwrap_or_default()
+                .map_err(|e| AppError::Other(format!("索引构建异常: {e}")))??
             };
+            let _guard = storage.begin_write()?;
             for item in pending_mods {
-                let matched = item
-                    .sha512
-                    .as_deref()
-                    .and_then(|s| cas_index.by_sha512.get(&s.to_ascii_lowercase()))
-                    .or_else(|| {
-                        item.sha1
-                            .as_deref()
-                            .and_then(|s| cas_index.by_sha1.get(&s.to_ascii_lowercase()))
-                    })
-                    .or_else(|| {
-                        item.fingerprint
-                            .and_then(|fp| cas_index.by_murmur2.get(&fp))
-                    });
+                check_cancel(&cancel_flag)?;
+                let matched = cas_index.match_remote(&item);
                 if let Some(existing_sha256) = matched {
+                    if !db.mod_exists(existing_sha256)? {
+                        to_download.push(item);
+                        continue;
+                    }
+                    storage.verify_blob(existing_sha256)?;
                     if let Ok(safe_name) = fs_safety::sanitize_single_filename(&item.file_name) {
                         bundled_outcome.reused_from_library += 1;
-                        bundled_outcome
-                            .preset_mods
-                            .push((existing_sha256.clone(), safe_name, item.enabled));
+                        bundled_outcome.preset_mods.push((
+                            existing_sha256.clone(),
+                            safe_name,
+                            item.enabled,
+                        ));
                         continue;
                     }
                 }
@@ -971,12 +1078,11 @@ where
 
         if !to_download.is_empty() {
             let client = build_modpack_download_client()?;
-            let dl_stage_dir = storage
-                .data_dir()
-                .join("vault")
-                .join("blobs")
-                .join(format!("modpack-preset-dl-{}", Uuid::new_v4()));
-            fs::create_dir_all(&dl_stage_dir)?;
+            let dl_stage_dir =
+                std::env::temp_dir().join(format!("modpack-preset-dl-{}", Uuid::new_v4()));
+            check_cancel(&cancel_flag)?;
+            fs::create_dir(&dl_stage_dir)?;
+            let stage_guard = DownloadStage(dl_stage_dir.clone());
             let total_dl = to_download.len();
             on_progress(
                 ProgressEvent::new(
@@ -1005,14 +1111,10 @@ where
                             require_zip_magic: true,
                         };
                         let res = download_remote_file_verified(
-                            &client,
-                            &item.urls,
-                            &tmp_dest,
-                            &spec,
-                            &cancel,
+                            &client, &item.urls, &tmp_dest, &spec, &cancel,
                         )
                         .await
-                        .map(|_| tmp_dest);
+                        .map(|h| (tmp_dest, h));
                         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                         let pct = 58 + ((done.saturating_mul(32)) / total_dl.max(1));
                         prog(
@@ -1020,13 +1122,13 @@ where
                                 "install-modpack",
                                 pct.min(90),
                                 100,
-                                format!("正在下载远程模组 [{done}/{total_dl}] {}", item.display_name),
+                                format!(
+                                    "正在下载远程模组 [{done}/{total_dl}] {}",
+                                    item.display_name
+                                ),
                             )
                             .with_stage("remote")
-                            .with_detail(Some(format!(
-                                "[{done}/{total_dl}] {}",
-                                item.file_name
-                            ))),
+                            .with_detail(Some(format!("[{done}/{total_dl}] {}", item.file_name))),
                         );
                         (item, res)
                     }
@@ -1037,7 +1139,6 @@ where
 
             let db_c = db.clone();
             let storage_c = storage.clone();
-            let cas_lock_c = cas_lock.clone();
             let prog_commit = on_progress.clone();
             let commit_total = dl_results.len().max(1);
             prog_commit(
@@ -1049,83 +1150,87 @@ where
                 )
                 .with_stage("remote"),
             );
-            let commit_res = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, Vec<(String, String, bool)>, Vec<ManualModItem>, Vec<String>)> {
-                let _guard = cas_lock_c
-                    .read()
-                    .map_err(|_| AppError::Other("仓库锁异常".into()))?;
-                let mut dl_ok = 0usize;
-                let mut p_mods = Vec::new();
-                let mut manuals = Vec::new();
-                let mut failed = Vec::new();
-                let mut last_emit = Instant::now();
-                for (idx, (item, res)) in dl_results.into_iter().enumerate() {
-                    if last_emit.elapsed() >= Duration::from_millis(180) || idx + 1 == commit_total {
-                        let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
-                        prog_commit(
-                            ProgressEvent::new(
-                                "install-modpack",
-                                pct,
-                                100,
-                                format!("正在校验并入库已下载模组 [{}/{commit_total}]", idx + 1),
-                            )
-                            .with_stage("remote"),
-                        );
-                        last_emit = Instant::now();
-                    }
-                    match res {
-                        Ok(tmp_file) => {
-                            let safe_name = match fs_safety::sanitize_single_filename(&item.file_name) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    let _ = fs::remove_file(&tmp_file);
-                                    failed.push(format!("{} ({e})", item.file_name));
+            let cancel_commit = cancel_flag.clone();
+            let commit_res =
+                tauri::async_runtime::spawn_blocking(move || -> AppResult<PresetCommit> {
+                    let _stage = stage_guard;
+                    let _guard = storage_c.begin_write()?;
+                    let mut dl_ok = 0usize;
+                    let mut p_mods = Vec::new();
+                    let mut manuals = Vec::new();
+                    let mut failed = Vec::new();
+                    let mut last_emit = Instant::now();
+                    for (idx, (item, res)) in dl_results.into_iter().enumerate() {
+                        check_cancel(&cancel_commit)?;
+                        if last_emit.elapsed() >= Duration::from_millis(180)
+                            || idx + 1 == commit_total
+                        {
+                            let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
+                            prog_commit(
+                                ProgressEvent::new(
+                                    "install-modpack",
+                                    pct,
+                                    100,
+                                    format!(
+                                        "正在校验并入库已下载模组 [{}/{commit_total}]",
+                                        idx + 1
+                                    ),
+                                )
+                                .with_stage("remote"),
+                            );
+                            last_emit = Instant::now();
+                        }
+                        match res {
+                            Ok((tmp_file, hashes)) => {
+                                let safe_name =
+                                    match fs_safety::sanitize_single_filename(&item.file_name) {
+                                        Ok(n) => n,
+                                        Err(e) => {
+                                            let _ = fs::remove_file(&tmp_file);
+                                            failed.push(format!("{} ({e})", item.file_name));
+                                            continue;
+                                        }
+                                    };
+                                let (sha256, size, _) =
+                                    match store_download(&storage_c, &tmp_file, &hashes.sha256) {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            let _ = fs::remove_file(&tmp_file);
+                                            failed.push(format!("{} ({e})", item.file_name));
+                                            continue;
+                                        }
+                                    };
+                                let _ = fs::remove_file(&tmp_file);
+                                if let Err(e) = ingest_mod_metadata_if_new(
+                                    &db_c, &storage_c, &sha256, size, &safe_name,
+                                ) {
+                                    failed.push(format!("{safe_name} ({e})"));
                                     continue;
                                 }
-                            };
-                            let (sha256, size, _) = match storage_c.store_blob_from_file(&tmp_file) {
-                                Ok(t) => t,
-                                Err(e) => {
-                                    let _ = fs::remove_file(&tmp_file);
-                                    failed.push(format!("{} ({e})", item.file_name));
-                                    continue;
-                                }
-                            };
-                            let _ = fs::remove_file(&tmp_file);
-                            if !db_c.mod_exists(&sha256).unwrap_or(false) {
-                                if let Ok(blob_path) = storage_c.blob_path(&sha256) {
-                                    let mut parsed_mod =
-                                        parse_mod_from_file(&blob_path, sha256.clone(), size);
-                                    parsed_mod.info.default_file_name = safe_name.clone();
-                                    if let Some(icon) = &parsed_mod.icon_bytes {
-                                        let _ = storage_c.store_icon(&sha256, icon);
-                                    }
-                                    let _ = db_c.upsert_mod(&parsed_mod.info);
-                                }
+                                p_mods.push((sha256, safe_name, item.enabled));
+                                dl_ok += 1;
                             }
-                            p_mods.push((sha256, safe_name, item.enabled));
-                            dl_ok += 1;
-                        }
-                        Err(e) => {
-                            if let Some(page_url) = item.download_page_url {
-                                manuals.push(ManualModItem {
-                                    name: item.display_name,
-                                    file_name: item.file_name,
-                                    project_id: item.cf_project_id,
-                                    file_id: item.cf_file_id,
-                                    download_page_url: page_url,
-                                    reason: e.to_string(),
-                                });
-                            } else {
-                                failed.push(format!("{} ({e})", item.display_name));
+                            Err(e) => {
+                                if let Some(page_url) = item.download_page_url {
+                                    manuals.push(ManualModItem {
+                                        name: item.display_name,
+                                        file_name: item.file_name,
+                                        project_id: item.cf_project_id,
+                                        file_id: item.cf_file_id,
+                                        download_page_url: page_url,
+                                        reason: e.to_string(),
+                                    });
+                                } else {
+                                    failed.push(format!("{} ({e})", item.display_name));
+                                }
                             }
                         }
                     }
-                }
-                Ok((dl_ok, p_mods, manuals, failed))
-            })
-            .await
-            .map_err(|e| AppError::Other(format!("提交下载模组异常: {e}")))??;
-            let _ = fs::remove_dir_all(&dl_stage_dir);
+                    Ok((dl_ok, p_mods, manuals, failed))
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("提交下载模组异常: {e}")))??;
+
             downloaded_mods += commit_res.0;
             bundled_outcome.preset_mods.extend(commit_res.1);
             manual_required_mods.extend(commit_res.2);
@@ -1140,57 +1245,73 @@ where
         .filter(|s| !s.is_empty())
         .or_else(|| {
             let v = req.version_name.trim();
-            if v.is_empty() { None } else { Some(v) }
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
         })
         .unwrap_or(&parsed.name);
-    let preset_name = disambiguate_preset_name(&db, desired_name);
+    let _guard = storage.begin_write()?;
+    check_cancel(&cancel_flag)?;
+    let preset_name = disambiguate_preset_name(&db, desired_name)?;
     let mc_ver = if !req.mc_version.trim().is_empty() {
         req.mc_version.trim().to_string()
     } else {
-        parsed.mc_version.unwrap_or_default()
+        parsed.mc_version.clone().unwrap_or_default()
     };
     let loader = req
         .loader_kind
         .as_deref()
         .and_then(normalize_loader_kind)
-        .or(parsed.loader)
+        .or(parsed.loader.clone())
         .unwrap_or_else(|| "mixed".to_string());
 
     on_progress(
-        ProgressEvent::new(
-            "install-modpack",
-            96,
-            100,
-            "正在创建关联模组预设...",
-        )
-        .with_stage("preset"),
+        ProgressEvent::new("install-modpack", 96, 100, "正在创建关联模组预设...")
+            .with_stage("preset"),
     );
 
     let preset = db.create_preset(&CreatePresetInput {
         name: preset_name,
-        description: parsed.description,
+        description: parsed.description.clone(),
         mc_version: mc_ver,
         loader,
-        accent_color: parsed.accent_color.unwrap_or_else(|| "#10B981".to_string()),
+        accent_color: parsed.accent_color.clone().unwrap_or_else(|| "#10B981".to_string()),
     })?;
-    for (hash, fname, enabled) in &bundled_outcome.preset_mods {
-        let _ = db.add_mod_to_preset(&preset.id, hash, fname, *enabled);
-    }
-    let summary = db.get_preset_summary(&preset.id)?;
+    let summary = finish_preset(
+        &db,
+        &storage,
+        &preset.id,
+        &bundled_outcome.preset_mods,
+        None,
+        &cancel_flag,
+    )?;
+    let mut metadata = parsed;
+    metadata.mc_version = Some(summary.mc_version.clone());
+    metadata.loader = normalize_loader_kind(&summary.loader);
+    metadata.loader_version = req.loader_version.or(metadata.loader_version);
+    super::upgrade::record_install(
+        &db, &storage, &pack_path, &metadata, &bundled_outcome, Some(summary.id.clone()), None,
+    )?;
 
     on_progress(
         ProgressEvent::new(
             "install-modpack",
             100,
             100,
-            format!("预设「{}」导入完成", summary.name),
+            if failed_files.is_empty() && manual_required_mods.is_empty() {
+                format!("预设「{}」导入完成", summary.name)
+            } else {
+                format!("预设「{}」仍有失败或待补齐文件", summary.name)
+            },
         )
         .with_stage("preset"),
     );
 
     Ok(InstallModpackResult {
         mode: "preset_only".to_string(),
-        format: parsed.format,
+        format: metadata.format,
         version_id: None,
         root_path: None,
         version_dir: None,
@@ -1210,7 +1331,7 @@ where
 
 /// Extract bundled mod JARs (into CAS + optional `mods_dir`) and non-mod overrides (into optional `ver_dir`).
 #[allow(clippy::too_many_arguments)]
-fn extract_bundled_and_overrides<F>(
+pub(super) fn extract_bundled_and_overrides<F>(
     db: &Database,
     storage: &CasStorage,
     pack_path: &Path,
@@ -1234,6 +1355,7 @@ where
     }
 
     let mut outcome = BundledExtractOutcome {
+        overrides: Vec::new(),
         bundled_mods_installed: 0,
         reused_from_library: 0,
         overrides_extracted: 0,
@@ -1241,7 +1363,6 @@ where
         installed_sha256: HashSet::new(),
         installed_sha512: HashSet::new(),
         installed_sha1: HashSet::new(),
-        installed_murmur2: HashSet::new(),
         preset_mods: Vec::new(),
         notes: Vec::new(),
     };
@@ -1253,7 +1374,7 @@ where
         let total = parsed.bundled_mods.len().max(1);
         for (idx, item) in parsed.bundled_mods.iter().enumerate() {
             if cancel_flag.load(Ordering::Relaxed) {
-                return Err(AppError::Other("用户已取消整合包安装".into()));
+                return Err(AppError::Cancelled("用户已取消整合包安装".into()));
             }
             let safe_name = fs_safety::sanitize_single_filename(&item.file_name)?;
             let expected_hash = item.expected_sha256.as_deref();
@@ -1335,7 +1456,11 @@ where
             let target_rel = if layer.target_subdir.is_empty() {
                 rel_in_layer.to_string()
             } else {
-                format!("{}/{}", layer.target_subdir.trim_end_matches('/'), rel_in_layer)
+                format!(
+                    "{}/{}",
+                    layer.target_subdir.trim_end_matches('/'),
+                    rel_in_layer
+                )
             };
 
             // Never allow overrides to overwrite the freshly installed <version_name>.jar / .json
@@ -1373,7 +1498,7 @@ where
 
     for (idx, (zip_idx, target_rel, is_top_mod_jar)) in planned_ops.into_iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
+            return Err(AppError::Cancelled("用户已取消整合包安装".into()));
         }
 
         if is_top_mod_jar {
@@ -1417,7 +1542,6 @@ where
                     if let Ok(h) = compute_file_hashes(&blob_path) {
                         outcome.installed_sha512.insert(h.sha512);
                         outcome.installed_sha1.insert(h.sha1);
-                        outcome.installed_murmur2.insert(h.curseforge_murmur2);
                     }
                 }
             }
@@ -1425,7 +1549,10 @@ where
                 .preset_mods
                 .push((actual_hash, safe_name.clone(), enabled));
 
-            if idx == 0 || last_step_emit.elapsed() >= Duration::from_millis(120) || idx + 1 == total {
+            if idx == 0
+                || last_step_emit.elapsed() >= Duration::from_millis(120)
+                || idx + 1 == total
+            {
                 on_step(
                     idx + 1,
                     total,
@@ -1448,7 +1575,11 @@ where
                 .installed_rel_paths
                 .insert(target_rel.to_ascii_lowercase());
             outcome.overrides_extracted += 1;
-            if idx == 0 || last_step_emit.elapsed() >= Duration::from_millis(120) || idx + 1 == total {
+            outcome.overrides.push(target_rel.clone());
+            if idx == 0
+                || last_step_emit.elapsed() >= Duration::from_millis(120)
+                || idx + 1 == total
+            {
                 on_step(
                     idx + 1,
                     total,
@@ -1463,7 +1594,7 @@ where
     Ok(outcome)
 }
 
-async fn prepare_pending_remote_downloads<F>(
+pub(super) async fn prepare_pending_remote_downloads<F>(
     db: &Database,
     remote_files: &[RemotePackFile],
     bundled: &BundledExtractOutcome,
@@ -1521,7 +1652,11 @@ where
                     sha1: sha1.clone(),
                     md5: None,
                     fingerprint: None,
-                    expected_size: if *file_size > 0 { Some(*file_size) } else { None },
+                    expected_size: if *file_size > 0 {
+                        Some(*file_size)
+                    } else {
+                        None
+                    },
                     cf_project_id: None,
                     cf_file_id: None,
                     download_page_url: None,
@@ -1546,7 +1681,10 @@ where
                     "install-modpack",
                     61,
                     100,
-                    format!("正在通过 CurseForge 接口解析 {} 个模组元数据...", cf_pairs.len()),
+                    format!(
+                        "正在通过 CurseForge 接口解析 {} 个模组元数据...",
+                        cf_pairs.len()
+                    ),
                 )
                 .with_stage("remote"),
             );
@@ -1555,11 +1693,9 @@ where
                 Ok(resolved_map) => {
                     for (pid, fid, required) in cf_pairs {
                         if let Some(res) = resolved_map.get(&(pid, fid)) {
-                            let mod_rel_lower = format!("mods/{}", res.file_name.to_ascii_lowercase());
+                            let mod_rel_lower =
+                                format!("mods/{}", res.file_name.to_ascii_lowercase());
                             if bundled.installed_rel_paths.contains(&mod_rel_lower)
-                                || res
-                                    .fingerprint
-                                    .is_some_and(|fp| bundled.installed_murmur2.contains(&fp))
                                 || res
                                     .sha1
                                     .as_deref()
@@ -1585,7 +1721,11 @@ where
                                 sha1: res.sha1.clone(),
                                 md5: res.md5.clone(),
                                 fingerprint: res.fingerprint,
-                                expected_size: if res.file_size > 0 { Some(res.file_size) } else { None },
+                                expected_size: if res.file_size > 0 {
+                                    Some(res.file_size)
+                                } else {
+                                    None
+                                },
                                 cf_project_id: Some(pid),
                                 cf_file_id: Some(fid),
                                 download_page_url: Some(res.download_page_url.clone()),
@@ -1599,13 +1739,16 @@ where
                                 download_page_url: format!(
                                     "https://www.curseforge.com/projects/{pid}/files/{fid}"
                                 ),
-                                reason: "CurseForge 接口未返回该文件信息（可能已下架或受限）".into(),
+                                reason: "CurseForge 接口未返回该文件信息（可能已下架或受限）"
+                                    .into(),
                             });
                         }
                     }
                 }
                 Err(e) => {
-                    notes.push(format!("CurseForge 元数据解析失败（{e}），已转为手动补齐清单。"));
+                    notes.push(format!(
+                        "CurseForge 元数据解析失败（{e}），已转为手动补齐清单。"
+                    ));
                     for (pid, fid, _) in cf_pairs {
                         manuals.push(ManualModItem {
                             name: format!("CurseForge #{pid}"),
@@ -1650,20 +1793,52 @@ where
 }
 
 #[derive(Default)]
-struct CasSecondaryIndex {
+pub(super) struct CasSecondaryIndex {
     by_sha512: HashMap<String, String>,
     by_sha1: HashMap<String, String>,
-    by_murmur2: HashMap<u32, String>,
+    // Whitespace-normalized fingerprints collide. Only unique CF candidates
+    // independently confirmed by size and digest are eligible for reuse.
+    candidates: HashMap<(u32, u64, String), Option<String>>,
 }
 
-fn build_cas_secondary_hash_index(db: &Database, storage: &CasStorage) -> CasSecondaryIndex {
-    let Ok(all_mods) = db.get_all_mods() else {
-        return CasSecondaryIndex::default();
-    };
+impl CasSecondaryIndex {
+    pub(super) fn match_remote(&self, item: &PendingRemoteDownload) -> Option<&String> {
+        let sha512 = item.sha512.as_ref().map(|s| s.to_ascii_lowercase());
+        let sha1 = item.sha1.as_ref().map(|s| s.to_ascii_lowercase());
+        match (sha512, sha1) {
+            (Some(a), Some(b)) => self
+                .by_sha512
+                .get(&a)
+                .filter(|hash| Some(*hash) == self.by_sha1.get(&b)),
+            (Some(a), None) => self.by_sha512.get(&a),
+            (None, Some(b)) => self.by_sha1.get(&b),
+            (None, None) => {
+                item.cf_project_id?;
+                item.cf_file_id?;
+                self.candidates
+                    .get(&(
+                        item.fingerprint?,
+                        item.expected_size?,
+                        item.md5.as_ref()?.to_ascii_lowercase(),
+                    ))?
+                    .as_ref()
+            }
+        }
+    }
+}
+
+pub(super) fn build_cas_secondary_hash_index(
+    db: &Database,
+    storage: &CasStorage,
+) -> AppResult<CasSecondaryIndex> {
+    let all_mods = db.get_all_mods()?;
     let computed: Vec<(String, crate::core::modpack::hash::FileHashes)> = all_mods
         .par_iter()
         .filter_map(|m| {
-            let blob = storage.blob_path(&m.hash).ok()?;
+            let blob = storage
+                .blob_path(&m.hash)
+                .map_err(|e| eprintln!("跳过本地模组 {}: {e}", m.hash))
+                .ok()?;
             if !blob.is_file() {
                 return None;
             }
@@ -1676,12 +1851,15 @@ fn build_cas_secondary_hash_index(db: &Database, storage: &CasStorage) -> CasSec
     for (sha256, h) in computed {
         idx.by_sha512.insert(h.sha512, sha256.clone());
         idx.by_sha1.insert(h.sha1, sha256.clone());
-        idx.by_murmur2.insert(h.curseforge_murmur2, sha256);
+        idx.candidates
+            .entry((h.curseforge_murmur2, h.size, h.md5))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(sha256));
     }
-    idx
+    Ok(idx)
 }
 
-fn ingest_mod_metadata_if_new(
+pub(super) fn ingest_mod_metadata_if_new(
     db: &Database,
     storage: &CasStorage,
     sha256: &str,
@@ -1700,23 +1878,22 @@ fn ingest_mod_metadata_if_new(
     Ok(())
 }
 
-fn disambiguate_preset_name(db: &Database, desired: &str) -> String {
+fn disambiguate_preset_name(db: &Database, desired: &str) -> AppResult<String> {
     let existing: HashSet<String> = db
-        .list_presets()
-        .unwrap_or_default()
+        .list_presets()?
         .into_iter()
         .map(|p| p.name.to_ascii_lowercase())
         .collect();
     if !existing.contains(&desired.to_ascii_lowercase()) {
-        return desired.to_string();
+        return Ok(desired.to_string());
     }
     for n in 2..=999 {
         let candidate = format!("{desired} ({n})");
         if !existing.contains(&candidate.to_ascii_lowercase()) {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    format!("{desired}-{}", &Uuid::new_v4().to_string()[..6])
+    Ok(format!("{desired}-{}", &Uuid::new_v4().to_string()[..6]))
 }
 
 fn strip_jar_ext(name: &str) -> &str {
@@ -1772,7 +1949,7 @@ pub fn complete_manual_mods(
                 continue;
             }
         };
-        let existed = db.mod_exists(&sha256).unwrap_or(false);
+        let existed = db.mod_exists(&sha256)?;
         if let Err(e) = ingest_mod_metadata_if_new(db, storage, &sha256, size, &safe_name) {
             failed_files.push(format!("{safe_name} ({e})"));
             continue;
@@ -1783,7 +1960,10 @@ pub fn complete_manual_mods(
         }
         if let Some(pid) = preset_id {
             let enabled = !is_disabled_jar_name(&safe_name);
-            let _ = db.add_mod_to_preset(pid, &sha256, &safe_name, enabled);
+            if let Err(e) = db.add_mod_to_preset(pid, &sha256, &safe_name, enabled) {
+                failed_files.push(format!("{safe_name} ({e})"));
+                continue;
+            }
         }
         if newly_stored || !existed {
             added_count += 1;
@@ -1797,4 +1977,140 @@ pub fn complete_manual_mods(
         reused_count,
         failed_files,
     })
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn missing_preset_reports_manual_import_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStorage::new(tmp.path()).unwrap();
+        let db = Database::open(&cas.db_path()).unwrap();
+        let src = tmp.path().join("manual.jar");
+        fs::write(&src, b"data").unwrap();
+        let result = complete_manual_mods(&db, &cas, tmp.path(), Some("missing"), &[src]).unwrap();
+        assert_eq!(result.failed_files.len(), 1);
+        assert_eq!(result.added_count + result.reused_count, 0);
+    }
+
+    #[test]
+    fn failed_override_copy_does_not_count_or_remove_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("missing");
+        let mut failures = Vec::new();
+        assert_eq!(
+            commit_override(&src, tmp.path(), "out.txt", &mut failures),
+            0
+        );
+        assert_eq!(failures.len(), 1);
+        fs::write(&src, b"payload").unwrap();
+        fs::create_dir(tmp.path().join("out.txt")).unwrap();
+        assert_eq!(
+            commit_override(&src, tmp.path(), "out.txt", &mut failures),
+            0
+        );
+        assert!(src.is_file());
+        assert_eq!(failures.len(), 2);
+        assert_eq!(
+            commit_override(&src, tmp.path(), "config/ok.txt", &mut failures),
+            1
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("config/ok.txt")).unwrap(),
+            b"payload"
+        );
+    }
+    #[test]
+    fn fingerprint_never_overrides_missing_or_conflicting_strong_hashes() {
+        let mut index = CasSecondaryIndex::default();
+        index.by_sha1.insert("known".into(), "local".into());
+        index.by_sha512.insert("other".into(), "different".into());
+        index
+            .candidates
+            .insert((42, 12, "digest".into()), Some("local".into()));
+        let mut item = PendingRemoteDownload {
+            display_name: String::new(),
+            target_rel_path: String::new(),
+            is_mod_jar: true,
+            file_name: "optional.jar".into(),
+            enabled: false,
+            urls: vec![],
+            sha512: None,
+            sha1: Some("missing".into()),
+            md5: Some("digest".into()),
+            fingerprint: Some(42),
+            expected_size: Some(12),
+            cf_project_id: Some(1),
+            cf_file_id: Some(2),
+            download_page_url: None,
+        };
+        assert!(index.match_remote(&item).is_none());
+        item.sha1 = None;
+        assert_eq!(index.match_remote(&item).unwrap(), "local");
+        index.candidates.insert((42, 12, "digest".into()), None);
+        assert!(index.match_remote(&item).is_none());
+        index
+            .candidates
+            .insert((42, 12, "digest".into()), Some("local".into()));
+        item.sha1 = Some("KNOWN".into());
+        assert_eq!(index.match_remote(&item).unwrap(), "local");
+        item.sha512 = Some("other".into());
+        assert!(index.match_remote(&item).is_none());
+        item.sha512 = Some("missing".into());
+        assert!(index.match_remote(&item).is_none());
+        assert_eq!(
+            disk_name(&item.file_name, item.enabled),
+            "optional.jar.disabled"
+        );
+        assert_eq!(
+            disk_name("optional.jar.disabled", false),
+            "optional.jar.disabled"
+        );
+    }
+    #[test]
+    fn cancellation_before_preset_commit_is_explicit() {
+        assert!(matches!(
+            check_cancel(&AtomicBool::new(true)),
+            Err(AppError::Cancelled(_))
+        ));
+    }
+
+    #[test]
+    fn cancelled_or_failed_preset_commit_removes_partial_preset_and_keeps_binding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = CasStorage::new(tmp.path()).unwrap();
+        let db = Database::open(&storage.db_path()).unwrap();
+        db.set_setting("game_mods_dir", Some("previous")).unwrap();
+        db.with_conn(|c|{
+            c.execute_batch("CREATE TRIGGER reject_active BEFORE INSERT ON settings WHEN NEW.key='active_preset_id' BEGIN SELECT RAISE(ABORT,'failure'); END;")?;
+            Ok(())
+        }).unwrap();
+        for cancelled in [true, false] {
+            let preset = db
+                .create_preset(&CreatePresetInput {
+                    name: "incomplete".into(),
+                    description: String::new(),
+                    mc_version: String::new(),
+                    loader: "mixed".into(),
+                    accent_color: String::new(),
+                })
+                .unwrap();
+            let err = finish_preset(
+                &db,
+                &storage,
+                &preset.id,
+                &[],
+                Some(tmp.path()),
+                &AtomicBool::new(cancelled),
+            )
+            .unwrap_err();
+            assert_eq!(matches!(err, AppError::Cancelled(_)), cancelled);
+            assert!(db.list_presets().unwrap().is_empty());
+            assert_eq!(
+                db.get_setting("game_mods_dir").unwrap().as_deref(),
+                Some("previous")
+            );
+        }
+    }
 }

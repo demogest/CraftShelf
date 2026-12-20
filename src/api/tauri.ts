@@ -3,7 +3,15 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  ReleaseChannel,
+  PresetUpdateCheckResult,
+  UpdateSelection,
+  ApplyUpdatesResultV2,
+  PresetSnapshot,
+  SnapshotDiff,
   AccountSummary,
+  YggdrasilLoginResult,
+  YggdrasilServer,
   AddonOpResult,
   AppConfig,
   AppUpdateInfo,
@@ -11,10 +19,13 @@ import type {
   ApplyAppUpdateResult,
   ApplyUpdateItem,
   ApplyUpdatesResult,
+  AssetListing,
   AttachAddonRequest,
   BatchImportResult,
   CompleteManualModsResult,
+  CrashAnalysisReport,
   CreatePresetInput,
+  DeletedWorldResult,
   DependencyPlan,
   DetectedMcDir,
   DeviceCodeStartInfo,
@@ -29,6 +40,10 @@ import type {
   ImportPreview,
   ImportResult,
   InstalledVersion,
+  InstanceAssetItem,
+  InstanceAssetKind,
+  InstanceConfigEntry,
+  InstanceFileInfo,
   InstallJavaRequest,
   InstallJavaResult,
   InstallMarketItemRequest,
@@ -51,6 +66,10 @@ import type {
   MirrorTestResult,
   ModInfo,
   ModpackPreview,
+  InstalledModpack,
+  ModpackUpgradePreview,
+  ModpackUpgradeRequest,
+  ModpackUpgradeResult,
   ModUpdateItem,
   MsAuthConfigStatus,
   MsAuthStageEvent,
@@ -70,6 +89,7 @@ import type {
   UpdatePresetInput,
   UpdateSettingsInput,
   VersionExportInspect,
+  WorldSaveDetailed,
 } from "../types";
 
 export const api = {
@@ -98,6 +118,21 @@ export const api = {
 
   // Accounts & Microsoft Official Auth
   listAccounts: () => invoke<AccountSummary[]>("list_accounts"),
+  discoverYggdrasilServer: (rawUrl: string) =>
+    invoke<YggdrasilServer>("discover_yggdrasil_server", { rawUrl }),
+  loginYggdrasilAccount: (
+    { apiRoot, serverName, prefetchedMetaB64 }: YggdrasilServer,
+    emailOrUsername: string,
+    password: string,
+    selectedProfileId?: string,
+  ) =>
+    invoke<YggdrasilLoginResult>("login_yggdrasil_account", {
+      apiRoot, serverName, prefetchedMetaB64, emailOrUsername, password, selectedProfileId,
+    }),
+  refreshYggdrasilAccount: (accountId: string) =>
+    invoke<AccountSummary>("refresh_yggdrasil_account", { accountId }),
+  ensureAuthlibInjectorReady: () =>
+    invoke<{ version: string; source: string; sha256: string; jarPath: string }>("ensure_authlib_injector_ready"),
   setActiveAccount: (accountId: string) =>
     invoke<AccountSummary[]>("set_active_account", { accountId }),
   createOfflineAccount: (username: string) =>
@@ -122,6 +157,22 @@ export const api = {
   launchGame: (req: LaunchGameRequest) => invoke<RunningGameInfo>("launch_game", { req }),
   listRunningGames: () => invoke<RunningGameInfo[]>("list_running_games"),
   stopRunningGame: (instanceId: string) => invoke<void>("stop_running_game", { instanceId }),
+  analyzeGameCrash: (
+    gameDir: string,
+    versionId: string | null,
+    presetId: string | null,
+    launchedAtMs: number | null,
+    recentLogs: string[] = [],
+  ) => invoke<CrashAnalysisReport>("analyze_game_crash", {
+    gameDir, versionId, presetId, launchedAtMs, recentLogs,
+  }),
+  exportSanitizedCrashReport: (report: CrashAnalysisReport, outputPath: string) =>
+    invoke<string>("export_sanitized_crash_report", { report, outputPath }),
+  pickCrashReportPath: () => save({
+    title: "保存脱敏诊断报告",
+    defaultPath: "CraftShelf-crash.md",
+    filters: [{ name: "Markdown", extensions: ["md"] }],
+  }),
 
   listLibraryMods: () => invoke<ModInfo[]>("list_library_mods"),
   importJarFiles: (paths: string[], presetId: string | null) =>
@@ -158,6 +209,13 @@ export const api = {
     invoke<string>("export_preset_text", { presetId, format }),
 
   // Universal & Multi-Launcher Modpack Import / Export
+  listInstalledModpacks: () => invoke<InstalledModpack[]>("list_installed_modpacks"),
+  checkModpackUpstreamUpdate: (installedId: string) =>
+    invoke<MarketVersionFile | null>("check_modpack_upstream_update", { installedId }),
+  previewModpackUpgrade: (installedId: string, newPackPath: string) =>
+    invoke<ModpackUpgradePreview>("preview_modpack_upgrade", { installedId, newPackPath }),
+  applyModpackUpgrade: (req: ModpackUpgradeRequest) =>
+    invoke<ModpackUpgradeResult>("apply_modpack_upgrade", { req }),
   previewModpack: (filePath: string) =>
     invoke<ModpackPreview>("preview_modpack", { filePath }),
   installModpack: (req: InstallModpackRequest) =>
@@ -205,13 +263,100 @@ export const api = {
     invoke<void>("rename_game_version", { rootPath, oldId, newId }),
   deleteGameVersion: (rootPath: string, versionId: string) =>
     invoke<void>("delete_game_version", { rootPath, versionId }),
+
+  // Instance Assets Workspace
+  listInstanceAssets: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    saveName: string | null = null,
+  ) =>
+    invoke<AssetListing<InstanceAssetItem>>("list_instance_assets", {
+      gameDir,
+      kind,
+      saveName,
+    }),
+  toggleInstanceAsset: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    fileName: string,
+    enabled: boolean,
+    saveName: string | null = null,
+  ) =>
+    invoke<string>("toggle_instance_asset", {
+      gameDir,
+      kind,
+      fileName,
+      enabled,
+      saveName,
+    }),
+  deleteInstanceAsset: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    fileName: string,
+    saveName: string | null = null,
+  ) =>
+    invoke<void>("delete_instance_asset", {
+      gameDir,
+      kind,
+      fileName,
+      saveName,
+    }),
+  importInstanceAssets: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    sourcePaths: string[],
+    saveName: string | null = null,
+  ) =>
+    invoke<string[]>("import_instance_assets", {
+      gameDir,
+      kind,
+      sourcePaths,
+      saveName,
+    }),
+  listWorldSavesDetailed: (gameDir: string) =>
+    invoke<AssetListing<WorldSaveDetailed>>("list_world_saves_detailed", { gameDir }),
+  backupWorldSave: (gameDir: string, saveName: string) =>
+    invoke<InstanceFileInfo>("backup_world_save", { gameDir, saveName }),
+  listWorldSaveBackups: (gameDir: string, saveName: string) =>
+    invoke<AssetListing<InstanceFileInfo>>("list_world_save_backups", { gameDir, saveName }),
+  restoreWorldSaveBackup: (gameDir: string, saveName: string, backupFileName: string) =>
+    invoke<void>("restore_world_save_backup", { gameDir, saveName, backupFileName }),
+  deleteWorldSave: (gameDir: string, saveName: string, backupFirst: boolean) =>
+    invoke<DeletedWorldResult>("delete_world_save", { gameDir, saveName, backupFirst }),
+  listInstanceScreenshots: (gameDir: string) =>
+    invoke<AssetListing<InstanceFileInfo>>("list_instance_screenshots", { gameDir }),
+  listInstanceConfigs: (gameDir: string) =>
+    invoke<AssetListing<InstanceConfigEntry>>("list_instance_configs", { gameDir }),
+  readInstanceConfig: (gameDir: string, relPath: string) =>
+    invoke<string>("read_instance_config", { gameDir, relPath }),
+  saveInstanceConfig: (gameDir: string, relPath: string, content: string) =>
+    invoke<void>("save_instance_config", { gameDir, relPath, content }),
+  pickAssetFiles: async (kind: "shaderpacks" | "resourcepacks" | "datapacks"): Promise<string[]> => {
+    const labelMap = {
+      shaderpacks: "光影包 (.zip)",
+      resourcepacks: "材质包 (.zip)",
+      datapacks: "数据包 (.zip)",
+    };
+    const res = await open({
+      multiple: true,
+      title: `选择要导入的${labelMap[kind]}`,
+      filters: [
+        { name: labelMap[kind], extensions: ["zip", "disabled"] },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    if (!res) return [];
+    return Array.isArray(res) ? res : [res];
+  },
   fetchRemoteMcVersions: () => invoke<RemoteMcVersion[]>("fetch_remote_mc_versions"),
   fetchRemoteAddons: (mcVersion: string) =>
     invoke<RemoteAddonsBundle>("fetch_remote_addons", { mcVersion }),
   installGameVersion: (req: InstallVersionRequest) =>
     invoke<InstallVersionResult>("install_game_version", { req }),
+  cancelVersionInstall: () => invoke<boolean>("cancel_version_install"),
   attachVersionAddon: (req: AttachAddonRequest) =>
     invoke<AddonOpResult>("attach_version_addon", { req }),
+  cancelAddonAttach: () => invoke<boolean>("cancel_addon_attach"),
   removeVersionAddon: (rootPath: string, versionId: string, addonKind: string) =>
     invoke<AddonOpResult>("remove_version_addon", { rootPath, versionId, addonKind }),
 
@@ -222,9 +367,16 @@ export const api = {
     invoke<ProtocolHandlerStatus>("register_protocol_handler", { scheme }),
   unregisterProtocolHandler: (scheme: string) =>
     invoke<ProtocolHandlerStatus>("unregister_protocol_handler", { scheme }),
+  getMrpackAssociationStatus: () =>
+    invoke<ProtocolHandlerStatus>("get_mrpack_association_status"),
+  registerMrpackAssociation: () =>
+    invoke<ProtocolHandlerStatus>("register_mrpack_association"),
+  unregisterMrpackAssociation: () =>
+    invoke<ProtocolHandlerStatus>("unregister_mrpack_association"),
   setProtocolPromptDismissed: (dismissed: boolean) =>
     invoke<AppConfig>("set_protocol_prompt_dismissed", { dismissed }),
   takePendingDeepLinks: () => invoke<string[]>("take_pending_deep_links"),
+  takePendingModpackFiles: () => invoke<string[]>("take_pending_modpack_files"),
   resolveExternalLink: (url: string) => invoke<ResolvedExternalLink>("resolve_external_link", { url }),
   listVersionSaves: (versionDir: string) => invoke<WorldSaveInfo[]>("list_version_saves", { versionDir }),
   downloadMarketModpack: (req: DownloadMarketModpackRequest) =>
@@ -243,6 +395,22 @@ export const api = {
   }) => invoke<MarketVersionFile[]>("get_market_project_versions", params),
   installMarketItem: (req: InstallMarketItemRequest) =>
     invoke<InstallMarketItemResult>("install_market_item", { req }),
+  checkPresetUpdatesV2: (presetId: string, releaseChannel: ReleaseChannel) =>
+    invoke<PresetUpdateCheckResult>("check_preset_updates_v2", { presetId, releaseChannel }),
+  applyPresetUpdatesV2: (presetId: string, items: UpdateSelection[], createSnapshotFirst: boolean) =>
+    invoke<ApplyUpdatesResultV2>("apply_preset_updates_v2", { presetId, items, createSnapshotFirst }),
+  createPresetSnapshot: (presetId: string, label: string, reason = "manual") =>
+    invoke<string>("create_preset_snapshot", { presetId, label, reason }),
+  listPresetSnapshots: (presetId: string) =>
+    invoke<PresetSnapshot[]>("list_preset_snapshots", { presetId }),
+  diffPresetSnapshot: (presetId: string, snapshotId: string) =>
+    invoke<SnapshotDiff>("diff_preset_snapshot", { presetId, snapshotId }),
+  restorePresetSnapshot: (presetId: string, snapshotId: string) =>
+    invoke<boolean>("restore_preset_snapshot", { presetId, snapshotId }),
+  deleteExpiredSnapshots: (presetId: string, before: string) =>
+    invoke<number>("delete_expired_snapshots", { presetId, before }),
+  deletePresetSnapshot: (snapshotId: string) =>
+    invoke<void>("delete_preset_snapshot", { snapshotId }),
   checkPresetUpdates: (presetId: string) =>
     invoke<ModUpdateItem[]>("check_preset_updates", { presetId }),
   applyPresetUpdates: (presetId: string, items: ApplyUpdateItem[]) =>
@@ -371,6 +539,8 @@ export const api = {
     listen<ProgressEvent>("task-progress", (e) => handler(e.payload)),
   onDeepLinkReceived: (handler: (url: string) => void): Promise<UnlistenFn> =>
     listen<string>("deep-link-received", (e) => handler(e.payload)),
+  onModpackFileReceived: (handler: (filePath: string) => void): Promise<UnlistenFn> =>
+    listen<string>("modpack-file-received", (e) => handler(e.payload)),
   onGameLog: (handler: (evt: GameLogEvent) => void): Promise<UnlistenFn> =>
     listen<GameLogEvent>("game-log", (e) => handler(e.payload)),
   onGameExit: (handler: (evt: GameExitEvent) => void): Promise<UnlistenFn> =>

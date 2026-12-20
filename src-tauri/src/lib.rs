@@ -7,27 +7,33 @@ pub mod models;
 #[cfg(test)]
 mod tests;
 
+use crate::core::env_detector::display_path;
 use crate::core::game_launcher::RunningGameRegistry;
-use crate::core::protocol_handler::extract_deep_link_from_args;
+use crate::core::protocol_handler::{
+    extract_launch_payload_from_args, extract_launch_payload_from_args_with_cwd, LaunchPayload,
+};
 use crate::core::storage::{resolve_effective_data_dir, CasStorage};
 use crate::db::Database;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub storage: Arc<CasStorage>,
     pub running_games: Arc<RunningGameRegistry>,
-    pub sync_lock: Arc<Mutex<()>>,
-    pub cas_lock: Arc<RwLock<()>>,
     pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub pending_deep_links: Arc<Mutex<VecDeque<String>>>,
+    pub pending_modpack_files: Arc<Mutex<VecDeque<String>>>,
     pub frontend_ready: Arc<AtomicBool>,
+    pub modpack_frontend_ready: Arc<AtomicBool>,
     pub market_modpack_download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub version_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub addon_attach_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub modpack_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -35,30 +41,53 @@ pub struct AppState {
 pub fn run() {
     // The single-instance callback may arrive before setup manages AppState.
     let pending_deep_links = Arc::new(Mutex::new(VecDeque::new()));
+    let pending_modpack_files = Arc::new(Mutex::new(VecDeque::new()));
     let frontend_ready = Arc::new(AtomicBool::new(false));
+    let modpack_frontend_ready = Arc::new(AtomicBool::new(false));
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = {
         let pending = pending_deep_links.clone();
+        let pending_packs = pending_modpack_files.clone();
         let ready = frontend_ready.clone();
+        let packs_ready = modpack_frontend_ready.clone();
         builder.plugin(tauri_plugin_single_instance::init(
-            move |app, argv, _cwd| {
+            move |app, argv, cwd| {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
-                if let Some(url) = extract_deep_link_from_args(argv.into_iter().skip(1)) {
-                    // Serialize the readiness check with the initial drain.
-                    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if ready.load(std::sync::atomic::Ordering::Acquire) {
-                        drop(queue);
-                        if let Err(err) = app.emit("deep-link-received", url) {
-                            eprintln!("发送深链事件失败: {err}");
+                let cwd_path = (!cwd.trim().is_empty()).then(|| Path::new(cwd.as_str()));
+                match extract_launch_payload_from_args_with_cwd(
+                    argv.into_iter().skip(1),
+                    cwd_path,
+                ) {
+                    Some(LaunchPayload::DeepLink(url)) => {
+                        // Serialize the readiness check with the initial drain.
+                        let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if ready.load(std::sync::atomic::Ordering::Acquire) {
+                            drop(queue);
+                            if let Err(err) = app.emit("deep-link-received", url) {
+                                eprintln!("发送深链事件失败: {err}");
+                            }
+                        } else {
+                            queue.push_back(url);
                         }
-                    } else {
-                        queue.push_back(url);
                     }
+                    Some(LaunchPayload::ModpackFile(path)) => {
+                        let file_path = display_path(&path);
+                        let mut queue = pending_packs.lock().unwrap_or_else(|e| e.into_inner());
+                        if packs_ready.load(std::sync::atomic::Ordering::Acquire) {
+                            drop(queue);
+                            if let Err(err) = app.emit("modpack-file-received", file_path) {
+                                eprintln!("发送整合包文件事件失败: {err}");
+                            }
+                        } else {
+                            queue.push_back(file_path);
+                        }
+                    }
+                    None => {}
                 }
             },
         ))
@@ -67,8 +96,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
-            if let Some(url) = extract_deep_link_from_args(std::env::args().skip(1)) {
-                pending_deep_links.lock().unwrap_or_else(|e| e.into_inner()).push_front(url);
+            match extract_launch_payload_from_args(std::env::args().skip(1)) {
+                Some(LaunchPayload::DeepLink(url)) => {
+                    pending_deep_links
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_front(url);
+                }
+                Some(LaunchPayload::ModpackFile(path)) => {
+                    pending_modpack_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_front(display_path(&path));
+                }
+                None => {}
             }
             let default_app_data = app
                 .path()
@@ -96,9 +137,6 @@ pub fn run() {
             let db_arc = Arc::new(db);
             let storage_arc = Arc::new(storage);
             crate::core::marketplace::cleanup_stale_tmp_modpacks(&storage_arc);
-            let sync_lock = Arc::new(Mutex::new(()));
-            let cas_lock = Arc::new(RwLock::new(()));
-
             // Clean up any leftover portable self-update temporary / backup binaries from a prior update
             crate::core::app_updater::cleanup_stale_update_artifacts();
 
@@ -111,10 +149,9 @@ pub fn run() {
             {
                 let db_bg = db_arc.clone();
                 let storage_bg = storage_arc.clone();
-                let cas_bg = cas_lock.clone();
                 let app_bg = app.handle().clone();
                 std::thread::spawn(move || {
-                    if let Ok(_guard) = cas_bg.read() {
+                    if let Ok(_guard) = storage_bg.begin_write() {
                         if crate::core::mod_parser::upgrade_cached_mods_metadata(&db_bg, &storage_bg)
                         {
                             let _ = app_bg.emit("mods-metadata-upgraded", ());
@@ -127,14 +164,16 @@ pub fn run() {
                 db: db_arc,
                 storage: storage_arc,
                 running_games: Arc::new(RunningGameRegistry::default()),
-                sync_lock,
-                cas_lock,
                 java_install_cancel: Arc::new(Mutex::new(None)),
                 ms_login_cancel: Arc::new(Mutex::new(None)),
                 app_update_cancel: Arc::new(Mutex::new(None)),
                 pending_deep_links,
+                pending_modpack_files,
                 frontend_ready,
+                modpack_frontend_ready,
                 market_modpack_download_cancel: Arc::new(Mutex::new(None)),
+                version_install_cancel: Arc::new(Mutex::new(None)),
+                addon_attach_cancel: Arc::new(Mutex::new(None)),
                 modpack_install_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
@@ -183,6 +222,19 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::assets::list_instance_assets,
+            commands::assets::toggle_instance_asset,
+            commands::assets::delete_instance_asset,
+            commands::assets::import_instance_assets,
+            commands::assets::list_world_saves_detailed,
+            commands::assets::backup_world_save,
+            commands::assets::list_world_save_backups,
+            commands::assets::restore_world_save_backup,
+            commands::assets::delete_world_save,
+            commands::assets::list_instance_screenshots,
+            commands::assets::list_instance_configs,
+            commands::assets::read_instance_config,
+            commands::assets::save_instance_config,
             commands::auth::list_accounts,
             commands::auth::set_active_account,
             commands::auth::create_offline_account,
@@ -194,6 +246,10 @@ pub fn run() {
             commands::auth::poll_microsoft_login,
             commands::auth::cancel_microsoft_login,
             commands::auth::refresh_microsoft_account,
+            commands::auth::discover_yggdrasil_server,
+            commands::auth::login_yggdrasil_account,
+            commands::auth::refresh_yggdrasil_account,
+            commands::auth::ensure_authlib_injector_ready,
             commands::config::get_config,
             commands::config::set_game_mods_dir,
             commands::config::set_disabled_mode,
@@ -209,6 +265,8 @@ pub fn run() {
             commands::launch::launch_game,
             commands::launch::list_running_games,
             commands::launch::stop_running_game,
+            commands::crash::analyze_game_crash,
+            commands::crash::export_sanitized_crash_report,
             commands::mods::list_library_mods,
             commands::mods::import_jar_files,
             commands::mods::delete_library_mods,
@@ -225,11 +283,21 @@ pub fn run() {
             commands::presets::scan_game_dir,
             commands::presets::preview_switch_preset,
             commands::presets::apply_preset,
+            commands::presets::create_preset_snapshot,
+            commands::presets::list_preset_snapshots,
+            commands::presets::diff_preset_snapshot,
+            commands::presets::restore_preset_snapshot,
+            commands::presets::delete_preset_snapshot,
+            commands::presets::delete_expired_snapshots,
             commands::share::export_preset_zip,
             commands::share::preview_import_zip,
             commands::share::confirm_import_zip,
             commands::share::export_preset_text,
             commands::share::preview_modpack,
+            commands::share::list_installed_modpacks,
+            commands::share::check_modpack_upstream_update,
+            commands::share::preview_modpack_upgrade,
+            commands::share::apply_modpack_upgrade,
             commands::share::install_modpack,
             commands::share::cancel_modpack_install,
             commands::share::complete_manual_modpack_mods,
@@ -256,13 +324,19 @@ pub fn run() {
             commands::versions::fetch_remote_mc_versions,
             commands::versions::fetch_remote_addons,
             commands::versions::install_game_version,
+            commands::versions::cancel_version_install,
             commands::versions::attach_version_addon,
+            commands::versions::cancel_addon_attach,
             commands::versions::remove_version_addon,
             commands::protocol::get_protocol_handler_statuses,
             commands::protocol::register_protocol_handler,
             commands::protocol::unregister_protocol_handler,
+            commands::protocol::get_mrpack_association_status,
+            commands::protocol::register_mrpack_association,
+            commands::protocol::unregister_mrpack_association,
             commands::protocol::set_protocol_prompt_dismissed,
             commands::protocol::take_pending_deep_links,
+            commands::protocol::take_pending_modpack_files,
             commands::protocol::resolve_external_link,
             commands::market::list_version_saves,
             commands::market::download_market_modpack,
@@ -273,6 +347,8 @@ pub fn run() {
             commands::market::install_market_item,
             commands::market::check_preset_updates,
             commands::market::apply_preset_updates,
+            commands::market::check_preset_updates_v2,
+            commands::market::apply_preset_updates_v2,
             commands::market::resolve_market_dependencies,
             commands::market::resolve_missing_preset_dependencies,
             commands::market::install_resolved_dependencies,

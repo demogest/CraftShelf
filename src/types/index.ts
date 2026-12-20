@@ -1,3 +1,16 @@
+export type * from "./modpackUpgrade";
+export type { CrashAnalysisReport, CrashCategory } from "./crash";
+export type * from "./updates";
+export type {
+  AssetListing,
+  DeletedWorldResult,
+  InstanceAssetItem,
+  InstanceAssetKind,
+  InstanceConfigEntry,
+  InstanceFileInfo,
+  WorldSaveDetailed,
+} from "./assets";
+
 export type ModLoader =
   | "fabric"
   | "neoforge"
@@ -402,6 +415,7 @@ export interface ExportModpackRequest {
   loaderVersion: string | null;
   includeDisabled: boolean;
   includeOverrides: string[];
+  serverSubsetOnly?: boolean;
 }
 
 export interface ExportModpackResult {
@@ -412,6 +426,8 @@ export interface ExportModpackResult {
   overrideFileCount: number;
   totalBytes: number;
   warnings: string[];
+  excludedClientOnlyMods: string[];
+  unknownSideMods: string[];
   elapsedMs: number;
 }
 
@@ -428,6 +444,9 @@ export interface GcResult {
 
 export interface ProgressEvent {
   task: string;
+  taskId?: string;
+  cancellable?: boolean;
+  status?: "running" | "completed" | "cancelled" | "failed" | string;
   current: number;
   total: number;
   label: string;
@@ -611,7 +630,7 @@ export interface AddonOpResult {
 export interface MarketSearchRequest {
   query: string;
   source: "all" | "modrinth" | "curseforge";
-  projectType: "mod" | "shader" | "resourcepack";
+  projectType: "mod" | "modpack" | "shader" | "resourcepack" | "datapack";
   mcVersion: string | null;
   loader: string | null;
   sortBy: "relevance" | "downloads" | "updated" | "follows";
@@ -635,6 +654,40 @@ export interface MarketProject {
   gameVersions: string[];
   projectType: string;
   pageUrl: string;
+}
+
+// The batch request has no save picker or modpack import step.
+export function canBatchInstall(projectType: string): boolean {
+  return projectType === "mod" || projectType === "shader" || projectType === "resourcepack";
+}
+
+export function effectiveMarketLoader(
+  projectType: string,
+  loaders: string[],
+  preferred: string,
+): string | null {
+  const isMod = projectType === "mod";
+  if (preferred !== "all" && (!isMod || preferred.toLowerCase() !== "datapack") && loaders.includes(preferred)) {
+    return preferred;
+  }
+  if (isMod) return loaders.find((l) => l.toLowerCase() !== "datapack") ?? null;
+  return loaders[0] ?? null;
+}
+
+export function matchesMarketFileMode(projectType: string, fileName: string): boolean {
+  if (projectType === "mod") return fileName.toLowerCase().endsWith(".jar");
+  if (projectType === "datapack") return fileName.toLowerCase().endsWith(".zip");
+  return true;
+}
+
+export function marketProjectModes(project: Pick<MarketProject, "source" | "projectType" | "loaders">) {
+  const { projectType, source, loaders } = project;
+  const checkLoaders = source === "modrinth" && (projectType === "mod" || projectType === "datapack");
+  return {
+    supportsModMode: projectType === "mod" ||
+      (checkLoaders && loaders.some((l) => ["fabric", "forge", "neoforge", "quilt"].includes(l))),
+    supportsDatapackMode: projectType === "datapack" || (checkLoaders && loaders.includes("datapack")),
+  };
 }
 
 export interface MarketSearchResult {
@@ -715,7 +768,14 @@ export interface DependencyPlan {
 
 export interface ProtocolHandlerStatus {
   scheme: string;
-  state: "registered_current" | "registered_stale" | "owned_by_other" | "unregistered" | "unsupported_os" | string;
+  state:
+    | "registered_current"
+    | "registered_stale"
+    | "owned_by_other"
+    | "unregistered"
+    | "bundle_managed"
+    | "unsupported_os"
+    | string;
   currentCommand: string | null;
   ownerLabel: string | null;
   hasBackup: boolean;
@@ -739,6 +799,17 @@ export interface WorldSaveInfo {
   folderName: string;
   path: string;
   hasLevelDat: boolean;
+}
+
+// undefined blocks installation. Only null should be sent for the global directory.
+export function datapackSaveTarget(
+  saves: Pick<WorldSaveInfo, "folderName">[] | null,
+  selection?: string | null,
+): string | null | undefined {
+  if (!saves) return undefined;
+  if (selection === null) return null;
+  if (selection !== undefined) return saves.some((s) => s.folderName === selection) ? selection : undefined;
+  return saves.length > 1 ? undefined : saves[0]?.folderName ?? null;
 }
 
 export interface DownloadMarketModpackRequest {
@@ -835,13 +906,15 @@ export interface LaunchGameRequest {
   syncPresetId?: string | null;
 }
 
+export type AccountTab = "microsoft" | "offline" | "yggdrasil";
+
 export interface RunningGameInfo {
   instanceId: string;
   versionId: string;
   rootPath: string;
   pid: number;
   playerName: string;
-  accountType?: "microsoft" | "offline" | string;
+  accountType?: AccountTab | string;
   javaPath: string;
   gameDir: string;
   startedAt: string;
@@ -849,7 +922,9 @@ export interface RunningGameInfo {
 
 export interface AccountSummary {
   id: string;
-  accountType: "microsoft" | "offline" | string;
+  accountType: AccountTab | string;
+  authServerUrl?: string | null;
+  authServerName?: string | null;
   username: string;
   uuid: string;
   xuid: string | null;
@@ -860,6 +935,20 @@ export interface AccountSummary {
   lastUsedAt: string | null;
   createdAt: string;
 }
+
+export interface YggdrasilServer {
+  apiRoot: string;
+  serverName: string;
+  skinDomains: string[];
+  prefetchedMetaB64: string;
+}
+
+export interface YggdrasilProfile {
+  id: string;
+  name: string;
+}
+
+export type YggdrasilLoginResult = AccountSummary | { availableProfiles: YggdrasilProfile[] };
 
 export interface MsAuthConfigStatus {
   enabled: boolean;

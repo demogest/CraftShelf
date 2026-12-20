@@ -322,6 +322,12 @@ pub struct GcResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub task: String,
     pub current: usize,
     pub total: usize,
@@ -341,12 +347,30 @@ impl ProgressEvent {
     ) -> Self {
         Self {
             task: task.into(),
+            task_id: None,
+            cancellable: None,
+            status: None,
             current,
             total,
             label: label.into(),
             stage: None,
             detail: None,
         }
+    }
+
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    pub fn with_cancellable(mut self, cancellable: bool) -> Self {
+        self.cancellable = Some(cancellable);
+        self
+    }
+
+    pub fn with_status(mut self, status: impl Into<String>) -> Self {
+        self.status = Some(status.into());
+        self
     }
 
     pub fn with_stage(mut self, stage: impl Into<String>) -> Self {
@@ -870,7 +894,11 @@ pub struct RunningGameInfo {
 #[derive(Debug, Clone)]
 pub struct AccountRecord {
     pub id: String,
-    pub account_type: String, // "microsoft" | "offline"
+    pub account_type: String, // "microsoft" | "offline" | "yggdrasil"
+    pub auth_server_url: Option<String>,
+    pub auth_server_name: Option<String>,
+    pub client_token_enc: Option<String>,
+    pub prefetched_meta_b64: Option<String>,
     pub username: String,
     pub uuid: String, // Canonical hyphenated UUID
     pub xuid: Option<String>,
@@ -889,7 +917,7 @@ pub struct AccountRecord {
 #[serde(rename_all = "camelCase")]
 pub struct AccountSummary {
     pub id: String,
-    pub account_type: String, // "microsoft" | "offline"
+    pub account_type: String, // "microsoft" | "offline" | "yggdrasil"
     pub username: String,
     pub uuid: String,
     pub xuid: Option<String>,
@@ -899,6 +927,16 @@ pub struct AccountSummary {
     pub mc_token_expires_at: Option<String>,
     pub last_used_at: Option<String>,
     pub created_at: String,
+}
+
+/// Flat IPC projection that extends the existing Microsoft/offline summary.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAccount {
+    #[serde(flatten)]
+    pub summary: AccountSummary,
+    pub auth_server_url: Option<String>,
+    pub auth_server_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1232,6 +1270,8 @@ pub struct ExportModpackRequest {
     pub include_disabled: bool,
     #[serde(default)]
     pub include_overrides: Vec<String>,
+    #[serde(default)]
+    pub server_subset_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1244,5 +1284,34 @@ pub struct ExportModpackResult {
     pub override_file_count: usize,
     pub total_bytes: u64,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub excluded_client_only_mods: Vec<String>,
+    #[serde(default)]
+    pub unknown_side_mods: Vec<String>,
     pub elapsed_ms: u64,
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::ProgressEvent;
+    use serde_json::json;
+
+    #[test]
+    fn progress_round_trips_legacy_and_identified_tasks() {
+        let legacy = json!({"task":"install-version","current":1,"total":2,"label":"test"});
+        let event: ProgressEvent = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+        let event = ProgressEvent::new("install-version", 1, 2, "test");
+        assert_eq!(serde_json::to_value(&event).unwrap(), legacy);
+
+        let extended = json!({"task":"install-version","current":1,"total":2,"label":"test",
+                              "taskId":"abc","cancellable":false,"status":"cancelled"});
+        let identified = event
+            .with_task_id("abc")
+            .with_cancellable(false)
+            .with_status("cancelled");
+        assert_eq!(serde_json::to_value(identified).unwrap(), extended);
+        let event: ProgressEvent = serde_json::from_value(extended.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), extended);
+    }
 }

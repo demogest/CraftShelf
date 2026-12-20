@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Box, Compass, FolderUp, Gamepad2, Link2, Loader2, Plus, Wand2 } from "lucide-react";
+import { AlertTriangle, Box, Compass, FolderUp, Gamepad2, Link2, Loader2, Plus, RotateCcw, Wand2 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api/tauri";
@@ -18,6 +18,7 @@ import { VersionsView } from "./components/VersionsView";
 import { AccountManagerModal } from "./components/modals/AccountManagerModal";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
 import { AppUpdateModal } from "./components/modals/AppUpdateModal";
+import { CrashReportModal } from "./components/modals/CrashReportModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ExternalLinkModal } from "./components/modals/ExternalLinkModal";
 import { ImportModal } from "./components/modals/ImportModal";
@@ -33,10 +34,12 @@ import { UpdateModsModal } from "./components/modals/UpdateModsModal";
 import { FeatureTour } from "./components/onboarding/FeatureTour";
 import { SetupWizardModal } from "./components/onboarding/SetupWizardModal";
 import { GlobalContextMenu } from "./components/ui/ContextMenu";
+import { useTranslation } from "./i18n/useTranslation";
 import { useAppStore } from "./store/useAppStore";
 import type { GameLogEvent, PresetSummary } from "./types";
 
 export default function App() {
+  const { t } = useTranslation();
   const init = useAppStore((s) => s.init);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const initialized = useAppStore((s) => s.initialized);
@@ -77,7 +80,16 @@ export default function App() {
   const linkActive = useAppStore((s) => !!(s.activeExternalLink || s.resolvingExternalUrl));
   const linkDialogOpen = linkActive || showLinkImportModal || showProtocolPrompt;
   const promptChecked = useAppStore((s) => s.protocolPromptCheckedThisSession);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
+  const runningGames = useAppStore((s) => s.runningGames);
+  const crashReport = useAppStore((s) => s.crashReport);
+  const showCrashReportModal = useAppStore((s) => s.showCrashReportModal);
+  const closeCrashReportModal = useAppStore((s) => s.closeCrashReportModal);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const [confirmBannerRestart, setConfirmBannerRestart] = useState(false);
   const [deepLinks, setDeepLinks] = useState<string[]>([]);
+  const [modpackFiles, setModpackFiles] = useState<string[]>([]);
+  const [openingModpack, setOpeningModpack] = useState(false);
   const [linksReady, setLinksReady] = useState(false);
 
   const [dragging, setDragging] = useState(false);
@@ -97,18 +109,32 @@ export default function App() {
     if (!initialized) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let unlistenModpack: (() => void) | undefined;
     const subscribe = async () => {
       try {
         unlisten = await api.onDeepLinkReceived((url) => {
           if (!disposed) setDeepLinks((queue) => [...queue, url]);
         });
         if (disposed) return unlisten();
-        // Draining switches Rust to live events. Keep earlier links ahead of any
-        // events that arrived while the IPC response was in flight.
-        const pending = await api.takePendingDeepLinks();
-        if (!disposed) setDeepLinks((queue) => [...pending, ...queue]);
+        unlistenModpack = await api.onModpackFileReceived((filePath) => {
+          if (!disposed) setModpackFiles((queue) => [...queue, filePath]);
+        });
+        if (disposed) {
+          unlisten();
+          return unlistenModpack();
+        }
+        // Draining switches Rust to live events. Keep earlier payloads ahead of any
+        // events that arrived while the IPC responses were in flight.
+        const [pendingLinks, pendingPacks] = await Promise.all([
+          api.takePendingDeepLinks(),
+          api.takePendingModpackFiles(),
+        ]);
+        if (!disposed) {
+          setDeepLinks((queue) => [...pendingLinks, ...queue]);
+          setModpackFiles((queue) => [...pendingPacks, ...queue]);
+        }
       } catch (e) {
-        if (!disposed) useAppStore.getState().pushToast("error", `接收浏览器链接失败：${String(e)}`);
+        if (!disposed) useAppStore.getState().pushToast("error", `接收启动链接或整合包失败：${String(e)}`);
       } finally {
         if (!disposed) setLinksReady(true);
       }
@@ -117,12 +143,14 @@ export default function App() {
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenModpack?.();
     };
   }, [initialized]);
 
   useEffect(() => {
     if (!initialized || !linksReady || onboardingMode !== "idle" || linkActive ||
-        pendingModpackPreview || (!deepLinks.length && promptChecked)) return;
+        pendingModpackPreview || openingModpack ||
+        (!deepLinks.length && !modpackFiles.length && promptChecked)) return;
     // Some dialogs (including marketplace details) are owned by child views.
     // Wait for them to close so one Escape press never dismisses two dialogs.
     const processNext = () => {
@@ -131,6 +159,10 @@ export default function App() {
       if (deepLinks.length) {
         setDeepLinks((queue) => queue.slice(1));
         void state.handleExternalLink(deepLinks[0]);
+      } else if (modpackFiles.length) {
+        setModpackFiles((queue) => queue.slice(1));
+        setOpeningModpack(true);
+        void state.openModpackPreview(modpackFiles[0]).finally(() => setOpeningModpack(false));
       } else {
         state.checkStartupProtocolPrompt();
       }
@@ -143,7 +175,7 @@ export default function App() {
     });
     observer.observe(document.body, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, deepLinks, promptChecked]);
+  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, openingModpack, deepLinks, modpackFiles, promptChecked]);
 
   // Refresh mod lists when background startup metadata/icon cache upgrade finishes
   useEffect(() => {
@@ -315,9 +347,56 @@ export default function App() {
     [currentDetail],
   );
 
+  const awaitingForceRestart = confirmBannerRestart && runningGames.length > 0;
+
+  const handleRestartAfterMigration = async () => {
+    if (runningGames.length > 0 && !confirmBannerRestart) {
+      setConfirmBannerRestart(true);
+      return;
+    }
+    try {
+      await api.restartApp();
+    } catch (e) {
+      pushToast("error", `重启应用失败: ${String(e)}`);
+    }
+  };
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
       <TitleBar />
+
+      {migrationPendingRestart && (
+        <div
+          role="alert"
+          className="shrink-0 px-4 py-2 bg-amber-500/12 border-b border-amber-500/35 flex items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0 text-[var(--text-primary)]">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="min-w-0 truncate">
+              数据目录已迁至{" "}
+              <span className="font-mono">{migrationPendingRestart.newDataDir}</span>
+              ，为防止继续写入旧目录，当前会话已暂停写入操作。
+              {awaitingForceRestart && (
+                <span className="ml-1 text-amber-700 dark:text-amber-300 font-medium">
+                  （仍有 {runningGames.length} 个游戏运行中，再次点击将强制重启）
+                </span>
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleRestartAfterMigration()}
+            className={`btn btn-sm shrink-0 ${
+              awaitingForceRestart
+                ? "text-white font-semibold bg-amber-500 hover:bg-amber-400"
+                : "btn-primary"
+            }`}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {awaitingForceRestart ? "确认强制重启" : "立即重启生效"}
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden" inert={linkDialogOpen}>
         <Sidebar
@@ -377,10 +456,10 @@ export default function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                    欢迎使用 CraftShelf
+                    {t("presets.welcomeTitle")}
                   </h1>
                   <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    创建或导入一套模组预设，按版本与加载器有序管理本地 Minecraft 模组。
+                    {t("presets.welcomeDesc")}
                   </p>
                 </div>
 
@@ -391,7 +470,7 @@ export default function App() {
                     className="btn btn-primary"
                   >
                     <Plus />
-                    新建空白预设
+                    {t("presets.createBlank")}
                   </button>
                   <button
                     type="button"
@@ -399,7 +478,7 @@ export default function App() {
                     className="btn btn-secondary"
                   >
                     <FolderUp />
-                    导入整合包
+                    {t("presets.importModpack")}
                   </button>
                   <button
                     type="button"
@@ -407,14 +486,14 @@ export default function App() {
                     className="btn btn-secondary"
                   >
                     <Wand2 />
-                    配置向导
+                    {t("presets.setupWizard")}
                   </button>
                 </div>
 
                 <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[var(--text-muted)]">
                   <button type="button" onClick={openLinkImportModal}
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors">
-                    <Link2 className="w-3.5 h-3.5" /> 通过链接导入
+                    <Link2 className="w-3.5 h-3.5" /> {t("presets.linkImport")}
                   </button>
                   <button
                     type="button"
@@ -422,7 +501,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors"
                   >
                     <Gamepad2 className="w-3.5 h-3.5" />
-                    管理游戏版本
+                    {t("presets.manageVersions")}
                   </button>
                   <span aria-hidden="true" className="opacity-40">
                     ·
@@ -433,14 +512,12 @@ export default function App() {
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors"
                   >
                     <Compass className="w-3.5 h-3.5" />
-                    30 秒功能导览
+                    {t("presets.tourCta")}
                   </button>
                 </div>
 
                 <p className="text-[11px] text-[var(--text-faint)]">
-                  支持随时将 <code className="text-[var(--text-muted)]">.jar</code>、
-                  <code className="text-[var(--text-muted)]">.mrpack</code> 或{" "}
-                  <code className="text-[var(--text-muted)]">.zip</code> 整合包拖入窗口一键部署游玩
+                  {t("presets.dragDropHint")}
                 </p>
               </div>
             </div>
@@ -558,6 +635,10 @@ export default function App() {
       {showLinkImportModal && <LinkImportModal />}
       {linkActive && <ExternalLinkModal />}
       {showProtocolPrompt && !linkActive && <ProtocolPromptModal />}
+
+      {showCrashReportModal && crashReport && !linkDialogOpen && (
+        <CrashReportModal report={crashReport} onClose={closeCrashReportModal} />
+      )}
 
       <GlobalContextMenu
         onCreatePreset={() => setShowCreateModal(true)}

@@ -257,6 +257,43 @@ pub fn verify_manifest_envelope(
     Ok(manifest)
 }
 
+/// Strictly validate that a signed manifest matches the requested update channel (`stable` / `ci`).
+/// Rejects mismatched or unknown channels, as well as `ci-latest` tags delivered on the `stable` channel.
+pub fn validate_manifest_channel(
+    manifest: &SignedUpdateManifest,
+    expected_channel: &str,
+) -> AppResult<()> {
+    let expected = validate_update_channel(expected_channel)?;
+    let actual = validate_update_channel(&manifest.channel).map_err(|_| {
+        AppError::InvalidInput(format!(
+            "更新清单包含无效的发布通道标识: {}",
+            manifest.channel
+        ))
+    })?;
+    if actual != expected {
+        return Err(AppError::InvalidInput(format!(
+            "更新清单通道不匹配（期望 {expected}，实际 {actual}），已拒绝该更新源"
+        )));
+    }
+    if expected == UPDATE_CHANNEL_STABLE && manifest.tag.trim().eq_ignore_ascii_case("ci-latest") {
+        return Err(AppError::InvalidInput(
+            "Stable 通道拒绝接收标记为 ci-latest 的更新清单，已拒绝该更新源".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly verify an Ed25519-signed update manifest envelope AND enforce exact channel matching.
+pub fn verify_manifest_envelope_for_channel(
+    raw_json: &str,
+    expected_pubkey_b64: &str,
+    expected_channel: &str,
+) -> AppResult<SignedUpdateManifest> {
+    let manifest = verify_manifest_envelope(raw_json, expected_pubkey_b64)?;
+    validate_manifest_channel(&manifest, expected_channel)?;
+    Ok(manifest)
+}
+
 fn build_http_client(
     connect_timeout: Duration,
     total_timeout: Option<Duration>,
@@ -360,6 +397,7 @@ async fn fetch_verified_manifest_from_candidates(
     client: &Client,
     candidates: &[(String, String)],
     expected_pubkey_b64: &str,
+    expected_channel: &str,
 ) -> AppResult<(SignedUpdateManifest, String)> {
     if candidates.is_empty() {
         return Err(AppError::InvalidInput(
@@ -397,7 +435,7 @@ async fn fetch_verified_manifest_from_candidates(
             }
         };
 
-        match verify_manifest_envelope(&body, expected_pubkey_b64) {
+        match verify_manifest_envelope_for_channel(&body, expected_pubkey_b64, expected_channel) {
             Ok(manifest) => return Ok((manifest, source_label.clone())),
             Err(e) => {
                 errors.push(format!("{source_label}: {e}"));
@@ -462,8 +500,18 @@ async fn fetch_effective_manifest(
         );
 
         let (ci_res, st_res) = futures_util::future::join(
-            fetch_verified_manifest_from_candidates(client, &ci_candidates, pubkey),
-            fetch_verified_manifest_from_candidates(client, &st_candidates, pubkey),
+            fetch_verified_manifest_from_candidates(
+                client,
+                &ci_candidates,
+                pubkey,
+                UPDATE_CHANNEL_CI,
+            ),
+            fetch_verified_manifest_from_candidates(
+                client,
+                &st_candidates,
+                pubkey,
+                UPDATE_CHANNEL_STABLE,
+            ),
         )
         .await;
         pick_newer_manifest(ci_res, st_res)
@@ -471,7 +519,13 @@ async fn fetch_effective_manifest(
         let canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE);
         let rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_STABLE);
         let candidates = build_candidate_urls(mode, custom_url, custom_fallback, &canonical, rel);
-        fetch_verified_manifest_from_candidates(client, &candidates, pubkey).await
+        fetch_verified_manifest_from_candidates(
+            client,
+            &candidates,
+            pubkey,
+            UPDATE_CHANNEL_STABLE,
+        )
+        .await
     }
 }
 
@@ -563,7 +617,7 @@ pub async fn test_mirror_connection(
         }
     };
     let effective_channel = match channel {
-        Some(ch) => validate_update_channel(ch).unwrap_or(UPDATE_CHANNEL_STABLE),
+        Some(ch) => validate_update_channel(ch)?,
         None => UPDATE_CHANNEL_STABLE,
     };
 
@@ -1496,6 +1550,124 @@ mod tests {
         assert!(verify_manifest_envelope(&missing_sig, &pub1_b64).is_err());
     }
 
+    fn sample_payload_with_channel(channel: Option<&str>, tag: &str) -> String {
+        let mut doc = serde_json::json!({
+            "version": "0.5.1",
+            "tag": tag,
+            "pubDate": "2026-12-20T12:00:00Z",
+            "releaseUrl": format!("https://github.com/demogest/CraftShelf/releases/tag/{tag}"),
+            "notes": "channel check",
+            "changelogSections": [],
+            "assets": {
+                "nsis": {
+                    "filename": "CraftShelf_0.5.1_x64-setup.exe",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 12345
+                },
+                "portable": {
+                    "filename": "CraftShelf-Portable-v0.5.1-win-x64.zip",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 12345
+                }
+            }
+        });
+        if let Some(ch) = channel {
+            doc.as_object_mut()
+                .unwrap()
+                .insert("channel".to_string(), serde_json::Value::String(ch.to_string()));
+        }
+        doc.to_string()
+    }
+
+    #[test]
+    fn test_manifest_channel_strict_enforcement() {
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
+
+        // Same-channel stable passes; cross-channel request for ci rejects
+        let stable_env = sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "stable").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "STABLE").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "ci").is_err());
+
+        // Same-channel ci passes; cross-channel request for stable rejects
+        let ci_env = sign_envelope(&key, &sample_payload_with_channel(Some("ci"), "ci-latest"));
+        assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "ci").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "CI").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "stable").is_err());
+
+        // Omitted channel defaults to stable -> passes stable, rejects ci
+        let default_env = sign_envelope(&key, &sample_payload_with_channel(None, "v0.5.1"));
+        assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "stable").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "ci").is_err());
+
+        // Spoofed stable channel with ci-latest tag is rejected on both channels
+        let spoofed_env =
+            sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "ci-latest"));
+        assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "stable").is_err());
+        assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "ci").is_err());
+
+        // Unknown channel in manifest or expected channel is rejected
+        let unknown_env =
+            sign_envelope(&key, &sample_payload_with_channel(Some("nightly"), "v0.5.1"));
+        assert!(verify_manifest_envelope_for_channel(&unknown_env, &pub_b64, "stable").is_err());
+        assert!(verify_manifest_envelope_for_channel(&unknown_env, &pub_b64, "ci").is_err());
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "nightly").is_err());
+    }
+
+    #[test]
+    fn test_fetch_manifest_rejects_mismatched_channel_and_falls_back() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/update-manifest.json"), handle)
+        }
+
+        let key = SigningKey::from_bytes(&[19u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
+        let ci_env = sign_envelope(&key, &sample_payload_with_channel(Some("ci"), "ci-latest"));
+        let stable_env = sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
+
+        let (bad_url, h1) = serve_once(ci_env);
+        let (good_url, h2) = serve_once(stable_env);
+        let candidates = vec![
+            ("bad-mirror".to_string(), bad_url),
+            ("good-mirror".to_string(), good_url),
+        ];
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (manifest, source) = tauri::async_runtime::block_on(
+            fetch_verified_manifest_from_candidates(
+                &client,
+                &candidates,
+                &pub_b64,
+                UPDATE_CHANNEL_STABLE,
+            ),
+        )
+        .expect("should reject mismatched ci source and fall back to valid stable source");
+        let _ = h1.join();
+        let _ = h2.join();
+        assert_eq!(source, "good-mirror");
+        assert_eq!(manifest.channel, UPDATE_CHANNEL_STABLE);
+        assert_eq!(manifest.tag, "v0.5.1");
+    }
+
     #[test]
     fn test_ci_channel_pick_newer_manifest_and_fallback() {
         let make_m = |ver: &str, tag: &str, ch: &str| SignedUpdateManifest {
@@ -1657,7 +1829,8 @@ mod tests {
     #[test]
     fn test_utf8_bom_powershell_scripts_with_chinese_and_apostrophe_paths() {
         let tmp = TempDir::new().unwrap();
-        let cn_dir = PathBuf::from(r"E:\我的世界\Player's CraftShelf (便携版)");
+        let parent = PathBuf::from(r"E:\我的世界");
+        let cn_dir = parent.join("Player's CraftShelf (便携版)");
         let exe = cn_dir.join("craftshelf.exe");
         let new_tmp = cn_dir.join(PORTABLE_NEW_EXE_TMP_NAME);
         let old_bak = cn_dir.join(PORTABLE_OLD_EXE_NAME);
@@ -1672,7 +1845,8 @@ mod tests {
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "script must start with UTF-8 BOM");
         let text = std::str::from_utf8(&bytes[3..]).unwrap();
         // Single quote inside path must be doubled for PowerShell single-quoted string safety
-        assert!(text.contains(r"'E:\我的世界\Player''s CraftShelf (便携版)\craftshelf.exe'"));
+        let escaped_dir = parent.join("Player''s CraftShelf (便携版)");
+        assert!(text.contains(&format!("'{}'", escaped_dir.join("craftshelf.exe").display())));
         assert!(text.contains("$targetPid = 4242"));
         assert!(text.contains("Move-Item -LiteralPath $oldExePath -Destination $exePath -Force"));
 
@@ -1685,7 +1859,7 @@ mod tests {
         assert_eq!(&nsis_bytes[..3], &[0xEF, 0xBB, 0xBF]);
         let nsis_text = std::str::from_utf8(&nsis_bytes[3..]).unwrap();
         assert!(nsis_text.contains("$installerArgs = '/P /D=' + $exeDir"));
-        assert!(nsis_text.contains(r"'E:\我的世界\Player''s CraftShelf (便携版)'"));
+        assert!(nsis_text.contains(&format!("'{}'", escaped_dir.display())));
     }
 
     #[cfg(target_os = "windows")]
@@ -1730,5 +1904,15 @@ mod tests {
         );
         assert_eq!(fs::read(&bak_exe).unwrap(), b"OLD_V1");
         assert!(!new_exe.exists());
+    }
+
+    #[test]
+    fn test_mirror_connection_rejects_invalid_channel() {
+        let res = tauri::async_runtime::block_on(test_mirror_connection(
+            "official",
+            None,
+            Some("nightly"),
+        ));
+        assert!(matches!(res, Err(AppError::InvalidInput(_))));
     }
 }

@@ -29,6 +29,27 @@ pub fn unregister_protocol_handler(
 }
 
 #[tauri::command]
+pub fn get_mrpack_association_status(
+    state: State<'_, AppState>,
+) -> AppResult<ProtocolHandlerStatus> {
+    protocol_handler::get_mrpack_association_status(&state.db)
+}
+
+#[tauri::command]
+pub fn register_mrpack_association(
+    state: State<'_, AppState>,
+) -> AppResult<ProtocolHandlerStatus> {
+    protocol_handler::register_mrpack_association(&state.db)
+}
+
+#[tauri::command]
+pub fn unregister_mrpack_association(
+    state: State<'_, AppState>,
+) -> AppResult<ProtocolHandlerStatus> {
+    protocol_handler::unregister_mrpack_association(&state.db)
+}
+
+#[tauri::command]
 pub fn set_protocol_prompt_dismissed(
     state: State<'_, AppState>,
     dismissed: bool,
@@ -50,6 +71,16 @@ pub fn take_pending_deep_links(state: State<'_, AppState>) -> AppResult<Vec<Stri
         .map_err(|_| AppError::Other("深链队列锁异常".into()))?;
     state.frontend_ready.store(true, Ordering::Release);
     Ok(links.drain(..).collect())
+}
+
+#[tauri::command]
+pub fn take_pending_modpack_files(state: State<'_, AppState>) -> AppResult<Vec<String>> {
+    let mut files = state
+        .pending_modpack_files
+        .lock()
+        .map_err(|_| AppError::Other("整合包启动队列锁异常".into()))?;
+    state.modpack_frontend_ready.store(true, Ordering::Release);
+    Ok(files.drain(..).collect())
 }
 
 #[tauri::command]

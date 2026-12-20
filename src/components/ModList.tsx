@@ -19,7 +19,7 @@ import {
   Trash2,
   UploadCloud,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetDetail, PresetModItem } from "../types";
@@ -28,6 +28,7 @@ import { ModIcon } from "./ModIcon";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
+import { VirtualList, type VirtualListHandle } from "./ui/VirtualList";
 
 interface ModListProps {
   detail: PresetDetail;
@@ -36,6 +37,11 @@ interface ModListProps {
 
 type StatusFilter = "all" | "enabled" | "disabled" | "issues";
 type SortKey = "name" | "size" | "added";
+
+const LIST_ROW_HEIGHT = 44;
+const GRID_CARD_HEIGHT = 148;
+const GRID_GAP = 10;
+const getModGridColumns = (width: number) => (width >= 880 ? 3 : width >= 560 ? 2 : 1);
 
 export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
   const { preset, mods, issues } = detail;
@@ -54,6 +60,7 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
   const [loaderFilter, setLoaderFilter] = useState("all");
   const [sortBy, setSortBy] = useState<SortKey>("name");
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const virtualListRef = useRef<VirtualListHandle | null>(null);
 
   // Reset per-preset transient UI state when switching presets (preserving persisted viewMode)
   useEffect(() => {
@@ -177,11 +184,32 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
     }
   };
 
-  const handleRowKeyDown = (e: KeyboardEvent<HTMLDivElement>, item: PresetModItem) => {
+  const selectedIndex = useMemo(() => {
+    if (!selectedMod) return -1;
+    return filteredMods.findIndex((m) => m.modHash === selectedMod.hash);
+  }, [filteredMods, selectedMod]);
+
+  const getItemKey = useCallback((item: PresetModItem) => item.modHash, []);
+
+  const handleRowKeyDown = (
+    e: KeyboardEvent<HTMLDivElement>,
+    item: PresetModItem,
+    index: number,
+  ) => {
     if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       setSelectedMod(item.modInfo, item.enabled);
+      return;
+    }
+    // When detail drawer is open, ModDetailDrawer handles ArrowUp/ArrowDown stepping
+    // and VirtualList scrolls the activeIndex into view automatically.
+    if (!selectedMod && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      const nextIndex = index + (e.key === "ArrowDown" ? 1 : -1);
+      if (nextIndex >= 0 && nextIndex < filteredMods.length) {
+        e.preventDefault();
+        virtualListRef.current?.focusIndex(nextIndex, "auto");
+      }
     }
   };
 
@@ -486,8 +514,8 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
       )}
 
       {/* Mod Content Area */}
-      <div className="@container flex-1 overflow-y-auto px-5 pt-2.5 pb-4">
-        {mods.length === 0 ? (
+      {mods.length === 0 ? (
+        <div className="@container flex-1 overflow-y-auto px-5 pt-2.5 pb-4">
           <div className="empty-state h-full min-h-[240px] rounded-[var(--radius-xl)] border border-dashed border-[var(--border-strong)] p-8">
             <div className="empty-state-icon w-12 h-12 bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]">
               <UploadCloud className="!w-6 !h-6" />
@@ -515,7 +543,9 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
               </button>
             </div>
           </div>
-        ) : filteredMods.length === 0 ? (
+        </div>
+      ) : filteredMods.length === 0 ? (
+        <div className="@container flex-1 overflow-y-auto px-5 pt-2.5 pb-4">
           <div className="empty-state py-16">
             <div className="empty-state-icon">
               <Search />
@@ -523,187 +553,209 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
             <p className="empty-state-title">没有匹配当前筛选条件的模组</p>
             <p>共 {mods.length} 个模组，试试更换关键词或调整筛选条件</p>
           </div>
-        ) : viewMode === "list" ? (
-          <div className="rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)] overflow-hidden">
-            {filteredMods.map((item) => {
-              const loaderStyle = getLoaderStyle(item.modInfo.loader);
-              const hasIssue = issueHashSet.has(item.modHash);
-              const isSelected = selectedMod?.hash === item.modHash;
-              const isChecked = checked.has(item.modHash);
+        </div>
+      ) : viewMode === "list" ? (
+        <VirtualList
+          key="mod-list"
+          ref={virtualListRef}
+          items={filteredMods}
+          getKey={getItemKey}
+          itemHeight={LIST_ROW_HEIGHT}
+          overscan={4}
+          rowDivider
+          activeIndex={selectedIndex >= 0 ? selectedIndex : null}
+          resetScrollKey={preset.id}
+          className="@container flex-1 min-h-0 px-5 pt-2.5 pb-4"
+          innerClassName="rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden"
+          renderItem={(item, index) => {
+            const loaderStyle = getLoaderStyle(item.modInfo.loader);
+            const hasIssue = issueHashSet.has(item.modHash);
+            const isSelected = selectedMod?.hash === item.modHash;
+            const isChecked = checked.has(item.modHash);
 
-              return (
-                <div
-                  key={item.modHash}
-                  data-mod-row="true"
-                  tabIndex={0}
-                  aria-current={isSelected || undefined}
-                  onClick={() => setSelectedMod(item.modInfo, item.enabled)}
-                  onContextMenu={(e) => handleModContextMenu(e, item)}
-                  onKeyDown={(e) => handleRowKeyDown(e, item)}
-                  className={`relative h-11 flex items-center gap-3 px-3.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
-                    isSelected
-                      ? "bg-[var(--accent-soft)] before:absolute before:left-0 before:inset-y-0 before:w-0.5 before:bg-[var(--accent)]"
-                      : isChecked
-                        ? "bg-[var(--accent-soft)]/50 hover:bg-[var(--bg-hover)]"
-                        : "hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => toggleChecked(item.modHash)}
-                    aria-label={`选择 ${item.modInfo.name}`}
-                    className="w-3.5 h-3.5 rounded shrink-0"
-                  />
-                  <ModIcon
-                    hash={item.modHash}
-                    name={item.modInfo.name}
-                    hasIcon={item.modInfo.hasIcon}
-                    size="xs"
-                    dimmed={!item.enabled}
-                  />
-                  <div className="min-w-0 flex-1 flex items-center gap-1.5">
-                    <span
-                      className={`text-[13px] font-medium truncate ${
-                        item.enabled ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
-                      }`}
-                      title={item.modInfo.name}
-                    >
-                      {item.modInfo.name}
-                    </span>
-                    {hasIssue && renderIssueIcon()}
-                  </div>
+            return (
+              <div
+                data-mod-row="true"
+                tabIndex={0}
+                aria-current={isSelected || undefined}
+                onClick={() => setSelectedMod(item.modInfo, item.enabled)}
+                onContextMenu={(e) => handleModContextMenu(e, item)}
+                onKeyDown={(e) => handleRowKeyDown(e, item, index)}
+                className={`relative h-full flex items-center gap-3 px-3.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:-outline-offset-2 ${
+                  isSelected
+                    ? "bg-[var(--accent-soft)] before:absolute before:left-0 before:inset-y-0 before:w-0.5 before:bg-[var(--accent)]"
+                    : isChecked
+                      ? "bg-[var(--accent-soft)]/50 hover:bg-[var(--bg-hover)]"
+                      : "hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={isChecked}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={() => toggleChecked(item.modHash)}
+                  aria-label={`选择 ${item.modInfo.name}`}
+                  className="w-3.5 h-3.5 rounded shrink-0"
+                />
+                <ModIcon
+                  hash={item.modHash}
+                  name={item.modInfo.name}
+                  hasIcon={item.modInfo.hasIcon}
+                  size="xs"
+                  dimmed={!item.enabled}
+                />
+                <div className="min-w-0 flex-1 flex items-center gap-1.5">
                   <span
-                    className="text-[11px] font-mono text-[var(--text-muted)] truncate max-w-[130px] @[680px]:max-w-[180px] text-right shrink-0"
-                    title={item.modInfo.version}
+                    className={`text-[13px] font-medium truncate ${
+                      item.enabled ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+                    }`}
+                    title={item.modInfo.name}
                   >
-                    {item.modInfo.version}
+                    {item.modInfo.name}
                   </span>
-                  {showLoaderColumn && (
-                    <span
-                      className={`badge hidden @[560px]:inline-flex shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
-                    >
-                      {loaderStyle.label}
-                    </span>
-                  )}
-                  <span className="hidden @[480px]:inline-block text-xs text-[var(--text-muted)] tabular-nums w-[68px] text-right shrink-0">
-                    {formatBytes(item.modInfo.fileSize)}
-                  </span>
-                  {renderToggle(item)}
+                  {hasIssue && renderIssueIcon()}
                 </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 @[560px]:grid-cols-2 @[880px]:grid-cols-3 gap-2.5">
-            {filteredMods.map((item) => {
-              const loaderStyle = getLoaderStyle(item.modInfo.loader);
-              const hasIssue = issueHashSet.has(item.modHash);
-              const isSelected = selectedMod?.hash === item.modHash;
-              const isChecked = checked.has(item.modHash);
-
-              return (
-                <div
-                  key={item.modHash}
-                  data-mod-row="true"
-                  tabIndex={0}
-                  aria-current={isSelected || undefined}
-                  onClick={() => setSelectedMod(item.modInfo, item.enabled)}
-                  onContextMenu={(e) => handleModContextMenu(e, item)}
-                  onKeyDown={(e) => handleRowKeyDown(e, item)}
-                  className={`group card relative p-3 cursor-pointer transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:outline-offset-1 ${
-                    isSelected ? "border-[var(--accent-border)] ring-1 ring-[var(--accent-border)]" : ""
-                  } ${isChecked ? "bg-[var(--accent-soft)]" : ""}`}
+                <span
+                  className="text-[11px] font-mono text-[var(--text-muted)] truncate max-w-[130px] @[680px]:max-w-[180px] text-right shrink-0"
+                  title={item.modInfo.version}
                 >
-                  <div className="flex items-start gap-2.5">
-                    <div className="relative shrink-0">
-                      <ModIcon
-                        hash={item.modHash}
-                        name={item.modInfo.name}
-                        hasIcon={item.modInfo.hasIcon}
-                        size="sm"
-                        dimmed={!item.enabled}
-                      />
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleChecked(item.modHash);
-                        }}
-                        role="checkbox"
-                        aria-checked={isChecked}
-                        aria-label={`选择 ${item.modInfo.name}`}
-                        className={`absolute -top-1.5 -left-1.5 w-[18px] h-[18px] rounded-[var(--radius-sm)] flex items-center justify-center border transition-opacity ${
-                          isChecked
-                            ? "opacity-100 bg-[var(--accent)] border-[var(--accent)] text-white"
-                            : checkedList.length > 0
-                              ? "opacity-100 bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent hover:border-[var(--accent)]"
-                              : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent hover:border-[var(--accent)]"
-                        }`}
-                      >
-                        <Check className="w-3 h-3" strokeWidth={3} />
-                      </button>
+                  {item.modInfo.version}
+                </span>
+                {showLoaderColumn && (
+                  <span
+                    className={`badge hidden @[560px]:inline-flex shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
+                  >
+                    {loaderStyle.label}
+                  </span>
+                )}
+                <span className="hidden @[480px]:inline-block text-xs text-[var(--text-muted)] tabular-nums w-[68px] text-right shrink-0">
+                  {formatBytes(item.modInfo.fileSize)}
+                </span>
+                {renderToggle(item)}
+              </div>
+            );
+          }}
+        />
+      ) : (
+        <VirtualList
+          key="mod-grid"
+          ref={virtualListRef}
+          items={filteredMods}
+          getKey={getItemKey}
+          itemHeight={GRID_CARD_HEIGHT}
+          gap={GRID_GAP}
+          columnGap={GRID_GAP}
+          columns={getModGridColumns}
+          overscan={1}
+          activeIndex={selectedIndex >= 0 ? selectedIndex : null}
+          resetScrollKey={preset.id}
+          className="@container flex-1 min-h-0 px-5 pt-2.5 pb-4"
+          nonVirtualizedInnerClassName="grid grid-cols-1 @[560px]:grid-cols-2 @[880px]:grid-cols-3 gap-2.5"
+          renderItem={(item, index) => {
+            const loaderStyle = getLoaderStyle(item.modInfo.loader);
+            const hasIssue = issueHashSet.has(item.modHash);
+            const isSelected = selectedMod?.hash === item.modHash;
+            const isChecked = checked.has(item.modHash);
+
+            return (
+              <div
+                data-mod-row="true"
+                tabIndex={0}
+                aria-current={isSelected || undefined}
+                onClick={() => setSelectedMod(item.modInfo, item.enabled)}
+                onContextMenu={(e) => handleModContextMenu(e, item)}
+                onKeyDown={(e) => handleRowKeyDown(e, item, index)}
+                className={`group card relative h-full overflow-hidden p-3 cursor-pointer transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:outline-offset-1 ${
+                  isSelected ? "border-[var(--accent-border)] ring-1 ring-[var(--accent-border)]" : ""
+                } ${isChecked ? "bg-[var(--accent-soft)]" : ""}`}
+              >
+                <div className="flex items-start gap-2.5 h-full">
+                  <div className="relative shrink-0">
+                    <ModIcon
+                      hash={item.modHash}
+                      name={item.modInfo.name}
+                      hasIcon={item.modInfo.hasIcon}
+                      size="sm"
+                      dimmed={!item.enabled}
+                    />
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleChecked(item.modHash);
+                      }}
+                      role="checkbox"
+                      aria-checked={isChecked}
+                      aria-label={`选择 ${item.modInfo.name}`}
+                      className={`absolute -top-1.5 -left-1.5 w-[18px] h-[18px] rounded-[var(--radius-sm)] flex items-center justify-center border transition-opacity ${
+                        isChecked
+                          ? "opacity-100 bg-[var(--accent)] border-[var(--accent)] text-white"
+                          : checkedList.length > 0
+                            ? "opacity-100 bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent hover:border-[var(--accent)]"
+                            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 bg-[var(--bg-surface)] border-[var(--border-strong)] text-transparent hover:border-[var(--accent)]"
+                      }`}
+                    >
+                      <Check className="w-3 h-3" strokeWidth={3} />
+                    </button>
+                  </div>
+
+                  <div className="min-w-0 flex-1 flex flex-col h-full">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <h3
+                            className={`text-[13px] font-semibold truncate ${
+                              item.enabled ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+                            }`}
+                            title={item.modInfo.name}
+                          >
+                            {item.modInfo.name}
+                          </h3>
+                          {hasIssue && renderIssueIcon()}
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                          {showLoaderColumn && (
+                            <span
+                              className={`badge shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
+                            >
+                              {loaderStyle.label}
+                            </span>
+                          )}
+                          <span
+                            className="text-[11px] font-mono text-[var(--text-muted)] truncate"
+                            title={item.modInfo.version}
+                          >
+                            {item.modInfo.version}
+                          </span>
+                        </div>
+                      </div>
+                      {renderToggle(item)}
                     </div>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <h3
-                              className={`text-[13px] font-semibold truncate ${
-                                item.enabled ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
-                              }`}
-                              title={item.modInfo.name}
-                            >
-                              {item.modInfo.name}
-                            </h3>
-                            {hasIssue && renderIssueIcon()}
-                          </div>
-                          <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-                            {showLoaderColumn && (
-                              <span
-                                className={`badge shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
-                              >
-                                {loaderStyle.label}
-                              </span>
-                            )}
-                            <span
-                              className="text-[11px] font-mono text-[var(--text-muted)] truncate"
-                              title={item.modInfo.version}
-                            >
-                              {item.modInfo.version}
-                            </span>
-                          </div>
-                        </div>
-                        {renderToggle(item)}
-                      </div>
+                    <p className="mt-2 text-xs text-[var(--text-secondary)] line-clamp-2 min-h-[2.25rem] leading-[1.125rem]">
+                      {item.modInfo.description || item.fileName}
+                    </p>
 
-                      <p className="mt-2 text-xs text-[var(--text-secondary)] line-clamp-2 min-h-[2.25rem] leading-[1.125rem]">
-                        {item.modInfo.description || item.fileName}
-                      </p>
-
-                      <div className="mt-2 pt-1.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                        <span
-                          className="truncate min-w-0"
-                          title={item.modInfo.authors.join(", ") || item.modInfo.modId}
-                        >
-                          {item.modInfo.authors.length > 0
-                            ? item.modInfo.authors.slice(0, 2).join(", ")
-                            : item.modInfo.modId}
-                        </span>
-                        <span className="tabular-nums shrink-0">
-                          {formatBytes(item.modInfo.fileSize)}
-                        </span>
-                      </div>
+                    <div className="mt-auto pt-1.5 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                      <span
+                        className="truncate min-w-0"
+                        title={item.modInfo.authors.join(", ") || item.modInfo.modId}
+                      >
+                        {item.modInfo.authors.length > 0
+                          ? item.modInfo.authors.slice(0, 2).join(", ")
+                          : item.modInfo.modId}
+                      </span>
+                      <span className="tabular-nums shrink-0">
+                        {formatBytes(item.modInfo.fileSize)}
+                      </span>
                     </div>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+              </div>
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

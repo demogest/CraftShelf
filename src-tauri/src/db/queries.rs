@@ -1,3 +1,6 @@
+use crate::core::auth_crypto;
+use crate::core::modpack::hash::FileHashes;
+use crate::core::yggdrasil_auth::{normalize_api_url, YggdrasilAuthResult};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -8,6 +11,60 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
+    Ok(AccountRecord {
+        id: row.get("id")?,
+        account_type: row.get("account_type")?,
+        username: row.get("username")?,
+        uuid: row.get("uuid")?,
+        xuid: row.get("xuid")?,
+        ms_refresh_token_enc: row.get("ms_refresh_token_enc")?,
+        mc_access_token_enc: row.get("mc_access_token_enc")?,
+        mc_token_expires_at: row.get("mc_token_expires_at")?,
+        skin_url: row.get("skin_url")?,
+        has_avatar: row.get("has_avatar")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        last_used_at: row.get("last_used_at")?,
+        auth_server_url: row.get("auth_server_url")?,
+        auth_server_name: row.get("auth_server_name")?,
+        client_token_enc: row.get("client_token_enc")?,
+        prefetched_meta_b64: row.get("prefetched_meta_b64")?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn yggdrasil_upsert_scopes_uuid_to_server_and_rejects_stale_refresh() -> AppResult<()> {
+    let db = Database::open(std::path::Path::new(":memory:"))?;
+    let mut session = YggdrasilAuthResult {
+        api_root: "https://one.example/".into(),
+        access_token_enc: auth_crypto::encrypt_secret("first")?,
+        client_token: "client".into(),
+        selected_profile: Some(crate::core::yggdrasil_auth::YggdrasilProfile {
+            id: "123456781234123412341234567890ab".into(),
+            uuid_dashed: "12345678-1234-1234-1234-1234567890ab".into(),
+            name: "Alex".into(),
+        }),
+        available_profiles: vec![],
+        user_id: None,
+    };
+    let old = db.upsert_yggdrasil_account(&session, "One", None)?;
+    session.access_token_enc = auth_crypto::encrypt_secret("second")?;
+    let updated = db.upsert_yggdrasil_account(&session, "Renamed", Some("e30="))?;
+    assert_eq!(old.id, updated.id);
+    assert_eq!(updated.auth_server_name.as_deref(), Some("Renamed"));
+    assert!(db.update_yggdrasil_tokens(&old, &session).is_err());
+    session.api_root = "https://two.example/".into();
+    let other = db.upsert_yggdrasil_account(&session, "Two", None)?;
+    assert_ne!(other.id, updated.id);
+    assert_eq!(db.list_account_records()?.len(), 2);
+    db.delete_account(&other.id)?;
+    assert_eq!(db.get_active_account_id()?, Some(updated.id));
+    assert!(db.update_yggdrasil_tokens(&other, &session).is_err());
+    Ok(())
+}
 
 fn normalize_game_root_path(raw: &str) -> String {
     let mut s = raw.trim().to_string();
@@ -436,6 +493,74 @@ impl Database {
                 params![stored_dir],
             )?;
             Ok(n)
+        })
+    }
+
+    pub fn get_mod_hashes(&self, hash: &str) -> AppResult<Option<FileHashes>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT sha512,sha1,md5,murmur2,file_size FROM mod_hashes WHERE sha256=?1
+             AND length(sha512)=128 AND length(sha1)=40 AND length(md5)=32
+             AND murmur2 BETWEEN 0 AND 4294967295 AND file_size>=0",
+                    [hash],
+                    |r| {
+                        Ok(FileHashes {
+                            sha256: hash.to_owned(),
+                            sha512: r.get(0)?,
+                            sha1: r.get(1)?,
+                            md5: r.get(2)?,
+                            curseforge_murmur2: r.get(3)?,
+                            size: r.get::<_, i64>(4)? as u64,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn upsert_mod_hashes(&self, h: &FileHashes) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO mod_hashes
+                (sha256,sha512,sha1,md5,murmur2,file_size,computed_at) VALUES(?,?,?,?,?,?,?)",
+                params![
+                    h.sha256,
+                    h.sha512,
+                    h.sha1,
+                    h.md5,
+                    h.curseforge_murmur2,
+                    h.size as i64,
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_mod_source(
+        &self,
+        hash: &str,
+        source: &str,
+        project: &str,
+        version: &str,
+    ) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mod_sources(mod_hash,source,project_id,version_id,file_id,updated_at)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(mod_hash,source) DO UPDATE SET
+                project_id=excluded.project_id, version_id=excluded.version_id,
+                file_id=excluded.file_id, updated_at=excluded.updated_at",
+                params![
+                    hash,
+                    source,
+                    project,
+                    (source == "modrinth").then_some(version),
+                    (source == "curseforge").then_some(version),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+            Ok(())
         })
     }
 
@@ -1095,7 +1220,9 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT m.hash FROM mods m
                  LEFT JOIN preset_mods pm ON pm.mod_hash = m.hash
-                 WHERE pm.mod_hash IS NULL",
+                 WHERE pm.mod_hash IS NULL AND NOT EXISTS
+                    (SELECT 1 FROM preset_snapshot_mods sm WHERE sm.mod_hash=m.hash)
+                    AND NOT EXISTS (SELECT 1 FROM modpack_rollback_files f WHERE f.original_mod=m.hash)",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
@@ -1150,6 +1277,8 @@ impl Database {
                 let mut stmt = tx.prepare(
                     "DELETE FROM mods
                      WHERE hash NOT IN (SELECT mod_hash FROM preset_mods)
+                     AND hash NOT IN (SELECT mod_hash FROM preset_snapshot_mods)
+                     AND hash NOT IN (SELECT original_mod FROM modpack_rollback_files WHERE original_mod IS NOT NULL)
                      RETURNING hash",
                 )?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -1193,68 +1322,82 @@ impl Database {
     pub fn list_account_records(&self) -> AppResult<Vec<AccountRecord>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, account_type, username, uuid, xuid,
-                        ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
-                        skin_url, has_avatar, created_at, updated_at, last_used_at
-                 FROM accounts
+                "SELECT * FROM accounts
                  ORDER BY CASE WHEN account_type = 'microsoft' THEN 0 ELSE 1 END,
                           COALESCE(last_used_at, created_at) DESC,
                           created_at ASC",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(AccountRecord {
-                    id: r.get(0)?,
-                    account_type: r.get(1)?,
-                    username: r.get(2)?,
-                    uuid: r.get(3)?,
-                    xuid: r.get(4)?,
-                    ms_refresh_token_enc: r.get(5)?,
-                    mc_access_token_enc: r.get(6)?,
-                    mc_token_expires_at: r.get(7)?,
-                    skin_url: r.get(8)?,
-                    has_avatar: r.get::<_, i64>(9)? != 0,
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
-                    last_used_at: r.get(12)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            let rows = stmt.query_map([], account_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
 
     pub fn get_account_record(&self, account_id: &str) -> AppResult<Option<AccountRecord>> {
         self.with_conn(|conn| {
-            let rec = conn
+            Ok(conn
                 .query_row(
-                    "SELECT id, account_type, username, uuid, xuid,
-                            ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
-                            skin_url, has_avatar, created_at, updated_at, last_used_at
-                     FROM accounts WHERE id = ?1 LIMIT 1",
-                    params![account_id],
-                    |r| {
-                        Ok(AccountRecord {
-                            id: r.get(0)?,
-                            account_type: r.get(1)?,
-                            username: r.get(2)?,
-                            uuid: r.get(3)?,
-                            xuid: r.get(4)?,
-                            ms_refresh_token_enc: r.get(5)?,
-                            mc_access_token_enc: r.get(6)?,
-                            mc_token_expires_at: r.get(7)?,
-                            skin_url: r.get(8)?,
-                            has_avatar: r.get::<_, i64>(9)? != 0,
-                            created_at: r.get(10)?,
-                            updated_at: r.get(11)?,
-                            last_used_at: r.get(12)?,
-                        })
-                    },
+                    "SELECT * FROM accounts WHERE id = ?1",
+                    [account_id],
+                    account_from_row,
                 )
-                .optional()?;
-            Ok(rec)
+                .optional()?)
+        })
+    }
+
+    pub fn upsert_yggdrasil_account(
+        &self,
+        session: &YggdrasilAuthResult,
+        server_name: &str,
+        prefetched_meta_b64: Option<&str>,
+    ) -> AppResult<AccountRecord> {
+        let profile = session
+            .selected_profile
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("请先选择角色".into()))?;
+        let client_enc = auth_crypto::encrypt_secret(&session.client_token)?;
+        let root = normalize_api_url(&session.api_root)?;
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let record = tx.query_row(
+                "INSERT INTO accounts (id, account_type, username, uuid, auth_server_url, auth_server_name,
+                    mc_access_token_enc, client_token_enc, prefetched_meta_b64, created_at, updated_at)
+                 VALUES (?1, 'yggdrasil', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(auth_server_url, uuid COLLATE NOCASE) WHERE account_type = 'yggdrasil'
+                 DO UPDATE SET username=excluded.username, auth_server_name=excluded.auth_server_name,
+                    mc_access_token_enc=excluded.mc_access_token_enc, client_token_enc=excluded.client_token_enc,
+                    prefetched_meta_b64=excluded.prefetched_meta_b64, updated_at=excluded.updated_at
+                 RETURNING *",
+                params![Uuid::new_v4().to_string(), profile.name, profile.uuid_dashed, root,
+                    server_name, session.access_token_enc, client_enc, prefetched_meta_b64, now],
+                account_from_row,
+            )?;
+            tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('active_account_id', ?1)", [&record.id])?;
+            tx.commit()?;
+            Ok(record)
+        })
+    }
+
+    pub fn update_yggdrasil_tokens(
+        &self,
+        previous: &AccountRecord,
+        session: &YggdrasilAuthResult,
+    ) -> AppResult<AccountRecord> {
+        let profile = session
+            .selected_profile
+            .as_ref()
+            .filter(|p| p.uuid_dashed.eq_ignore_ascii_case(&previous.uuid))
+            .ok_or_else(|| AppError::Other("服务器未返回原角色，请重新登录外置账号".into()))?;
+        let client_enc = auth_crypto::encrypt_secret(&session.client_token)?;
+        self.with_conn(|conn| {
+            conn.query_row(
+                "UPDATE accounts SET username=?1, mc_access_token_enc=?2, client_token_enc=?3, updated_at=?4
+                 WHERE id=?5 AND account_type='yggdrasil' AND auth_server_url=?6 AND mc_access_token_enc=?7
+                 RETURNING *",
+                params![profile.name, session.access_token_enc, client_enc, Utc::now().to_rfc3339(),
+                    previous.id, session.api_root, previous.mc_access_token_enc],
+                account_from_row,
+            ).optional()?.ok_or_else(|| AppError::Other("外置账号已被移除或更新，请重试".into()))
         })
     }
 
@@ -1471,5 +1614,148 @@ impl Database {
 
     pub fn set_ms_auth_client_id(&self, client_id: Option<&str>) -> AppResult<()> {
         self.set_setting("ms_auth_client_id", client_id)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledModpack {
+    pub id: String,
+    pub preset_id: Option<String>,
+    pub version_dir: Option<String>,
+    pub pack_name: String,
+    pub pack_version: String,
+    pub format: String,
+    pub source: Option<String>,
+    pub project_id: Option<String>,
+    pub source_version_id: Option<String>,
+    pub mc_version: Option<String>,
+    pub loader: Option<String>,
+    pub loader_version: Option<String>,
+    pub mod_baseline_json: String,
+    pub override_baseline_json: String,
+    pub installed_at: String,
+    pub updated_at: String,
+}
+
+const PACK_COLUMNS: &str = "id, preset_id, version_dir, pack_name, pack_version, format, source,
+    project_id, source_version_id, mc_version, loader, loader_version, mod_baseline_json,
+    override_baseline_json, installed_at, updated_at";
+
+fn read_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledModpack> {
+    Ok(InstalledModpack {
+        id: row.get(0)?,
+        preset_id: row.get(1)?,
+        version_dir: row.get(2)?,
+        pack_name: row.get(3)?,
+        pack_version: row.get(4)?,
+        format: row.get(5)?,
+        source: row.get(6)?,
+        project_id: row.get(7)?,
+        source_version_id: row.get(8)?,
+        mc_version: row.get(9)?,
+        loader: row.get(10)?,
+        loader_version: row.get(11)?,
+        mod_baseline_json: row.get(12)?,
+        override_baseline_json: row.get(13)?,
+        installed_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+pub(crate) fn write_pack(conn: &rusqlite::Connection, p: &InstalledModpack) -> AppResult<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO installed_modpacks ({PACK_COLUMNS})
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+            preset_id=excluded.preset_id,
+            version_dir=excluded.version_dir,
+            pack_name=excluded.pack_name,
+            pack_version=excluded.pack_version,
+            format=excluded.format,
+            source=excluded.source,
+            project_id=excluded.project_id,
+            source_version_id=excluded.source_version_id,
+            mc_version=excluded.mc_version,
+            loader=excluded.loader,
+            loader_version=excluded.loader_version,
+            mod_baseline_json=excluded.mod_baseline_json,
+            override_baseline_json=excluded.override_baseline_json,
+            updated_at=excluded.updated_at"
+        ),
+        params![
+            p.id,
+            p.preset_id,
+            p.version_dir,
+            p.pack_name,
+            p.pack_version,
+            p.format,
+            p.source,
+            p.project_id,
+            p.source_version_id,
+            p.mc_version,
+            p.loader,
+            p.loader_version,
+            p.mod_baseline_json,
+            p.override_baseline_json,
+            p.installed_at,
+            p.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+impl Database {
+    pub fn upsert_installed_modpack(&self, pack: &InstalledModpack) -> AppResult<()> {
+        self.with_conn(|c| write_pack(c, pack))
+    }
+
+    fn find_installed_modpack(
+        &self,
+        column: &str,
+        value: &str,
+    ) -> AppResult<Option<InstalledModpack>> {
+        self.with_conn(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {PACK_COLUMNS} FROM installed_modpacks WHERE {column}=?1"),
+                [value],
+                read_pack,
+            )
+            .optional()?)
+        })
+    }
+
+    pub fn get_installed_modpack(&self, id: &str) -> AppResult<InstalledModpack> {
+        self.find_installed_modpack("id", id)?
+            .ok_or_else(|| AppError::NotFound("找不到整合包安装记录".into()))
+    }
+
+    pub fn get_installed_modpack_by_preset(&self, id: &str) -> AppResult<Option<InstalledModpack>> {
+        self.find_installed_modpack("preset_id", id)
+    }
+
+    pub fn get_installed_modpack_by_version_dir(
+        &self,
+        dir: &str,
+    ) -> AppResult<Option<InstalledModpack>> {
+        self.find_installed_modpack("version_dir", dir)
+    }
+
+    pub fn list_installed_modpacks(&self) -> AppResult<Vec<InstalledModpack>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {PACK_COLUMNS} FROM installed_modpacks ORDER BY updated_at DESC, id"
+            ))?;
+            let rows = stmt.query_map([], read_pack)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn delete_installed_modpack(&self, id: &str) -> AppResult<()> {
+        self.with_conn(|c| {
+            c.execute("DELETE FROM installed_modpacks WHERE id=?1", [id])?;
+            Ok(())
+        })
     }
 }

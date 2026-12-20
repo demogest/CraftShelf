@@ -368,18 +368,19 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
     let known_loaders = [
         "fabric", "forge", "neoforge", "quilt", "iris", "optifine", "datapack",
     ];
-    let loaders: Vec<String> = hit
-        .get("loaders")
-        .or_else(|| hit.get("categories"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str())
-                .filter(|s| known_loaders.contains(&s.to_lowercase().as_str()))
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Search hits can split loader tags between fields, even when display_categories omits them.
+    let mut loaders = Vec::new();
+    for tag in ["loaders", "categories", "display_categories"]
+        .iter()
+        .filter_map(|key| hit.get(*key)?.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let loader = tag.to_ascii_lowercase();
+        if known_loaders.contains(&loader.as_str()) && !loaders.contains(&loader) {
+            loaders.push(loader);
+        }
+    }
 
     let game_versions: Vec<String> = hit
         .get("game_versions")
@@ -392,12 +393,27 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         })
         .unwrap_or_default();
 
-    let ptype = hit
+    let mut ptype = hit
         .get("project_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or(default_type)
-        .to_string();
-    let url_seg = match ptype.as_str() {
+        .and_then(Value::as_str)
+        .unwrap_or(default_type);
+    if matches!(ptype, "mod" | "datapack") && matches!(default_type, "mod" | "datapack") {
+        let pack_tag = loaders.iter().any(|l| l == "datapack");
+        if pack_tag || ptype == "datapack" || default_type == "datapack" {
+            if !pack_tag {
+                loaders.push("datapack".into());
+            }
+            let has_mod = loaders
+                .iter()
+                .any(|l| matches!(l.as_str(), "fabric" | "forge" | "neoforge" | "quilt"));
+            ptype = if has_mod && default_type == "mod" {
+                "mod"
+            } else {
+                "datapack"
+            };
+        }
+    }
+    let url_seg = match ptype {
         "modpack" => "modpack",
         "datapack" => "datapack",
         "plugin" => "plugin",
@@ -420,7 +436,7 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         categories,
         loaders,
         game_versions,
-        project_type: ptype,
+        project_type: ptype.into(),
         page_url: format!("https://modrinth.com/{url_seg}/{slug}"),
     })
 }
@@ -541,12 +557,16 @@ pub fn parse_curseforge_mod(item: &Value, project_type: &str) -> Option<MarketPr
     })
 }
 
-async fn search_modrinth(
-    client: &Client,
-    req: &MarketSearchRequest,
-    effective_query: &str,
-) -> AppResult<(Vec<MarketProject>, usize)> {
-    let mut facets: Vec<Vec<String>> = vec![vec![format!("project_type:{}", req.project_type)]];
+fn modrinth_search_facets(req: &MarketSearchRequest) -> Vec<Vec<String>> {
+    // Modrinth v2 also indexes datapacks as mods. A single facet group is an OR.
+    let mut facets = if req.project_type == "datapack" {
+        vec![vec![
+            "categories:datapack".into(),
+            "project_type:datapack".into(),
+        ]]
+    } else {
+        vec![vec![format!("project_type:{}", req.project_type)]]
+    };
     if let Some(mc) = req
         .mc_version
         .as_deref()
@@ -555,7 +575,7 @@ async fn search_modrinth(
     {
         facets.push(vec![format!("versions:{mc}")]);
     }
-    if req.project_type == "mod" {
+    if matches!(req.project_type.as_str(), "mod" | "modpack") {
         if let Some(loader) = req
             .loader
             .as_deref()
@@ -571,6 +591,15 @@ async fn search_modrinth(
         }
     }
 
+    facets
+}
+
+async fn search_modrinth(
+    client: &Client,
+    req: &MarketSearchRequest,
+    effective_query: &str,
+) -> AppResult<(Vec<MarketProject>, usize)> {
+    let facets = modrinth_search_facets(req);
     let index = match req.sort_by.as_str() {
         "downloads" => "downloads",
         "updated" => "updated",
@@ -613,12 +642,25 @@ async fn search_modrinth(
     Ok((items, total))
 }
 
-async fn search_curseforge(
-    client: &Client,
-    api_key: &str,
+const CF_SEARCH_LIMIT: usize = 10_000;
+// At most ten sequential 40-result requests per source for a merged page.
+const COMBINED_SEARCH_LIMIT: usize = 400;
+
+fn search_window(page: usize, page_size: usize, limit: usize) -> AppResult<(usize, usize)> {
+    let size = page_size.clamp(1, 40);
+    let offset = page.saturating_sub(1).saturating_mul(size);
+    if offset >= limit {
+        return Err(AppError::InvalidInput(format!(
+            "搜索仅支持前 {limit} 条结果，请缩小搜索范围"
+        )));
+    }
+    Ok((offset, size.min(limit - offset)))
+}
+
+fn curseforge_search_params(
     req: &MarketSearchRequest,
     effective_query: &str,
-) -> AppResult<(Vec<MarketProject>, usize)> {
+) -> AppResult<Vec<(&'static str, String)>> {
     let class_id = curseforge_class_id(&req.project_type);
     let sort_field = match req.sort_by.as_str() {
         "downloads" => "6",
@@ -626,8 +668,7 @@ async fn search_curseforge(
         "follows" => "2",
         _ => "1",
     };
-    let page_size = req.page_size.clamp(1, 40);
-    let index = req.page.saturating_sub(1).saturating_mul(page_size);
+    let (index, page_size) = search_window(req.page, req.page_size, CF_SEARCH_LIMIT)?;
 
     let mut params: Vec<(&str, String)> = vec![
         ("gameId", "432".to_string()),
@@ -648,7 +689,7 @@ async fn search_curseforge(
     {
         params.push(("gameVersion", mc.to_string()));
     }
-    if req.project_type == "mod" {
+    if matches!(req.project_type.as_str(), "mod" | "modpack") {
         if let Some(loader) = req.loader.as_deref() {
             if let Some(lt) = curseforge_loader_type(loader) {
                 params.push(("modLoaderType", lt.to_string()));
@@ -656,6 +697,16 @@ async fn search_curseforge(
         }
     }
 
+    Ok(params)
+}
+
+async fn search_curseforge(
+    client: &Client,
+    api_key: &str,
+    req: &MarketSearchRequest,
+    effective_query: &str,
+) -> AppResult<(Vec<MarketProject>, usize)> {
+    let params = curseforge_search_params(req, effective_query)?;
     let clean_key = sanitize_curseforge_key(api_key);
     let resp = client
         .get(format!("{CURSEFORGE_API}/mods/search"))
@@ -689,6 +740,73 @@ async fn search_curseforge(
     Ok((items, total))
 }
 
+// A global page may consist entirely of one source. Fetch each sorted prefix
+// through the requested end before applying the global offset exactly once.
+async fn search_source(
+    client: &Client,
+    req: &MarketSearchRequest,
+    query: &str,
+    key: Option<&str>,
+    combined_end: Option<usize>,
+) -> AppResult<(Vec<MarketProject>, usize)> {
+    let mut page = req.clone();
+    if let Some(end) = combined_end {
+        page.page = 1;
+        page.page_size = end.min(40);
+    }
+    let mut items = Vec::new();
+    loop {
+        let (batch, total) = match key {
+            Some(k) => search_curseforge(client, k, &page, query).await?,
+            None => search_modrinth(client, &page, query).await?,
+        };
+        let empty = batch.is_empty();
+        items.extend(batch);
+        if empty
+            || combined_end
+                .is_none_or(|end| page.page.saturating_mul(page.page_size) >= total.min(end))
+        {
+            return Ok((items, total));
+        }
+        page.page += 1;
+    }
+}
+
+fn merge_page(
+    mr_items: Vec<MarketProject>,
+    cf_items: Vec<MarketProject>,
+    sort: &str,
+    offset: usize,
+    size: usize,
+) -> Vec<MarketProject> {
+    let mut items = Vec::with_capacity(mr_items.len() + cf_items.len());
+    if sort == "downloads" {
+        items.extend(mr_items);
+        items.extend(cf_items);
+        items.sort_by_key(|item| std::cmp::Reverse(item.downloads));
+    } else if sort == "updated" {
+        items.extend(mr_items);
+        items.extend(cf_items);
+        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    } else {
+        // Interleave Modrinth and CurseForge relevance results fairly
+        let mut i = 0;
+        let mut j = 0;
+        while i < mr_items.len() || j < cf_items.len() {
+            if i < mr_items.len() {
+                items.push(mr_items[i].clone());
+                i += 1;
+            }
+            if j < cf_items.len() {
+                items.push(cf_items[j].clone());
+                j += 1;
+            }
+        }
+    }
+
+    items.into_iter().skip(offset).take(size).collect()
+}
+
 pub async fn search_market(
     req: &MarketSearchRequest,
     cf_api_key: Option<&str>,
@@ -716,9 +834,16 @@ pub async fn search_market(
         });
     }
 
+    let combined = req.source == "all" && curseforge_enabled;
+    let (offset, size) = if combined {
+        search_window(req.page, req.page_size, COMBINED_SEARCH_LIMIT)?
+    } else {
+        (0, req.page_size.clamp(1, 40))
+    };
+    let combined_end = combined.then_some(offset + size);
     let modrinth_fut = async {
         if want_modrinth {
-            Some(search_modrinth(&client, req, effective_query).await)
+            Some(search_source(&client, req, effective_query, None, combined_end).await)
         } else {
             None
         }
@@ -726,7 +851,7 @@ pub async fn search_market(
     let cf_fut = async {
         if want_cf {
             if let Some(key) = cf_key {
-                Some(search_curseforge(&client, key, req, effective_query).await)
+                Some(search_source(&client, req, effective_query, Some(key), combined_end).await)
             } else {
                 None
             }
@@ -745,7 +870,7 @@ pub async fn search_market(
         match res {
             Ok((items, total)) => {
                 mr_items = items;
-                total_hits += total;
+                total_hits = total_hits.saturating_add(total);
             }
             Err(e) => warnings.push(format!("Modrinth 暂不可用: {e}")),
         }
@@ -755,36 +880,21 @@ pub async fn search_market(
         match res {
             Ok((items, total)) => {
                 cf_items = items;
-                total_hits += total;
+                total_hits = total_hits.saturating_add(total);
             }
             Err(e) => warnings.push(format!("CurseForge 暂不可用: {e}")),
         }
     }
 
-    let mut items = Vec::with_capacity(mr_items.len() + cf_items.len());
-    if req.sort_by == "downloads" {
-        items.extend(mr_items);
-        items.extend(cf_items);
-        items.sort_by(|a, b| b.downloads.cmp(&a.downloads));
-    } else if req.sort_by == "updated" {
-        items.extend(mr_items);
-        items.extend(cf_items);
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    } else {
-        // Interleave Modrinth and CurseForge relevance results fairly
-        let mut i = 0;
-        let mut j = 0;
-        while i < mr_items.len() || j < cf_items.len() {
-            if i < mr_items.len() {
-                items.push(mr_items[i].clone());
-                i += 1;
-            }
-            if j < cf_items.len() {
-                items.push(cf_items[j].clone());
-                j += 1;
-            }
-        }
+    if combined && total_hits > COMBINED_SEARCH_LIMIT {
+        warnings.push(format!(
+            "聚合搜索仅显示前 {COMBINED_SEARCH_LIMIT} 条结果，请缩小搜索范围或选择单个平台。"
+        ));
+        total_hits = COMBINED_SEARCH_LIMIT;
+    } else if req.source == "curseforge" {
+        total_hits = total_hits.min(CF_SEARCH_LIMIT);
     }
+    let items = merge_page(mr_items, cf_items, &req.sort_by, offset, size);
 
     Ok(MarketSearchResult {
         items,
@@ -1585,8 +1695,7 @@ async fn expected_file(
     pid: &str,
     vid: &str,
     key: Option<&str>,
-    name: &str,
-    url: &str,
+    (name, url): (&str, &str),
     validate_name: fn(&str) -> AppResult<()>,
 ) -> AppResult<Expected> {
     validate_url(url)?;
@@ -1785,8 +1894,7 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
     url: &str,
     dest: &Path,
     expected: Expected,
-    idx: usize,
-    total: usize,
+    (idx, total): (usize, usize),
     cancel: Option<&AtomicBool>,
     progress: &F,
 ) -> AppResult<()> {
@@ -1937,10 +2045,17 @@ pub(crate) fn validate_install(req: &InstallMarketItemRequest) -> AppResult<()> 
 }
 
 pub(crate) fn sync_active(db: &Database, storage: &CasStorage, pid: &str) -> AppResult<bool> {
+    let _guard = storage.begin_write()?;
     let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
     if cfg.active_preset_id.as_deref() == Some(pid) {
         if let Some(dir) = cfg.game_mods_dir {
-            sync_engine::apply_preset(db, storage, pid, Path::new(&dir), &cfg.disabled_mode)?;
+            sync_engine::apply_preset_locked(
+                db,
+                storage,
+                pid,
+                Path::new(&dir),
+                &cfg.disabled_mode,
+            )?;
             return Ok(true);
         }
     }
@@ -2009,9 +2124,7 @@ pub(crate) async fn install_single<F: Fn(ProgressEvent)>(
     req: &InstallMarketItemRequest,
     key: Option<&str>,
     required: Option<&str>,
-    idx: usize,
-    total: usize,
-    progress: &F,
+    (idx, total, progress): (usize, usize, &F),
 ) -> AppResult<Option<ModInfo>> {
     validate_install(req)?;
     let client = build_client()?;
@@ -2022,36 +2135,39 @@ pub(crate) async fn install_single<F: Fn(ProgressEvent)>(
         &req.project_id,
         &req.version_id,
         key,
-        name,
-        &req.download_url,
+        (name, &req.download_url),
         validate_filename,
     )
     .await?;
-    let temp = TaskDir::create(storage.data_dir().join("tmp_downloads"))?;
+    let temp = TaskDir::create(std::env::temp_dir().join("craftshelf-downloads"))?;
     let path = temp.path.join(name);
     download_to_temp_file(
         &client,
         &req.download_url,
         &path,
         expected,
-        idx,
-        total,
+        (idx, total),
         None,
         progress,
     )
     .await?;
+    let icon = match req
+        .icon_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && req.project_type == "mod")
+    {
+        Some(url) => fetch_market_icon(&client, url).await,
+        None => None,
+    };
+    let _guard = storage.begin_write()?;
     if req.project_type != "mod" {
         install_resource(req, &path)?;
         return Ok(None);
     }
     let mut info = ingest(storage, &path, required, req.loader.as_deref())?;
     if !info.has_icon {
-        if let Some(icon_url) = req.icon_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some(icon_bytes) = fetch_market_icon(&client, icon_url).await {
-                if storage.store_icon(&info.hash, &icon_bytes).is_ok() {
-                    info.has_icon = true;
-                }
-            }
+        if let Some(bytes) = icon {
+            info.has_icon = storage.store_icon(&info.hash, &bytes).is_ok();
         }
     }
     db.upsert_mod(&info)?;
@@ -2078,13 +2194,12 @@ async fn install_dependency<F: Fn(ProgressEvent)>(
     dep: &crate::models::ResolvedDependencyItem,
     key: Option<&str>,
     required: Option<&str>,
-    idx: usize,
-    total: usize,
-    progress: &F,
+    (idx, total, progress): (usize, usize, &F),
 ) -> AppResult<ModInfo> {
     let missing = || AppError::InvalidInput(format!("依赖 {} 缺少安装信息", dep.name));
     if dep.status == "in_library" {
         let hash = dep.local_mod_hash.as_deref().ok_or_else(missing)?;
+        let _guard = storage.begin_write()?;
         return crate::core::dep_resolver::reuse_checked(
             db,
             storage,
@@ -2115,7 +2230,7 @@ async fn install_dependency<F: Fn(ProgressEvent)>(
         loader: req.loader.clone(),
         mc_version: req.mc_version.clone(),
     };
-    install_single(db, storage, &sub, key, required, idx, total, progress)
+    install_single(db, storage, &sub, key, required, (idx, total, progress))
         .await?
         .ok_or_else(missing)
 }
@@ -2180,7 +2295,7 @@ where
     let mut seen = HashSet::from([req.download_url.clone()]);
     let total = deps.len() + 1;
     if let Some(info) =
-        install_single(db, storage, req, cf_api_key, None, 1, total, &on_progress).await?
+        install_single(db, storage, req, cf_api_key, None, (1, total, &on_progress)).await?
     {
         parsed.push(info);
     }
@@ -2206,9 +2321,7 @@ where
             dep,
             cf_api_key,
             None,
-            i + 2,
-            total,
-            &on_progress,
+            (i + 2, total, &on_progress),
         )
         .await?;
         reused_from_library += usize::from(dep.status == "in_library");
@@ -2272,9 +2385,7 @@ where
                     &dep,
                     cf_api_key,
                     Some(id),
-                    1,
-                    1,
-                    &on_progress,
+                    (1, 1, &on_progress),
                 )
                 .await
                 {
@@ -2313,13 +2424,12 @@ where
     })
 }
 
-async fn lookup_updates<'a>(
+fn hash_updates<'a>(
     storage: &CasStorage,
-    summary: &PresetSummary,
+    summary: &'a PresetSummary,
     mods: &'a [PresetModItem],
-) -> AppResult<Vec<(&'a PresetModItem, String, Value)>> {
-    let hashed: Vec<_> = mods
-        .par_iter()
+) -> Vec<(&'a str, String, &'a PresetModItem)> {
+    mods.par_iter()
         .map(|item| {
             let loader = match item.mod_info.loader {
                 ModLoader::ForgeLegacy => "forge",
@@ -2336,12 +2446,33 @@ async fn lookup_updates<'a>(
                 ref loader => loader.as_str(),
             };
             let sha = storage
-                .blob_path(&item.mod_hash)
+                .verify_blob(&item.mod_hash)
                 .and_then(|p| CasStorage::sha512_file(&p))
                 .map_err(|e| AppError::Other(format!("{} 未检查：{e}", item.file_name)))?;
             Ok((loader, sha, item))
         })
-        .collect::<AppResult<_>>()?;
+        .filter_map(|res| match res {
+            Ok(item) => Some(item),
+            Err(e) => {
+                eprintln!("{e}");
+                None
+            }
+        })
+        .collect()
+}
+
+async fn lookup_updates<'a>(
+    storage: &CasStorage,
+    summary: &'a PresetSummary,
+    mods: &'a [PresetModItem],
+) -> AppResult<Vec<(&'a PresetModItem, String, Value)>> {
+    let hashed = {
+        let _guard = storage.begin_write()?;
+        hash_updates(storage, summary, mods)
+    };
+    if hashed.is_empty() {
+        return Ok(vec![]);
+    }
     let mut groups = HashMap::new();
     for (loader, sha, item) in hashed {
         groups
@@ -2400,83 +2531,91 @@ pub async fn check_preset_updates(
     let checked = lookup_updates(storage, &summary, &mods).await?;
     let mut updates = Vec::new();
     for (item, old_sha512, ver_doc) in checked {
-        let old_sha256 = &item.mod_hash;
-        let mod_name = &item.mod_info.name;
-        let current_version = &item.mod_info.version;
-        let primary = ver_doc
-            .get("files")
-            .and_then(|f| f.as_array())
-            .and_then(|list| {
-                list.iter()
-                    .find(|x| x.get("primary").and_then(|p| p.as_bool()) == Some(true))
-                    .or_else(|| list.first())
-            });
-        let file_obj = primary
-            .ok_or_else(|| AppError::Other(format!("{mod_name} 更新未检查：文件列表为空")))?;
-        Expected::modrinth(file_obj)?;
-        let new_sha512 = file_obj
-            .get("hashes")
-            .and_then(|h| h.get("sha512"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        if new_sha512.eq_ignore_ascii_case(&old_sha512) {
-            continue; // Already up to date!
-        }
-        let download_url = file_obj["url"]
-            .as_str()
-            .ok_or_else(|| AppError::Other(format!("{mod_name} 更新缺少下载链接")))?;
-        validate_url(download_url)?;
-        let latest_file_name = file_obj
-            .get("filename")
-            .and_then(|f| f.as_str())
-            .ok_or_else(|| AppError::Other(format!("{mod_name} 更新缺少文件名")))?
-            .to_string();
-        validate_filename(&latest_file_name)?;
-        let file_size = file_obj.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-        let latest_version = ver_doc
-            .get("version_number")
-            .and_then(|v| v.as_str())
-            .unwrap_or("new")
-            .to_string();
-        let latest_version_id = ver_doc
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let project_id = ver_doc
-            .get("project_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let changelog = ver_doc
-            .get("changelog")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(180)
-            .collect::<String>();
+        let parsed = (|| -> AppResult<Option<ModUpdateItem>> {
+            let old_sha256 = &item.mod_hash;
+            let mod_name = &item.mod_info.name;
+            let current_version = &item.mod_info.version;
+            let primary = ver_doc
+                .get("files")
+                .and_then(|f| f.as_array())
+                .and_then(|list| {
+                    list.iter()
+                        .find(|x| x.get("primary").and_then(|p| p.as_bool()) == Some(true))
+                        .or_else(|| list.first())
+                });
+            let file_obj = primary
+                .ok_or_else(|| AppError::Other(format!("{mod_name} 更新未检查：文件列表为空")))?;
+            Expected::modrinth(file_obj)?;
+            let new_sha512 = file_obj
+                .get("hashes")
+                .and_then(|h| h.get("sha512"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if new_sha512.eq_ignore_ascii_case(&old_sha512) {
+                return Ok(None);
+            }
+            let download_url = file_obj["url"]
+                .as_str()
+                .ok_or_else(|| AppError::Other(format!("{mod_name} 更新缺少下载链接")))?;
+            validate_url(download_url)?;
+            let latest_file_name = file_obj
+                .get("filename")
+                .and_then(|f| f.as_str())
+                .ok_or_else(|| AppError::Other(format!("{mod_name} 更新缺少文件名")))?
+                .to_string();
+            validate_filename(&latest_file_name)?;
+            let file_size = file_obj.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            let latest_version = ver_doc
+                .get("version_number")
+                .and_then(|v| v.as_str())
+                .unwrap_or("new")
+                .to_string();
+            let latest_version_id = ver_doc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let project_id = ver_doc
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let changelog = ver_doc
+                .get("changelog")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(180)
+                .collect::<String>();
 
-        updates.push(ModUpdateItem {
-            mod_hash: old_sha256.clone(),
-            mod_name: mod_name.clone(),
-            current_version: current_version.clone(),
-            latest_version,
-            latest_version_id,
-            latest_file_name,
-            download_url: download_url.to_string(),
-            file_size,
-            project_id,
-            changelog_preview: changelog,
-        });
+            Ok(Some(ModUpdateItem {
+                mod_hash: old_sha256.clone(),
+                mod_name: mod_name.clone(),
+                current_version: current_version.clone(),
+                latest_version,
+                latest_version_id,
+                latest_file_name,
+                download_url: download_url.to_string(),
+                file_size,
+                project_id,
+                changelog_preview: changelog,
+            }))
+        })();
+        match parsed {
+            Ok(Some(update)) => updates.push(update),
+            Ok(None) => {}
+            Err(e) => eprintln!("{} 未检查：{e}", item.file_name),
+        }
     }
 
-    updates.sort_by(|a, b| a.mod_name.to_lowercase().cmp(&b.mod_name.to_lowercase()));
+    updates.sort_by_key(|item| item.mod_name.to_lowercase());
     Ok(updates)
 }
 
 fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult<()> {
     let authors_json = serde_json::to_string(&info.authors)?;
     let deps_json = serde_json::to_string(&info.dependencies)?;
+    let supported_loaders_json = serde_json::to_string(&info.supported_loaders)?;
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let enabled: i64 = tx.query_row(
@@ -2488,8 +2627,8 @@ fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult
             "INSERT INTO mods (
                     hash, mod_id, name, version, description, authors_json, loader,
                     mc_version, license, homepage, sources, file_size,
-                    default_file_name, has_icon, dependencies_json, imported_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    default_file_name, has_icon, dependencies_json, supported_loaders_json, imported_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                 ON CONFLICT(hash) DO UPDATE SET
                     mod_id = excluded.mod_id,
                     name = excluded.name,
@@ -2502,7 +2641,8 @@ fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult
                     homepage = excluded.homepage,
                     sources = excluded.sources,
                     has_icon = MAX(mods.has_icon, excluded.has_icon),
-                    dependencies_json = excluded.dependencies_json",
+                    dependencies_json = excluded.dependencies_json,
+                    supported_loaders_json = excluded.supported_loaders_json",
             rusqlite::params![
                 info.hash,
                 info.mod_id,
@@ -2519,6 +2659,7 @@ fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult
                 info.default_file_name,
                 if info.has_icon { 1i64 } else { 0i64 },
                 deps_json,
+                supported_loaders_json,
                 info.imported_at,
             ],
         )?;
@@ -2597,19 +2738,19 @@ where
             {
                 return Err(AppError::InvalidInput("已经是当前版本".into()));
             }
-            let temp = TaskDir::create(storage.data_dir().join("tmp_updates"))?;
+            let temp = TaskDir::create(std::env::temp_dir().join("craftshelf-updates"))?;
             let path = temp.path.join(&item.file_name);
             download_to_temp_file(
                 &client,
                 &item.download_url,
                 &path,
                 expected,
-                idx + 1,
-                items.len(),
+                (idx + 1, items.len()),
                 None,
                 &on_progress,
             )
             .await?;
+            let _guard = storage.begin_write()?;
             let info = ingest(storage, &path, None, None)?;
             swap_update(db, preset_id, &item.old_mod_hash, &info)
         }
@@ -2758,12 +2899,12 @@ pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
         &req.project_id,
         &req.version_id,
         cf_key,
-        &req.file_name,
-        &req.download_url,
+        (&req.file_name, &req.download_url),
         validate_modpack_filename,
     )
     .await?;
     check_download_cancel(cancel)?;
+    storage.ensure_writable()?;
     let root = storage.data_dir().join("tmp_modpacks");
     fs::create_dir_all(&root)?;
     if !real_directory(&root)? {
@@ -2778,20 +2919,22 @@ pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
         &req.download_url,
         &path,
         expected,
-        1,
-        1,
+        (1, 1),
         cancel,
         &progress,
     )
     .await?;
     check_download_cancel(cancel)?;
     let preview = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = storage.begin_write()?;
         super::modpack::installer::preview_modpack(&db, &storage, &path)
     })
     .await
     .map_err(|err| AppError::Other(format!("预览整合包异常: {err}")))??;
     check_download_cancel(cancel)?;
     fs::remove_file(marker)?;
+    // Keep verified market identity with the temporary archive through the preview dialog.
+    fs::write(temp.path.join(".origin.json"), serde_json::to_vec(&req)?)?;
     // The subsequent install command reads the preview's archive path.
     temp.keep();
     Ok(preview)
@@ -2830,6 +2973,76 @@ pub fn cleanup_stale_tmp_modpacks(storage: &CasStorage) {
 mod link_install_tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn search_request(kind: &str) -> MarketSearchRequest {
+        MarketSearchRequest {
+            query: String::new(),
+            source: "all".into(),
+            project_type: kind.into(),
+            mc_version: Some("1.21.1".into()),
+            loader: Some("fabric".into()),
+            sort_by: "downloads".into(),
+            page: 1,
+            page_size: 18,
+        }
+    }
+
+    #[test]
+    fn catalog_modrinth_facets_use_loader_only_for_modpacks_and_mods() {
+        assert_eq!(
+            modrinth_search_facets(&search_request("modpack")),
+            [
+                ["project_type:modpack"],
+                ["versions:1.21.1"],
+                ["categories:fabric"]
+            ]
+        );
+        assert_eq!(
+            modrinth_search_facets(&search_request("datapack")),
+            vec![
+                vec!["categories:datapack", "project_type:datapack"],
+                vec!["versions:1.21.1"]
+            ]
+        );
+    }
+
+    #[test]
+    fn catalog_curseforge_classes_and_loader_filters() {
+        for (kind, class, loader) in [("modpack", "4471", Some("4")), ("datapack", "6945", None)] {
+            let params: HashMap<_, _> = curseforge_search_params(&search_request(kind), "")
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(params["classId"], class);
+            assert_eq!(params["gameVersion"], "1.21.1");
+            assert_eq!(params.get("modLoaderType").map(String::as_str), loader);
+        }
+    }
+
+    #[test]
+    fn catalog_dual_mode_merges_categories_and_loaders_and_follows_search_mode() {
+        let hit = json!({
+            "project_id":"P", "project_type":"mod", "slug":"terralith",
+            "loaders":["Fabric"], "categories":["fabric","worldgen","datapack"],
+            "display_categories":["worldgen"]
+        });
+        for kind in ["mod", "datapack"] {
+            let p = parse_modrinth_hit(&hit, kind).unwrap();
+            assert_eq!(p.project_type, kind);
+            assert_eq!(p.page_url, format!("https://modrinth.com/{kind}/terralith"));
+            assert_eq!(p.loaders, ["fabric", "datapack"]);
+        }
+    }
+
+    #[test]
+    fn catalog_datapack_only_mod_is_never_queued_as_a_mod() {
+        let hit = json!({"id":"P","project_type":"mod","categories":["datapack"]});
+        for kind in ["datapack", "mod"] {
+            let p = parse_modrinth_hit(&hit, kind).unwrap();
+            assert_eq!(p.project_type, "datapack");
+            assert_eq!(p.loaders, ["datapack"]);
+        }
+    }
 
     fn datapack_request(version: &Path) -> InstallMarketItemRequest {
         // Older clients don't send targetSaveName.
@@ -2877,12 +3090,16 @@ mod link_install_tests {
             "mod",
         ] {
             let p = parse_modrinth_hit(
-                &json!({"project_id":"P","categories":["datapack","worldgen"]}),
+                &json!({"project_id":"P","categories":["fabric","worldgen"]}),
                 kind,
             )
             .unwrap();
             assert_eq!(p.page_url, format!("https://modrinth.com/{kind}/P"));
-            assert_eq!(p.loaders, ["datapack"]);
+            if kind == "datapack" {
+                assert_eq!(p.loaders, ["fabric", "datapack"]);
+            } else {
+                assert_eq!(p.loaders, ["fabric"]);
+            }
         }
     }
 
@@ -3068,5 +3285,95 @@ mod link_install_tests {
         ));
         assert!(matches!(result, Err(AppError::Cancelled(_))));
         assert!(!tmp.path().join("tmp_modpacks").exists());
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn swap_persists_supported_loaders_and_preserves_disabled_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStorage::new(tmp.path()).unwrap();
+        let db = Database::open(&cas.db_path()).unwrap();
+        let p = db
+            .create_preset(&crate::models::CreatePresetInput {
+                name: "test".into(),
+                description: String::new(),
+                mc_version: String::new(),
+                loader: "mixed".into(),
+                accent_color: String::new(),
+            })
+            .unwrap();
+        let src = tmp.path().join("old.jar.disabled");
+        std::fs::write(&src, b"old").unwrap();
+        sync_engine::import_jar_paths(&db, &cas, &[src], Some(&p.id), |_| {}).unwrap();
+        let mut info = db.get_preset_mods(&p.id).unwrap().remove(0).mod_info;
+        let old = info.hash.clone();
+        info.hash = cas.store_blob_from_bytes(b"new").unwrap().0;
+        info.loader = ModLoader::Fabric;
+        info.supported_loaders = vec![ModLoader::Fabric, ModLoader::Quilt];
+        swap_update(&db, &p.id, &old, &info).unwrap();
+        let item = db.get_preset_mods(&p.id).unwrap().remove(0);
+        assert!(!item.enabled);
+        assert_eq!(item.mod_info.supported_loaders, info.supported_loaders);
+        let mut unknown = item.clone();
+        unknown.mod_info.loader = ModLoader::Unknown;
+        let mut missing = item.clone();
+        missing.mod_hash = "0".repeat(64);
+        let mods = [unknown, missing, item];
+        let hashes = hash_updates(&cas, &p, &mods);
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0].0, "fabric");
+    }
+
+    #[test]
+    fn combined_pages_interleave_then_drain_short_source() {
+        let projects = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| {
+                    parse_modrinth_hit(&json!({"id":id.to_string(),"downloads":id}), "mod").unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let page = |sort, offset| {
+            merge_page(
+                projects(&[8, 6, 4, 3, 1]),
+                projects(&[9, 7]),
+                sort,
+                offset,
+                3,
+            )
+            .into_iter()
+            .map(|p| p.downloads)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(page("relevance", 0), [8, 9, 6]);
+        assert_eq!(page("relevance", 3), [7, 4, 3]);
+        assert_eq!(page("relevance", 6), [1]);
+        assert!(page("relevance", 9).is_empty());
+        assert_eq!(page("downloads", 0), [9, 8, 7]);
+        assert_eq!(page("downloads", 3), [6, 4, 3]);
+    }
+
+    #[test]
+    fn combined_search_rejects_extreme_pages_and_trims_tail() {
+        assert!(search_window(usize::MAX, 40, COMBINED_SEARCH_LIMIT).is_err());
+        assert!(search_window(11, 40, COMBINED_SEARCH_LIMIT).is_err());
+        assert_eq!(
+            search_window(23, 18, COMBINED_SEARCH_LIMIT).unwrap(),
+            (396, 4)
+        );
+        assert_eq!(
+            search_window(0, 99, COMBINED_SEARCH_LIMIT).unwrap(),
+            (0, 40)
+        );
+    }
+
+    #[test]
+    fn curseforge_search_never_exceeds_ten_thousand() {
+        assert_eq!(search_window(250, 40, CF_SEARCH_LIMIT).unwrap(), (9960, 40));
+        assert_eq!(search_window(556, 18, CF_SEARCH_LIMIT).unwrap(), (9990, 10));
+        assert!(search_window(251, 40, CF_SEARCH_LIMIT).is_err());
     }
 }

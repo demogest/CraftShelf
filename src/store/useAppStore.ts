@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/tauri";
+import { t } from "../i18n";
 import {
   extractMissingJavaMajorFromError,
   isJavaInstallCancelledError,
@@ -9,10 +10,12 @@ import {
 } from "../config/java";
 import type {
   AccountSummary,
+  AccountTab,
   AppConfig,
   AppUpdateInfo,
   AppUpdateProgressEvent,
   CompleteManualModsResult,
+  CrashAnalysisReport,
   CreatePresetInput,
   GameExitEvent,
   GameLogEntry,
@@ -27,6 +30,7 @@ import type {
   JavaRuntime,
   LaunchGameRequest,
   LaunchProfileConfig,
+  MigrateDataDirResult,
   MissingJavaPrompt,
   ModInfo,
   ModListViewMode,
@@ -47,11 +51,32 @@ import type {
   UpdatePresetInput,
   UpdateSettingsInput,
 } from "../types";
-import { normalizePathForCompare } from "../utils/format";
+import { formatAccountProvider, normalizePathForCompare } from "../utils/format";
+import { classifyModpackInstallResult } from "../utils/modpackOutcome";
+import {
+  MIGRATION_LOCK_MESSAGE,
+  shouldBlockLaunch,
+} from "../utils/migrationGuards";
 
 export interface ToastAction {
   label: string;
   onClick: () => void;
+}
+
+export interface GameInstanceMeta {
+  instanceId: string;
+  versionId: string;
+  gameDir: string;
+  rootPath: string;
+  launchedAtMs: number;
+}
+
+export interface LastCrashContext {
+  instanceId: string;
+  versionId: string;
+  gameDir: string;
+  launchedAtMs: number;
+  message: string;
 }
 
 export interface ToastItem {
@@ -85,6 +110,7 @@ interface AppStore {
   pendingImportPreview: ImportPreview | null;
   pendingModpackPreview: ModpackPreview | null;
   protocolStatuses: ProtocolHandlerStatus[];
+  mrpackAssocStatus: ProtocolHandlerStatus | null;
   showLinkImportModal: boolean;
   activeExternalLink: ResolvedExternalLink | null;
   resolvingExternalUrl: string | null;
@@ -113,7 +139,7 @@ interface AppStore {
   msAuthConfig: MsAuthConfigStatus | null;
   msAuthConfigError: string | null;
   showAccountModal: boolean;
-  accountModalInitialTab: "microsoft" | "offline";
+  accountModalInitialTab: AccountTab;
   avatarVersion: number;
 
   // Game Launcher state
@@ -121,7 +147,13 @@ interface AppStore {
   runningGames: RunningGameInfo[];
   launchingVersionId: string | null;
   gameLogs: GameLogEntry[];
+  gameInstances: Record<string, GameInstanceMeta>;
   showConsole: boolean;
+  crashReport: CrashAnalysisReport | null;
+  crashReportInstanceId: string | null;
+  showCrashReportModal: boolean;
+  crashAnalyzing: boolean;
+  lastCrashContext: LastCrashContext | null;
 
   // App Auto-Updater state
   appUpdateInfo: AppUpdateInfo | null;
@@ -130,6 +162,10 @@ interface AppStore {
   appUpdateProgress: AppUpdateProgressEvent | null;
   appUpdateError: string | null;
   showAppUpdateModal: boolean;
+
+  // Post-migration lock state
+  migrationPendingRestart: MigrateDataDirResult | null;
+  setMigrationPendingRestart: (info: MigrateDataDirResult | null) => void;
 
   init: () => Promise<void>;
   refreshAll: (preferPresetId?: string | null) => Promise<void>;
@@ -211,6 +247,9 @@ interface AppStore {
   refreshProtocolStatuses: () => Promise<void>;
   registerProtocolHandler: (scheme: string) => Promise<boolean>;
   unregisterProtocolHandler: (scheme: string) => Promise<boolean>;
+  refreshMrpackAssocStatus: () => Promise<void>;
+  registerMrpackAssociation: () => Promise<boolean>;
+  unregisterMrpackAssociation: () => Promise<boolean>;
   setProtocolPromptDismissed: (dismissed: boolean) => Promise<boolean>;
   openProtocolPrompt: () => void;
   closeProtocolPrompt: () => void;
@@ -233,7 +272,7 @@ interface AppStore {
   deleteAccount: (accountId: string) => Promise<boolean>;
   setMsAuthClientId: (clientId: string | null) => Promise<{ ok: boolean; error?: string }>;
   refreshMicrosoftAccount: (accountId: string) => Promise<boolean>;
-  openAccountModal: (initialTab?: "microsoft" | "offline") => void;
+  openAccountModal: (initialTab?: AccountTab) => void;
   closeAccountModal: () => void;
   bumpAvatarVersion: () => void;
 
@@ -247,6 +286,16 @@ interface AppStore {
   handleGameExit: (evt: GameExitEvent) => void;
   clearGameLogs: () => void;
   setShowConsole: (show: boolean) => void;
+  analyzeCrashForInstance: (opts?: {
+    instanceId?: string | null;
+    versionId?: string | null;
+    gameDir?: string | null;
+    launchedAtMs?: number | null;
+    openModal?: boolean;
+  }) => Promise<CrashAnalysisReport | null>;
+  openCrashReportModal: () => void;
+  closeCrashReportModal: () => void;
+  dismissLastCrash: () => void;
 
   // App Auto-Updater actions
   checkForAppUpdates: (silent?: boolean) => Promise<AppUpdateInfo | null>;
@@ -267,6 +316,25 @@ let nextLogSeq = 1;
 let hasScheduledStartupUpdateCheck = false;
 let hasAutoOpenedAppUpdateModal = false;
 const exitedInstanceIds = new Set<string>();
+const manualStopInstanceIds = new Set<string>();
+let crashAnalysisSeq = 0;
+
+function recordManualStop(instanceId: string) {
+  manualStopInstanceIds.add(instanceId);
+  if (manualStopInstanceIds.size > 200) {
+    const oldest = manualStopInstanceIds.values().next().value;
+    if (oldest !== undefined) manualStopInstanceIds.delete(oldest);
+  }
+}
+
+function hasOpenModalDialog(): boolean {
+  return typeof document !== "undefined" && document.querySelector(".modal-backdrop") !== null;
+}
+
+function parseStartedAtMs(startedAt: string): number {
+  const parsed = Date.parse(startedAt);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
 
 function recordExitedInstance(instanceId: string) {
   exitedInstanceIds.add(instanceId);
@@ -351,6 +419,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pendingImportPreview: null,
   pendingModpackPreview: null,
   protocolStatuses: [],
+  mrpackAssocStatus: null,
   showLinkImportModal: false,
   activeExternalLink: null,
   resolvingExternalUrl: null,
@@ -379,13 +448,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
   runningGames: [],
   launchingVersionId: null,
   gameLogs: [],
+  gameInstances: {},
   showConsole: false,
+  crashReport: null,
+  crashReportInstanceId: null,
+  showCrashReportModal: false,
+  crashAnalyzing: false,
+  lastCrashContext: null,
   appUpdateInfo: null,
   checkingAppUpdate: false,
   updatingApp: false,
   appUpdateProgress: null,
   appUpdateError: null,
   showAppUpdateModal: false,
+  migrationPendingRestart: null,
+
+  setMigrationPendingRestart: (migrationPendingRestart) => set({ migrationPendingRestart }),
 
   pushToast: (type, message, options) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -625,6 +703,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   selectGameRoot: async (rootId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setActiveGameRoot(rootId);
       set({ config });
@@ -640,6 +722,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   addGameRoot: async (name, path) => {
+    if (get().migrationPendingRestart) {
+      throw new Error(MIGRATION_LOCK_MESSAGE);
+    }
     const added = await api.addGameRoot(name, path);
     await get().refreshEnvironment();
     await get().selectGameRoot(added.id);
@@ -648,6 +733,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   removeGameRoot: async (rootId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       await api.removeGameRoot(rootId);
       await get().refreshEnvironment();
@@ -683,6 +772,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setDefaultJava: async (path) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setDefaultJava(path);
       set({ config });
@@ -696,6 +789,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setJavaInstallDir: async (path) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setJavaInstallDir(path);
       set({ config });
@@ -711,6 +808,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   installJavaRuntime: async (req) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return { result: null, cancelled: false, error: MIGRATION_LOCK_MESSAGE };
+    }
     if (get().installingJava) {
       const msg = "已有 Java 安装任务正在进行，请稍候或先取消";
       get().pushToast("info", msg);
@@ -756,6 +857,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   uninstallManagedJava: async (managedId, installDir) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const javaRuntimes = await api.uninstallManagedJava(managedId, installDir);
       const freshConfig = await api.getConfig();
@@ -827,7 +932,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         : {}),
     });
 
-    if (needsPersist) {
+    if (needsPersist && !state.migrationPendingRestart) {
       try {
         const updated = await api.setOnboardingCompleted(true);
         set({ config: updated });
@@ -838,6 +943,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   addCustomJava: async (path) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const javaRuntimes = await api.addCustomJava(path);
       set({ javaRuntimes });
@@ -851,6 +960,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   removeCustomJava: async (path) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       await api.removeCustomJava(path);
       await get().refreshEnvironment();
@@ -863,6 +976,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setDownloadMirror: async (mirror) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setDownloadMirror(mirror);
       set({ config });
@@ -878,6 +995,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setCurseforgeApiKey: async (apiKey) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return { ok: false, error: MIGRATION_LOCK_MESSAGE };
+    }
     try {
       const config = await api.setCurseforgeApiKey(apiKey);
       set({ config });
@@ -1015,6 +1136,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setTheme: async (theme) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     const prevTheme = get().config?.theme ?? "system";
     applyThemeClass(theme);
     set((s) => (s.config ? { config: { ...s.config, theme } } : s));
@@ -1084,7 +1209,36 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   registerProtocolHandler: (scheme) => changeProtocolHandler(scheme, true),
   unregisterProtocolHandler: (scheme) => changeProtocolHandler(scheme, false),
+  refreshMrpackAssocStatus: async () => {
+    try {
+      set({ mrpackAssocStatus: await api.getMrpackAssociationStatus() });
+    } catch (e) {
+      get().pushToast("error", `读取 .mrpack 文件关联状态失败：${String(e)}`);
+    }
+  },
+  registerMrpackAssociation: async () => {
+    try {
+      set({ mrpackAssocStatus: await api.registerMrpackAssociation() });
+      return true;
+    } catch (e) {
+      get().pushToast("error", `关联 .mrpack 文件失败：${String(e)}`);
+      return false;
+    }
+  },
+  unregisterMrpackAssociation: async () => {
+    try {
+      set({ mrpackAssocStatus: await api.unregisterMrpackAssociation() });
+      return true;
+    } catch (e) {
+      get().pushToast("error", `取消 .mrpack 文件关联失败：${String(e)}`);
+      return false;
+    }
+  },
   setProtocolPromptDismissed: async (dismissed) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       set({ config: await api.setProtocolPromptDismissed(dismissed) });
       return true;
@@ -1107,6 +1261,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setGameDir: async (path) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setGameModsDir(path);
       set({ config });
@@ -1120,6 +1278,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setDisabledMode: async (mode) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setDisabledMode(mode);
       set({ config });
@@ -1136,6 +1298,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   scanCurrentGameDir: async (path, createPresetName) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const res = await api.scanGameDir(path, createPresetName);
       set({ progress: null });
@@ -1153,6 +1319,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   createPreset: async (input) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return null;
+    }
     try {
       const created = await api.createPreset(input);
       await get().refreshAll(created.id);
@@ -1166,6 +1336,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   updatePreset: async (input) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       await api.updatePreset(input);
       await get().refreshAll(input.id);
@@ -1178,6 +1352,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   deletePreset: async (presetId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     const target = get().presets.find((p) => p.id === presetId);
     try {
       await api.deletePreset(presetId);
@@ -1191,6 +1369,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   clonePreset: async (sourceId, newName) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const cloned = await api.clonePreset(sourceId, newName);
       await get().refreshAll(cloned.id);
@@ -1205,6 +1387,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   importJars: async (paths, targetPresetId) => {
     if (paths.length === 0) return;
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     try {
       const res = await api.importJarFiles(paths, targetPresetId);
       set({ progress: null });
@@ -1222,6 +1408,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   addLibraryMods: async (presetId, hashes) => {
     if (hashes.length === 0) return false;
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const count = await api.addLibraryModsToPreset(presetId, hashes);
       await get().refreshAll(presetId);
@@ -1235,6 +1425,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setModsEnabled: async (presetId, hashes, enabled) => {
     if (hashes.length === 0) return false;
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       await api.setPresetModsEnabled(presetId, hashes, enabled);
       await get().refreshAll(presetId);
@@ -1251,6 +1445,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   removeModsFromPreset: async (presetId, hashes) => {
     if (hashes.length === 0) return false;
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       await api.removeModsFromPreset(presetId, hashes);
       const sel = get().selectedMod;
@@ -1268,6 +1466,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   deleteLibraryMods: async (hashes) => {
     if (hashes.length === 0) return false;
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const res = await api.deleteLibraryMods(hashes);
       set({ selectedMod: null });
@@ -1281,6 +1483,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   gcOrphans: async () => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const res = await api.gcOrphanMods();
       await get().refreshAll();
@@ -1318,6 +1524,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   applyPresetNow: async (presetId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const res = await api.applyPreset(presetId);
       await get().refreshAll(presetId);
@@ -1343,6 +1553,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   clearImportPreview: () => set({ pendingImportPreview: null, pendingModpackPreview: null }),
 
   confirmImportZip: async (zipPath, customName) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const res = await api.confirmImportZip(zipPath, customName);
       set({ progress: null, pendingImportPreview: null, pendingModpackPreview: null, activeView: "preset" });
@@ -1372,6 +1586,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   clearModpackPreview: () => set({ pendingModpackPreview: null }),
 
   installModpack: async (req) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return null;
+    }
     try {
       const res = await api.installModpack(req);
       get().setProgress(null);
@@ -1379,30 +1597,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (res.rootPath) {
         await get().refreshInstalledVersions(res.rootPath);
       }
-      if (res.mode === "deploy_version" && res.versionId) {
-        const extra =
-          res.manualRequiredMods.length > 0
-            ? `（另有 ${res.manualRequiredMods.length} 个受限模组待手动补齐）`
-            : "";
-        get().pushToast(
-          "success",
-          `整合包「${res.versionId}」已部署完成${extra}`,
-        );
-      } else if (res.preset) {
-        get().pushToast(
-          "success",
-          `已导入预设「${res.preset.name}」（内置 ${res.bundledModsInstalled}，复用 ${res.reusedFromLibrary}，下载 ${res.downloadedMods}）`,
-        );
-      }
+      const outcome = classifyModpackInstallResult(res);
+      get().pushToast(outcome.toastType, outcome.toastMessage, {
+        durationMs: outcome.outcome === "success" ? 4200 : 7500,
+      });
       return res;
     } catch (e) {
       get().setProgress(null);
-      const msg = String(e);
-      if (msg.includes("已取消")) {
-        get().pushToast("info", msg);
-      } else {
-        get().pushToast("error", `整合包安装失败: ${msg}`);
-      }
+      const outcome = classifyModpackInstallResult(null, e);
+      get().pushToast(outcome.toastType, outcome.toastMessage, {
+        durationMs: outcome.outcome === "cancelled" ? 4200 : 6500,
+      });
       return null;
     }
   },
@@ -1416,6 +1621,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   completeManualModpackMods: async (versionDir, presetId, jarPaths) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return null;
+    }
     try {
       const res = await api.completeManualModpackMods(versionDir, presetId, jarPaths);
       await get().refreshAll(presetId);
@@ -1455,14 +1664,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setActiveAccount: async (accountId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const accounts = await api.setActiveAccount(accountId);
       set({ accounts });
       const active = accounts.find((a) => a.isActive);
       if (active) {
+        const provider = formatAccountProvider(active, t);
         get().pushToast(
           "success",
-          `已切换为${active.accountType === "microsoft" ? "微软正版" : "离线"}账号「${active.username}」`,
+          t("accounts.switched", { provider, username: active.username }),
         );
       }
       return true;
@@ -1473,6 +1687,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   createOfflineAccount: async (username) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return null;
+    }
     try {
       const created = await api.createOfflineAccount(username);
       const accounts = await api.listAccounts();
@@ -1486,6 +1704,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   updateOfflineAccount: async (accountId, username) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const updated = await api.updateOfflineAccount(accountId, username);
       const accounts = await api.listAccounts();
@@ -1499,6 +1721,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   deleteAccount: async (accountId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const accounts = await api.deleteAccount(accountId);
       set((s) => ({ accounts, avatarVersion: s.avatarVersion + 1 }));
@@ -1511,6 +1737,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setMsAuthClientId: async (clientId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return { ok: false, error: MIGRATION_LOCK_MESSAGE };
+    }
     try {
       const msAuthConfig = await api.setMsAuthClientId(clientId);
       set({ msAuthConfig });
@@ -1529,6 +1759,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   refreshMicrosoftAccount: async (accountId) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const refreshed = await api.refreshMicrosoftAccount(accountId);
       const accounts = await api.listAccounts();
@@ -1561,9 +1795,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
         api.getLaunchProfile(),
         api.listRunningGames(),
       ]);
-      set({
-        launchProfile,
-        runningGames: runningGames.filter((g) => !exitedInstanceIds.has(g.instanceId)),
+      set((s) => {
+        const active = runningGames.filter((g) => !exitedInstanceIds.has(g.instanceId));
+        const nextInstances = { ...s.gameInstances };
+        for (const g of active) {
+          nextInstances[g.instanceId] = {
+            instanceId: g.instanceId,
+            versionId: g.versionId,
+            gameDir: g.gameDir,
+            rootPath: g.rootPath,
+            launchedAtMs: parseStartedAtMs(g.startedAt),
+          };
+        }
+        return {
+          launchProfile,
+          runningGames: active,
+          gameInstances: nextInstances,
+        };
       });
     } catch {
       // ignore on boot
@@ -1571,6 +1819,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   saveLaunchProfile: async (profile) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     try {
       const saved = await api.saveLaunchProfile(profile);
       set({ launchProfile: saved });
@@ -1584,6 +1836,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   launchGameVersion: async (req) => {
+    const accounts = get().accounts;
+    const reqAccountId = req.accountId?.trim();
+    const targetAccount =
+      (reqAccountId ? accounts.find((a) => a.id === reqAccountId) : accounts.find((a) => a.isActive)) ??
+      null;
+    if (shouldBlockLaunch(get().migrationPendingRestart, req, targetAccount)) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     if (get().launchingVersionId) {
       get().pushToast("info", "已有版本正在准备启动，请稍候...");
       return;
@@ -1638,6 +1899,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
           progress: null,
           launchingVersionId: null,
           runningGames: nextRunning,
+          gameInstances: {
+            ...s.gameInstances,
+            [info.instanceId]: {
+              instanceId: info.instanceId,
+              versionId: info.versionId,
+              gameDir: info.gameDir,
+              rootPath: info.rootPath,
+              launchedAtMs: parseStartedAtMs(info.startedAt),
+            },
+          },
         };
       });
 
@@ -1686,6 +1957,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   stopRunningGame: async (instanceId) => {
     try {
       await api.stopRunningGame(instanceId);
+      recordManualStop(instanceId);
       get().pushToast("info", "已发送终止信号给游戏进程");
     } catch (e) {
       get().pushToast("error", String(e));
@@ -1694,7 +1966,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   appendGameLog: (evt) => {
     set((s) => ({
-      gameLogs: [...s.gameLogs.slice(-599), { ...evt, seq: nextLogSeq++ }],
+      gameLogs: [...s.gameLogs.slice(-999), { ...evt, seq: nextLogSeq++ }],
     }));
   },
 
@@ -1704,32 +1976,217 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const stamped: GameLogEntry[] = evts.map((evt) => ({ ...evt, seq: nextLogSeq++ }));
       const combined = s.gameLogs.concat(stamped);
       return {
-        gameLogs: combined.length > 600 ? combined.slice(-600) : combined,
+        gameLogs: combined.length > 1000 ? combined.slice(-1000) : combined,
       };
     });
   },
 
   handleGameExit: (evt) => {
     recordExitedInstance(evt.instanceId);
+    const wasManuallyStopped = manualStopInstanceIds.has(evt.instanceId);
+    const isRealCrash = evt.crashed === true && !wasManuallyStopped;
+    const state = get();
+    const meta = state.gameInstances[evt.instanceId];
+    const matchedVer = !meta
+      ? state.installedVersions.find((v) => v.id === evt.versionId)
+      : undefined;
+    const resolvedGameDir = (
+      meta?.gameDir ??
+      (matchedVer
+        ? matchedVer.isIsolated
+          ? matchedVer.versionDir
+          : matchedVer.rootPath
+        : "")
+    ).trim();
+    const launchedAtMs = meta?.launchedAtMs ?? Date.now();
+
     set((s) => ({
       runningGames: s.runningGames.filter((g) => g.instanceId !== evt.instanceId),
-      showConsole: evt.crashed ? true : s.showConsole,
+      showConsole: isRealCrash ? true : s.showConsole,
+      lastCrashContext: isRealCrash
+        ? {
+            instanceId: evt.instanceId,
+            versionId: evt.versionId,
+            gameDir: resolvedGameDir,
+            launchedAtMs,
+            message: evt.message,
+          }
+        : s.lastCrashContext,
       gameLogs: [
-        ...s.gameLogs.slice(-599),
+        ...s.gameLogs.slice(-999),
         {
           instanceId: evt.instanceId,
           versionId: evt.versionId,
-          stream: evt.crashed ? "stderr" : "system",
+          stream: isRealCrash ? "stderr" : "system",
           line: `[CraftShelf] ${evt.message}`,
           seq: nextLogSeq++,
         },
       ],
     }));
-    get().pushToast(evt.crashed ? "error" : "info", evt.message);
+    get().pushToast(isRealCrash ? "error" : "info", evt.message);
+
+    if (isRealCrash) {
+      if (resolvedGameDir) {
+        void get().analyzeCrashForInstance({
+          instanceId: evt.instanceId,
+          versionId: evt.versionId,
+          gameDir: resolvedGameDir,
+          launchedAtMs,
+          openModal: false,
+        });
+      } else {
+        crashAnalysisSeq += 1;
+        set({
+          crashReport: null,
+          crashReportInstanceId: null,
+          crashAnalyzing: false,
+          showCrashReportModal: false,
+        });
+        get().pushToast("error", "未找到该实例的游戏目录，无法执行崩溃诊断");
+      }
+    }
   },
 
-  clearGameLogs: () => set({ gameLogs: [] }),
+  clearGameLogs: () =>
+    set((s) => {
+      const keepIds = new Set(s.runningGames.map((g) => g.instanceId));
+      if (s.lastCrashContext) keepIds.add(s.lastCrashContext.instanceId);
+      const keptInstances: Record<string, GameInstanceMeta> = {};
+      for (const [id, meta] of Object.entries(s.gameInstances)) {
+        if (keepIds.has(id)) keptInstances[id] = meta;
+      }
+      return { gameLogs: [], gameInstances: keptInstances };
+    }),
   setShowConsole: (showConsole) => set({ showConsole }),
+
+  analyzeCrashForInstance: async (opts = {}) => {
+    const state = get();
+    const targetId =
+      opts.instanceId !== undefined
+        ? opts.instanceId
+        : (state.lastCrashContext?.instanceId ?? null);
+    const meta = targetId ? state.gameInstances[targetId] : undefined;
+    const lastCrashForTarget =
+      targetId !== null &&
+      state.lastCrashContext !== null &&
+      state.lastCrashContext.instanceId === targetId
+        ? state.lastCrashContext
+        : null;
+    const versionId =
+      opts.versionId ??
+      meta?.versionId ??
+      lastCrashForTarget?.versionId ??
+      null;
+    const matchedVer = versionId
+      ? state.installedVersions.find((v) => v.id === versionId)
+      : undefined;
+    const gameDir = (
+      opts.gameDir?.trim() ||
+      meta?.gameDir?.trim() ||
+      lastCrashForTarget?.gameDir?.trim() ||
+      (matchedVer
+        ? matchedVer.isIsolated
+          ? matchedVer.versionDir
+          : matchedVer.rootPath
+        : "")
+    ).trim();
+    if (!gameDir) {
+      crashAnalysisSeq += 1;
+      set({
+        crashReport: null,
+        crashReportInstanceId: null,
+        crashAnalyzing: false,
+        showCrashReportModal: false,
+      });
+      get().pushToast("error", "未找到该实例的游戏目录，无法执行崩溃诊断");
+      return null;
+    }
+    const launchedAtMs =
+      opts.launchedAtMs ?? meta?.launchedAtMs ?? lastCrashForTarget?.launchedAtMs ?? null;
+    const instanceLogs = targetId
+      ? state.gameLogs.filter((l) => l.instanceId === targetId)
+      : state.gameLogs;
+    const recentLogs = instanceLogs.slice(-300).map((l) => l.line);
+
+    const seq = ++crashAnalysisSeq;
+    set((s) => ({
+      crashAnalyzing: true,
+      ...(s.crashReportInstanceId !== targetId
+        ? { crashReport: null, crashReportInstanceId: null, showCrashReportModal: false }
+        : {}),
+    }));
+    try {
+      const report = await api.analyzeGameCrash(
+        gameDir,
+        versionId,
+        null,
+        launchedAtMs,
+        recentLogs,
+      );
+      if (seq !== crashAnalysisSeq) {
+        return null;
+      }
+      const shouldShow = opts.openModal ? true : !hasOpenModalDialog();
+      set({
+        crashReport: report,
+        crashReportInstanceId: targetId,
+        crashAnalyzing: false,
+        showCrashReportModal: shouldShow,
+      });
+      if (!shouldShow) {
+        get().pushToast("info", "已生成崩溃诊断报告，关闭当前窗口后可在控制台点击查看", {
+          action: {
+            label: "查看报告",
+            onClick: () => {
+              if (get().crashReport === report) {
+                set({ showCrashReportModal: true });
+              }
+            },
+          },
+        });
+      }
+      return report;
+    } catch (e) {
+      if (seq !== crashAnalysisSeq) {
+        return null;
+      }
+      set({ crashAnalyzing: false });
+      get().pushToast("error", `崩溃诊断失败: ${String(e)}`);
+      return null;
+    }
+  },
+
+  openCrashReportModal: () => {
+    const state = get();
+    if (
+      state.crashReport &&
+      state.lastCrashContext &&
+      state.crashReportInstanceId === state.lastCrashContext.instanceId
+    ) {
+      set({ showCrashReportModal: true });
+    } else if (state.lastCrashContext) {
+      void get().analyzeCrashForInstance({
+        instanceId: state.lastCrashContext.instanceId,
+        versionId: state.lastCrashContext.versionId,
+        gameDir: state.lastCrashContext.gameDir,
+        launchedAtMs: state.lastCrashContext.launchedAtMs,
+        openModal: true,
+      });
+    }
+  },
+
+  closeCrashReportModal: () => set({ showCrashReportModal: false }),
+
+  dismissLastCrash: () => {
+    crashAnalysisSeq += 1;
+    set({
+      lastCrashContext: null,
+      crashReport: null,
+      crashReportInstanceId: null,
+      crashAnalyzing: false,
+      showCrashReportModal: false,
+    });
+  },
 
   checkForAppUpdates: async (silent = false) => {
     if (get().checkingAppUpdate) {
@@ -1812,6 +2269,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => (s.updatingApp ? s : { showAppUpdateModal: false })),
 
   ignoreCurrentAppUpdate: async () => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     const ver = get().appUpdateInfo?.latestVersion;
     if (!ver) return false;
     try {
@@ -1830,6 +2291,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   clearIgnoredAppUpdate: async () => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.setIgnoredUpdateVersion(null);
       set((s) => ({
@@ -1845,6 +2310,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   saveUpdateSettings: async (input) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
     try {
       const config = await api.saveUpdateSettings(input);
       set({ config });

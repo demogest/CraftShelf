@@ -9,6 +9,7 @@ use crate::models::{
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,11 +21,31 @@ use zip::ZipArchive;
 
 const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
 
+const MAX_INSTALLER_REDIRECTS: usize = 5;
+const MAX_INSTALLER_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INSTALLER_ZIP_ENTRIES: usize = 4_096;
+const MAX_INSTALLER_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INSTALLER_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_INSTALLER_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CHECKSUM_BODY_BYTES: usize = 1024;
+const INSTALLER_CHECKSUM_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn build_client() -> AppResult<Client> {
+    build_client_with_redirect(None)
+}
+
+pub(crate) fn build_installer_client() -> AppResult<Client> {
+    build_client_with_redirect(Some(build_installer_redirect_policy()))
+}
+
+fn build_client_with_redirect(redirect: Option<reqwest::redirect::Policy>) -> AppResult<Client> {
     let mut builder = Client::builder()
         .user_agent(crate::core::app_config::HTTP_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120));
+    if let Some(policy) = redirect {
+        builder = builder.redirect(policy);
+    }
     if let Some(proxy_url) = crate::core::marketplace::detect_windows_system_proxy() {
         if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
             builder = builder.proxy(proxy);
@@ -33,6 +54,29 @@ fn build_client() -> AppResult<Client> {
     builder
         .build()
         .map_err(|e| AppError::Other(format!("初始化 HTTP 客户端失败: {e}")))
+}
+
+/// Validate a single redirect hop for installer downloads:
+/// enforces HTTPS, rejects URL credentials, and caps total redirect hops.
+pub(crate) fn installer_redirect_action(
+    target_url: &reqwest::Url,
+    previous_hops: usize,
+) -> AppResult<()> {
+    if previous_hops > MAX_INSTALLER_REDIRECTS {
+        return Err(AppError::InvalidInput(format!(
+            "安装器下载重定向次数超过安全上限 ({MAX_INSTALLER_REDIRECTS} 次)"
+        )));
+    }
+    validate_installer_final_url(target_url)
+}
+
+pub(crate) fn build_installer_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if let Err(err) = installer_redirect_action(attempt.url(), attempt.previous().len()) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    })
 }
 
 pub fn rewrite_url_for_mirror(url: &str, mirror: &str) -> String {
@@ -81,6 +125,13 @@ pub fn rewrite_url_for_mirror(url: &str, mirror: &str) -> String {
     url.to_string()
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> AppResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(AppError::Cancelled("已取消安装并清理临时文件".into()));
+    }
+    Ok(())
+}
+
 pub(crate) struct TempFile(pub PathBuf);
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -94,6 +145,12 @@ impl StagingDir {
         let path = safe_join_under(parent, &format!(".craftshelf-{}", Uuid::new_v4()))?;
         fs::create_dir(&path)?;
         Ok(Self(path))
+    }
+
+    fn commit(self, target: &Path, cancel: Option<&AtomicBool>) -> AppResult<()> {
+        check_cancelled(cancel)?;
+        fs::rename(&self.0, target)?;
+        Ok(())
     }
 }
 impl Drop for StagingDir {
@@ -175,6 +232,24 @@ pub(crate) fn valid_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub(crate) fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn file_sha256(path: &Path) -> AppResult<String> {
+    let mut reader = std::io::BufReader::new(File::open(path)?);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
     let size = meta
         .get("size")
@@ -192,6 +267,14 @@ pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
                 .ok_or_else(|| AppError::InvalidInput("SHA-1 无效".into()))
         })
         .transpose()?;
+    let sha256 = meta
+        .get("sha256")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| valid_sha256(s))
+                .ok_or_else(|| AppError::InvalidInput("SHA-256 无效".into()))
+        })
+        .transpose()?;
     if !path.is_file() {
         return Ok(false);
     }
@@ -199,21 +282,44 @@ pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
     if size.is_some_and(|s| s != len) || (len == 0 && size != Some(0)) {
         return Ok(false);
     }
+    if let Some(hash) = sha256 {
+        if !file_sha256(path)?.eq_ignore_ascii_case(hash) {
+            return Ok(false);
+        }
+    }
     if let Some(hash) = sha {
         if !file_sha1(path)?.eq_ignore_ascii_case(hash) {
             return Ok(false);
         }
     }
     if meta["installer"] == true {
-        return Ok(installer_metadata(path).is_ok());
+        let Ok((ip, profile)) = validate_downloaded_installer(path) else {
+            return Ok(false);
+        };
+        if let (Some(kind), Some(mc)) = (
+            meta.get("expectedLoaderKind").and_then(Value::as_str),
+            meta.get("expectedMcVersion").and_then(Value::as_str),
+        ) {
+            let expected_ver = meta.get("expectedLoaderVersion").and_then(Value::as_str);
+            if validate_installer_matches_target(&ip, &profile, kind, mc, expected_ver).is_err() {
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
 }
 
-/// Fast cache hit check for already-downloaded libraries/assets during repeat launches:
-/// verifies existence and exact byte length via `stat` without re-hashing hundreds of MB of disk files.
-/// Full SHA-1 + size integrity verification still runs on every fresh download.
-pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
+/// Cache hit check for already-downloaded libraries/assets during repeat launches.
+/// When `strict_hash` is `true`, delegates to full SHA-1 / size / installer integrity verification via `verified`.
+/// Otherwise performs a fast existence and exact byte-length check via `stat`.
+pub(crate) fn verified_cached_with_options(
+    path: &Path,
+    meta: &Value,
+    strict_hash: bool,
+) -> AppResult<bool> {
+    if strict_hash {
+        return verified(path, meta);
+    }
     let size = meta
         .get("size")
         .map(|v| {
@@ -229,6 +335,13 @@ pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Fast cache hit check for already-downloaded libraries/assets during repeat launches.
+/// Automatically upgrades to full strict verification when `meta["strictHash"] == true` or `meta["installer"] == true`.
+pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
+    let strict = meta["strictHash"] == true || meta["installer"] == true;
+    verified_cached_with_options(path, meta, strict)
 }
 
 pub(crate) fn ordered_urls(official: String, bmcl: String, mirror: &str) -> Vec<String> {
@@ -268,17 +381,13 @@ pub(crate) async fn download_cancellable<F: Fn(ProgressEvent)>(
 ) -> AppResult<()> {
     let mut errors = Vec::new();
     for url in urls.iter().filter(|u| !u.is_empty()) {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
+        check_cancelled(cancel_flag)?;
         match download_file_stream(client, url, dest, meta, task, label, cancel_flag, on_progress)
             .await
         {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                    return Err(err);
-                }
+                check_cancelled(cancel_flag)?;
                 errors.push(err.to_string());
             }
         }
@@ -327,17 +436,22 @@ async fn download_file_stream<F>(
 where
     F: Fn(ProgressEvent),
 {
-    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-        return Err(AppError::Other("用户已取消整合包安装".into()));
+    check_cancelled(cancel_flag)?;
+    if meta["installer"] == true {
+        validate_installer_url(url)?;
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("下载失败 ({url}): {e}")))?;
+    let resp = client.get(url).send().await.map_err(|e| {
+        let detail = std::error::Error::source(&e)
+            .map(|s| format!("{e}: {s}"))
+            .unwrap_or_else(|| e.to_string());
+        AppError::Other(format!("下载失败 ({url}): {detail}"))
+    })?;
+    if meta["installer"] == true {
+        validate_installer_final_url(resp.url())?;
+    }
     if !resp.status().is_success() {
         return Err(AppError::Other(format!(
             "下载响应异常 HTTP {} ({url})",
@@ -345,6 +459,11 @@ where
         )));
     }
     let total = resp.content_length().unwrap_or(0) as usize;
+    if meta["installer"] == true && resp.content_length().is_some_and(|cl| cl > MAX_INSTALLER_DOWNLOAD_BYTES) {
+        return Err(AppError::InvalidInput(format!(
+            "加载器安装包体积超出安全上限 ({MAX_INSTALLER_DOWNLOAD_BYTES} 字节)"
+        )));
+    }
     let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
     let mut file = File::create_new(&tmp.0)?;
     let mut downloaded = 0usize;
@@ -361,12 +480,15 @@ where
     }
 
     while let Some(chunk) = stream.next().await {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
+        check_cancelled(cancel_flag)?;
         let bytes = chunk.map_err(|e| AppError::Other(format!("读取下载流失败: {e}")))?;
+        downloaded = downloaded.saturating_add(bytes.len());
+        if meta["installer"] == true && downloaded as u64 > MAX_INSTALLER_DOWNLOAD_BYTES {
+            return Err(AppError::InvalidInput(format!(
+                "加载器安装包体积超出安全上限 ({MAX_INSTALLER_DOWNLOAD_BYTES} 字节)"
+            )));
+        }
         file.write_all(&bytes)?;
-        downloaded += bytes.len();
         if !task.is_empty() && last_emit.elapsed() >= Duration::from_millis(120) {
             on_progress(ProgressEvent::new(
                 task,
@@ -396,6 +518,7 @@ where
             format_download_progress_label(label, downloaded, total),
         ));
     }
+    check_cancelled(cancel_flag)?;
     if !verified(&tmp.0, meta)? {
         return Err(AppError::Other(format!("下载内容校验失败：{url}")));
     }
@@ -404,8 +527,17 @@ where
 }
 
 pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Value> {
+    fetch_json_cancellable(client, urls, None).await
+}
+
+async fn fetch_json_cancellable(
+    client: &Client,
+    urls: &[String],
+    cancel: Option<&AtomicBool>,
+) -> AppResult<Value> {
     let mut errors = vec![];
     for url in urls {
+        check_cancelled(cancel)?;
         let result = async {
             client
                 .get(url)
@@ -416,6 +548,7 @@ pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Va
                 .await
         }
         .await;
+        check_cancelled(cancel)?;
         match result {
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("{url}：{e}")),
@@ -428,13 +561,21 @@ pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Va
 }
 
 pub async fn fetch_remote_mc_versions(mirror: &str) -> AppResult<Vec<RemoteMcVersion>> {
-    let client = build_client()?;
-    let doc = fetch_json(
-        &client,
+    fetch_mc_versions(&build_client()?, mirror, None).await
+}
+
+async fn fetch_mc_versions(
+    client: &Client,
+    mirror: &str,
+    cancel: Option<&AtomicBool>,
+) -> AppResult<Vec<RemoteMcVersion>> {
+    let doc = fetch_json_cancellable(
+        client,
         &urls_for(
             "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
             mirror,
         ),
+        cancel,
     )
     .await?;
     if !doc["versions"].is_array() {
@@ -500,13 +641,28 @@ fn loader_url(kind: &str, mc: &str) -> String {
     }
 }
 
-pub(crate) fn installer_urls(kind: &str, mc: &str, v: &str, mirror: &str) -> Vec<String> {
+pub(crate) fn official_installer_url(kind: &str, mc: &str, v: &str) -> String {
     if kind == "neoforge" {
-        ordered_urls(format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{v}/neoforge-{v}-installer.jar"),
-            format!("{BMCLAPI_BASE}/neoforge/version/{v}/download/installer.jar"),mirror)
+        format!("https://maven.neoforged.net/releases/net/neoforged/neoforge/{v}/neoforge-{v}-installer.jar")
     } else {
-        ordered_urls(format!("https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{v}/forge-{mc}-{v}-installer.jar"),
-            format!("{BMCLAPI_BASE}/forge/download?mcversion={mc}&version={v}&category=installer&format=jar"),mirror)
+        format!("https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{v}/forge-{mc}-{v}-installer.jar")
+    }
+}
+
+pub(crate) fn installer_urls(kind: &str, mc: &str, v: &str, mirror: &str) -> Vec<String> {
+    let official = official_installer_url(kind, mc, v);
+    if kind == "neoforge" {
+        ordered_urls(
+            official,
+            format!("{BMCLAPI_BASE}/neoforge/version/{v}/download/installer.jar"),
+            mirror,
+        )
+    } else {
+        ordered_urls(
+            official,
+            format!("{BMCLAPI_BASE}/forge/download?mcversion={mc}&version={v}&category=installer&format=jar"),
+            mirror,
+        )
     }
 }
 
@@ -733,8 +889,12 @@ async fn fetch_options(
 // ============================================================
 
 pub fn backup_version_json(json_path: &Path) -> AppResult<()> {
+    create_version_backup(json_path).map(|_| ())
+}
+
+fn create_version_backup(json_path: &Path) -> AppResult<Option<PathBuf>> {
     if !json_path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let parent = json_path
         .parent()
@@ -753,18 +913,23 @@ pub fn backup_version_json(json_path: &Path) -> AppResult<()> {
     } else {
         original
     };
-    let mut out = File::create_new(dest)?;
+    let mut out = File::create_new(&dest)?;
     std::io::copy(&mut File::open(json_path)?, &mut out)?;
     out.sync_all()?;
-    Ok(())
+    Ok(Some(dest))
 }
 
-pub(crate) fn write_version_json(path: &Path, doc: &Value) -> AppResult<()> {
+fn prepare_version_json(path: &Path, doc: &Value) -> AppResult<TempFile> {
     let tmp = TempFile(path.with_file_name(format!("{}.json.tmp", Uuid::new_v4())));
     let mut file = File::create_new(&tmp.0)?;
     serde_json::to_writer_pretty(&mut file, doc)?;
     file.sync_all()?;
     drop(file);
+    Ok(tmp)
+}
+
+pub(crate) fn write_version_json(path: &Path, doc: &Value) -> AppResult<()> {
+    let tmp = prepare_version_json(path, doc)?;
     fs::rename(&tmp.0, path)?;
     Ok(())
 }
@@ -1180,13 +1345,279 @@ pub fn remove_addon_from_version_doc(doc: &mut Value, addon_kind: &str) -> bool 
     before != *doc
 }
 
-pub(crate) fn installer_metadata(path: &Path) -> AppResult<(Value, Value)> {
-    let mut zip = ZipArchive::new(File::open(path)?)?;
-    let ip: Value = match zip.by_name("install_profile.json") {
-        Ok(file) => serde_json::from_reader(file)?,
-        Err(zip::result::ZipError::FileNotFound) => json!({}),
+const TRUSTED_INSTALLER_HOSTS: &[&str] = &[
+    "maven.minecraftforge.net",
+    "files.minecraftforge.net",
+    "maven.neoforged.net",
+    "bmclapi2.bangbang93.com",
+];
+
+const OFFICIAL_MAVEN_CHECKSUM_HOSTS: &[&str] = &[
+    "maven.minecraftforge.net",
+    "maven.neoforged.net",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstallerChecksum {
+    Sha256(String),
+    Sha1(String),
+}
+
+pub(crate) fn parse_maven_checksum(body: &str, expected_hex_len: usize) -> Option<String> {
+    let token = body.split_whitespace().next()?;
+    if token.len() == expected_hex_len && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+async fn read_bounded_checksum_body(resp: reqwest::Response) -> Option<String> {
+    if resp.content_length().is_some_and(|cl| cl > MAX_CHECKSUM_BODY_BYTES as u64) {
+        return None;
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(128);
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.ok()?;
+        if buf.len().saturating_add(chunk.len()) > MAX_CHECKSUM_BODY_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Best-effort fetch of an official Maven sidecar checksum (`.sha256` preferred, then `.sha1`).
+/// Only queries `OFFICIAL_MAVEN_CHECKSUM_HOSTS` (never third-party mirrors) and enforces per-hop HTTPS redirects.
+pub(crate) async fn fetch_official_installer_checksum(
+    client: &Client,
+    official_jar_url: &str,
+) -> Option<InstallerChecksum> {
+    let parsed = validate_installer_url(official_jar_url).ok()?;
+    let host = parsed.host_str().map(str::to_ascii_lowercase).unwrap_or_default();
+    if !OFFICIAL_MAVEN_CHECKSUM_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+
+    for (ext, hex_len, is_sha256) in [(".sha256", 64usize, true), (".sha1", 40usize, false)] {
+        let sidecar_url = format!("{official_jar_url}{ext}");
+        let resp = match client
+            .get(&sidecar_url)
+            .timeout(INSTALLER_CHECKSUM_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!(
+                    "[CraftShelf] 获取官方 Maven 校验文件失败 ({sidecar_url}): {err}；将继续执行 ZIP 结构与版本匹配校验"
+                );
+                return None;
+            }
+        };
+        if validate_installer_final_url(resp.url()).is_err() {
+            eprintln!(
+                "[CraftShelf] 官方 Maven 校验文件重定向不安全 ({sidecar_url})；已忽略 sidecar 并保留 ZIP 结构与版本匹配校验"
+            );
+            return None;
+        }
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Some(body) = read_bounded_checksum_body(resp).await {
+            if let Some(hex) = parse_maven_checksum(&body, hex_len) {
+                return Some(if is_sha256 {
+                    InstallerChecksum::Sha256(hex)
+                } else {
+                    InstallerChecksum::Sha1(hex)
+                });
+            }
+        }
+    }
+
+    eprintln!(
+        "[CraftShelf] 未找到官方 Maven 校验文件 ({official_jar_url}.sha256/.sha1)；将继续执行 ZIP 结构与版本匹配校验"
+    );
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent)>(
+    kind: &str,
+    mc: &str,
+    version: &str,
+    mirror: &str,
+    dest: &Path,
+    task: &str,
+    label: &str,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: &F,
+) -> AppResult<()> {
+    check_cancelled(cancel_flag)?;
+    let installer_client = build_installer_client()?;
+    let official_url = official_installer_url(kind, mc, version);
+    let mut meta = json!({
+        "installer": true,
+        "expectedLoaderKind": kind,
+        "expectedMcVersion": mc,
+        "expectedLoaderVersion": version,
+    });
+    if let Some(checksum) = fetch_official_installer_checksum(&installer_client, &official_url).await {
+        match checksum {
+            InstallerChecksum::Sha256(h) => meta["sha256"] = json!(h),
+            InstallerChecksum::Sha1(h) => meta["sha1"] = json!(h),
+        }
+    }
+    download_cancellable(
+        &installer_client,
+        &installer_urls(kind, mc, version, mirror),
+        dest,
+        &meta,
+        task,
+        label,
+        cancel_flag,
+        on_progress,
+    )
+    .await
+}
+
+/// Validate that a Forge / NeoForge installer download URL uses HTTPS and targets an official allowlisted host.
+pub(crate) fn validate_installer_url(raw: &str) -> AppResult<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return Err(AppError::InvalidInput("安装器下载地址包含非法字符".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| AppError::InvalidInput(format!("安装器下载地址无效: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput(
+            "安装器下载地址必须使用 https:// 协议".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "安装器下载地址不允许包含凭据信息".into(),
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err(AppError::InvalidInput(
+            "安装器下载地址不允许使用非标准端口".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !TRUSTED_INSTALLER_HOSTS.contains(&host.as_str()) {
+        return Err(AppError::InvalidInput(format!(
+            "安装器来源域名不在受信任白名单内: {host}"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Validate that a post-redirect installer response URL did not downgrade from HTTPS or attach credentials.
+/// Redirect hosts are intentionally not restricted to the initial allowlist because BMCLAPI 302-redirects
+/// to community OpenBMCLAPI edge nodes; payload integrity is enforced by `validate_downloaded_installer`.
+pub(crate) fn validate_installer_final_url(final_url: &reqwest::Url) -> AppResult<()> {
+    if final_url.scheme() != "https" {
+        return Err(AppError::InvalidInput(format!(
+            "安装器下载重定向被降级为非 HTTPS 协议，已拒绝: {}",
+            final_url.scheme()
+        )));
+    }
+    if !final_url.username().is_empty() || final_url.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "安装器下载重定向目标不允许包含凭据信息".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_installer_zip_entry(raw_name: &str) -> AppResult<()> {
+    if raw_name.is_empty() || raw_name.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(AppError::InvalidInput(format!(
+            "安装包包含非法条目名: {raw_name}"
+        )));
+    }
+    if raw_name.contains('\\') || raw_name.starts_with('/') {
+        return Err(AppError::InvalidInput(format!(
+            "安装包包含不安全的绝对路径条目: {raw_name}"
+        )));
+    }
+    for comp in Path::new(raw_name).components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(AppError::InvalidInput(format!(
+                    "安装包检测到路径穿越条目: {raw_name}"
+                )));
+            }
+            std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_java_class_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    name.split('.').all(|segment| {
+        let mut bytes = segment.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$')) {
+            return false;
+        }
+        bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+    })
+}
+
+fn read_zip_json_bounded(
+    zip: &mut ZipArchive<File>,
+    name: &str,
+    max_bytes: u64,
+    not_found_msg: Option<&str>,
+) -> AppResult<Value> {
+    let file = match zip.by_name(name) {
+        Ok(f) => f,
+        Err(zip::result::ZipError::FileNotFound) => {
+            if let Some(msg) = not_found_msg {
+                return Err(AppError::InvalidInput(msg.into()));
+            }
+            return Err(zip::result::ZipError::FileNotFound.into());
+        }
         Err(e) => return Err(e.into()),
     };
+    if file.size() > max_bytes {
+        return Err(AppError::InvalidInput(format!(
+            "加载器安装包元数据文件 {name} 大小超出安全上限"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(AppError::InvalidInput(format!(
+            "加载器安装包元数据文件 {name} 解压体积超出安全上限"
+        )));
+    }
+    serde_json::from_slice(&buf).map_err(Into::into)
+}
+
+fn installer_metadata_from_zip(zip: &mut ZipArchive<File>) -> AppResult<(Value, Value)> {
+    let ip = read_zip_json_bounded(
+        zip,
+        "install_profile.json",
+        MAX_INSTALLER_JSON_BYTES,
+        Some("加载器安装包缺少必需的 install_profile.json"),
+    )?;
+    if !ip.is_object() {
+        return Err(AppError::InvalidInput("无效的 install_profile.json 结构".into()));
+    }
     let version: Value = if let Some(legacy) = ip.get("versionInfo") {
         legacy.clone()
     } else {
@@ -1194,12 +1625,240 @@ pub(crate) fn installer_metadata(path: &Path) -> AppResult<(Value, Value)> {
             .as_str()
             .unwrap_or("version.json")
             .trim_start_matches('/');
-        serde_json::from_reader(zip.by_name(file)?)?
+        validate_installer_zip_entry(file)?;
+        read_zip_json_bounded(zip, file, MAX_INSTALLER_JSON_BYTES, None)?
     };
-    if !version.is_object() || !ip.is_object() {
-        return Err(AppError::InvalidInput("无效的加载器安装包".into()));
+    if !version.is_object() {
+        return Err(AppError::InvalidInput("无效的加载器安装包版本清单".into()));
+    }
+    if let Some(mc) = version.get("mainClass") {
+        if !mc.as_str().is_some_and(is_valid_java_class_name) {
+            return Err(AppError::InvalidInput("加载器安装包 mainClass 无效".into()));
+        }
     }
     Ok((ip, version))
+}
+
+/// Strictly validate a downloaded Forge / NeoForge installer archive:
+/// - Verifies ZIP magic header, entry count, per-entry and total uncompressed size limits,
+///   and rejects path-traversal entries.
+/// - Requires `install_profile.json`, version manifest (`versionInfo` or `version.json`),
+///   valid `mainClass`, non-empty `libraries`, and installer-specific metadata (`processors`
+///   or legacy `versionInfo` with a non-empty existing `install.filePath`).
+pub(crate) fn validate_downloaded_installer(path: &Path) -> AppResult<(Value, Value)> {
+    let mut magic = [0u8; 4];
+    let magic_ok = File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"PK\x03\x04";
+    if !magic_ok {
+        return Err(AppError::InvalidInput("加载器安装包不是有效的 ZIP/JAR 文件".into()));
+    }
+
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    if zip.is_empty() {
+        return Err(AppError::InvalidInput("加载器安装包为空归档".into()));
+    }
+    if zip.len() > MAX_INSTALLER_ZIP_ENTRIES {
+        return Err(AppError::InvalidInput(format!(
+            "加载器安装包条目数量超出安全上限 ({MAX_INSTALLER_ZIP_ENTRIES})"
+        )));
+    }
+    let mut file_entry_names = std::collections::HashSet::with_capacity(zip.len());
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i)?;
+        let name = entry.name()?;
+        validate_installer_zip_entry(name.as_ref())?;
+        let entry_size = entry.size();
+        if entry_size > MAX_INSTALLER_ENTRY_BYTES {
+            return Err(AppError::InvalidInput(format!(
+                "加载器安装包条目 {name} 解压大小超出安全上限"
+            )));
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(entry_size)
+            .ok_or_else(|| AppError::InvalidInput("加载器安装包总解压大小溢出".into()))?;
+        if total_uncompressed > MAX_INSTALLER_TOTAL_BYTES {
+            return Err(AppError::InvalidInput(
+                "加载器安装包总解压大小超出安全上限".into(),
+            ));
+        }
+        if !entry.is_dir() && !name.ends_with('/') {
+            file_entry_names.insert(name.to_string());
+        }
+    }
+
+    let (ip, version) = installer_metadata_from_zip(&mut zip)?;
+    if !version
+        .get("mainClass")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_java_class_name)
+    {
+        return Err(AppError::InvalidInput(
+            "加载器安装包缺少有效的 mainClass 启动入口".into(),
+        ));
+    }
+    if !version
+        .get("libraries")
+        .and_then(Value::as_array)
+        .is_some_and(|libs| !libs.is_empty())
+    {
+        return Err(AppError::InvalidInput(
+            "加载器安装包缺少有效的 libraries 清单".into(),
+        ));
+    }
+
+    let is_modern = ip.get("processors").is_some_and(Value::is_array);
+    let is_legacy = ip.get("versionInfo").is_some_and(Value::is_object);
+    if !is_modern && !is_legacy {
+        return Err(AppError::InvalidInput(
+            "加载器安装包缺少 processors 或 legacy versionInfo 结构".into(),
+        ));
+    }
+    if is_legacy {
+        let coord = ip
+            .get("install")
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if maven_name_to_rel_path(coord).is_none() {
+            return Err(AppError::InvalidInput(
+                "legacy 加载器安装包缺少合法的 install.path".into(),
+            ));
+        }
+        let file_path = ip
+            .get("install")
+            .and_then(|v| v.get("filePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::InvalidInput("legacy 加载器安装包缺少非空的 install.filePath".into())
+            })?;
+        validate_installer_zip_entry(file_path)?;
+        if file_path.ends_with('/') || !file_entry_names.contains(file_path) {
+            return Err(AppError::InvalidInput(format!(
+                "加载器安装包缺少 install.filePath 指向的文件: {file_path}"
+            )));
+        }
+    } else if let Some(file_path) = ip
+        .get("install")
+        .and_then(|v| v.get("filePath"))
+        .and_then(Value::as_str)
+    {
+        let file_path = file_path.trim();
+        if file_path.is_empty() {
+            return Err(AppError::InvalidInput(
+                "加载器安装包 install.filePath 不能为空".into(),
+            ));
+        }
+        validate_installer_zip_entry(file_path)?;
+        if file_path.ends_with('/') || !file_entry_names.contains(file_path) {
+            return Err(AppError::InvalidInput(format!(
+                "加载器安装包缺少 install.filePath 指向的文件: {file_path}"
+            )));
+        }
+    }
+
+    Ok((ip, version))
+}
+
+/// Validate that a parsed Forge/NeoForge installer matches the expected loader kind,
+/// Minecraft version, and (when specified) exact loader version.
+pub(crate) fn validate_installer_matches_target(
+    ip: &Value,
+    profile: &Value,
+    expected_kind: &str,
+    expected_mc: &str,
+    expected_version: Option<&str>,
+) -> AppResult<String> {
+    if !matches!(expected_kind, "forge" | "neoforge") {
+        return Err(AppError::InvalidInput(format!(
+            "不支持的加载器类型: {expected_kind}"
+        )));
+    }
+    let coords = [ip["install"]["path"].as_str(), ip["path"].as_str()];
+    let mut declared_mcs: Vec<&str> = [
+        ip["minecraft"].as_str(),
+        ip["install"]["minecraft"].as_str(),
+        profile["inheritsFrom"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect();
+    if expected_kind == "forge" {
+        for coord in coords.into_iter().flatten() {
+            if let Some(ver_part) = coord.strip_prefix("net.minecraftforge:forge:") {
+                let ver_core = ver_part.split([':', '@']).next().unwrap_or("");
+                if let Some((mc_part, _)) = ver_core.split_once('-') {
+                    let mc_part = mc_part.trim();
+                    if !mc_part.is_empty() {
+                        declared_mcs.push(mc_part);
+                    }
+                }
+            }
+        }
+    }
+    if declared_mcs.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "安装包未声明目标 Minecraft 版本，无法校验是否匹配 {expected_mc}"
+        )));
+    }
+    if declared_mcs.iter().any(|&v| v != expected_mc) {
+        return Err(AppError::InvalidInput(format!(
+            "安装包目标 Minecraft 版本与请求版本 ({expected_mc}) 不匹配"
+        )));
+    }
+
+    let ids = [
+        profile["id"].as_str(),
+        ip["version"].as_str(),
+        ip["install"]["version"].as_str(),
+    ];
+    let mut lib_names = profile["libraries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str());
+    let cross_loader = if expected_kind == "forge" {
+        coords
+            .into_iter()
+            .flatten()
+            .any(|c| c.starts_with("net.neoforged:"))
+            || lib_names.any(|n| n.starts_with("net.neoforged:neoforge:"))
+            || ids
+                .into_iter()
+                .flatten()
+                .any(|id| id.to_ascii_lowercase().contains("neoforge"))
+    } else {
+        coords
+            .into_iter()
+            .flatten()
+            .any(|c| c.starts_with("net.minecraftforge:"))
+            || lib_names.any(|n| n.starts_with("net.minecraftforge:forge:"))
+            || ids.into_iter().flatten().any(|id| {
+                let lower = id.to_ascii_lowercase();
+                lower.contains("forge") && !lower.contains("neoforge")
+            })
+    };
+    if cross_loader {
+        return Err(AppError::InvalidInput(format!(
+            "安装包加载器类型与请求的 {expected_kind} 不匹配"
+        )));
+    }
+
+    let resolved = loader_version(ip, profile, expected_kind, expected_mc)?;
+    if let Some(req_ver) = expected_version.map(str::trim).filter(|s| !s.is_empty()) {
+        if resolved != req_ver {
+            return Err(AppError::InvalidInput(format!(
+                "安装包解析出的 {expected_kind} 版本 ({resolved}) 与请求版本 ({req_ver}) 不匹配"
+            )));
+        }
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn loader_version(
@@ -1306,7 +1965,13 @@ pub(crate) fn bundled_artifacts(
     ip: &Value,
 ) -> AppResult<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
-    if let Some(file) = ip["install"]["filePath"].as_str() {
+    if let Some(raw_file) = ip["install"]["filePath"].as_str() {
+        let file = raw_file.trim();
+        if file.is_empty() || file.ends_with('/') {
+            return Err(AppError::InvalidInput(
+                "加载器安装包 install.filePath 无效".into(),
+            ));
+        }
         let coord = ip["install"]["path"].as_str().unwrap_or("");
         let (rel, _) = maven_name_to_rel_path(coord)
             .ok_or_else(|| AppError::InvalidInput("缺少合法的 Forge install.path".into()))?;
@@ -1325,30 +1990,20 @@ pub(crate) fn bundled_artifacts(
     Ok(files)
 }
 
-fn extract_forge_installer_into_version(
+fn extract_forge_installer_into_version_with_expected(
     path: &Path,
     root: &Path,
     doc: &mut Value,
     mc: &str,
     kind: &str,
+    expected_version: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> AppResult<String> {
-    let (ip, profile) = installer_metadata(path)?;
-    if [
-        ip["minecraft"].as_str(),
-        ip["install"]["minecraft"].as_str(),
-        profile["inheritsFrom"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|v| v != mc)
-    {
-        return Err(AppError::InvalidInput(
-            "安装包与当前 Minecraft 版本不匹配".into(),
-        ));
-    }
+    check_cancelled(cancel)?;
+    let (ip, profile) = validate_downloaded_installer(path)?;
+    let version = validate_installer_matches_target(&ip, &profile, kind, mc, expected_version)?;
     super::game_launcher::validate_metadata_paths(root, &profile)?;
     super::game_launcher::validate_metadata_paths(root, &ip)?;
-    let version = loader_version(&ip, &profile, kind, mc)?;
     let mut zip = ZipArchive::new(File::open(path)?)?;
     let libs = safe_join_under(root, "libraries")?;
     let files = bundled_artifacts(&zip, &libs, &ip)?;
@@ -1356,13 +2011,32 @@ fn extract_forge_installer_into_version(
     for rel in &outputs {
         safe_join_under(&libs, rel)?;
     }
+    let mut total_extracted: u64 = 0;
     for (entry, dest) in files {
-        let mut source = zip.by_name(&entry)?;
+        check_cancelled(cancel)?;
+        let source = zip.by_name(&entry)?;
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
         }
         let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
-        std::io::copy(&mut source, &mut File::create_new(&tmp.0)?)?;
+        let copied = std::io::copy(
+            &mut source.take(MAX_INSTALLER_ENTRY_BYTES + 1),
+            &mut File::create_new(&tmp.0)?,
+        )?;
+        if copied > MAX_INSTALLER_ENTRY_BYTES {
+            return Err(AppError::InvalidInput(format!(
+                "加载器安装包条目 {entry} 实际解压大小超出安全上限"
+            )));
+        }
+        total_extracted = total_extracted
+            .checked_add(copied)
+            .ok_or_else(|| AppError::InvalidInput("加载器安装包解压总大小溢出".into()))?;
+        if total_extracted > MAX_INSTALLER_TOTAL_BYTES {
+            return Err(AppError::InvalidInput(
+                "加载器安装包实际解压总大小超出安全上限".into(),
+            ));
+        }
+        check_cancelled(cancel)?;
         fs::rename(&tmp.0, &dest)?;
     }
     merge_loader_profile_into_version(doc, mc, kind, &version, &profile);
@@ -1374,6 +2048,17 @@ fn extract_forge_installer_into_version(
         p["processors"] = json!(ip["processors"].as_array().is_some_and(|a| !a.is_empty()));
     }
     Ok(version)
+}
+
+#[cfg(test)]
+fn extract_forge_installer_into_version(
+    path: &Path,
+    root: &Path,
+    doc: &mut Value,
+    mc: &str,
+    kind: &str,
+) -> AppResult<String> {
+    extract_forge_installer_into_version_with_expected(path, root, doc, mc, kind, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1389,6 +2074,7 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     cancel_flag: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<(String, Option<TempFile>)> {
+    check_cancelled(cancel_flag)?;
     validate_version_id(mc)?;
     if local.is_none() {
         validate_version_id(version)?;
@@ -1396,7 +2082,7 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     match kind {
         "fabric" | "quilt" if local.is_none() => {
             let url = format!("{}/{version}/profile/json", loader_url(kind, mc));
-            let profile = fetch_json(client, &urls_for(&url, mirror)).await?;
+            let profile = fetch_json_cancellable(client, &urls_for(&url, mirror), cancel_flag).await?;
             if !profile["mainClass"].is_string() {
                 return Err(AppError::Other(format!("{kind} 配置无效")));
             }
@@ -1406,6 +2092,11 @@ async fn add_loader<F: Fn(ProgressEvent)>(
         }
         "forge" | "neoforge" => {
             let mut downloaded_tmp: Option<TempFile> = None;
+            let expected_ver = if local.is_none() {
+                Some(version)
+            } else {
+                None
+            };
             let path_buf: PathBuf = if let Some(path) = local {
                 path.to_path_buf()
             } else {
@@ -1413,11 +2104,12 @@ async fn add_loader<F: Fn(ProgressEvent)>(
                     root,
                     &format!("{}.installer.jar", Uuid::new_v4()),
                 )?);
-                download_cancellable(
-                    client,
-                    &installer_urls(kind, mc, version, mirror),
+                download_verified_installer(
+                    kind,
+                    mc,
+                    version,
+                    mirror,
                     &tmp.0,
-                    &json!({"installer":true}),
                     "install-version",
                     &format!("正在下载 {kind} {version} 安装包"),
                     cancel_flag,
@@ -1428,7 +2120,15 @@ async fn add_loader<F: Fn(ProgressEvent)>(
                 downloaded_tmp = Some(tmp);
                 p
             };
-            let ver = extract_forge_installer_into_version(&path_buf, root, doc, mc, kind)?;
+            let ver = extract_forge_installer_into_version_with_expected(
+                &path_buf,
+                root,
+                doc,
+                mc,
+                kind,
+                expected_ver,
+                cancel_flag,
+            )?;
             Ok((ver, downloaded_tmp))
         }
         _ => Err(AppError::InvalidInput(format!("不支持此安装方式：{kind}"))),
@@ -1461,13 +2161,8 @@ where
 {
     let start = Instant::now();
     let on_progress = Arc::new(on_progress);
-    let check_cancelled = || -> AppResult<()> {
-        if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
-        Ok(())
-    };
-    check_cancelled()?;
+    let check_cancel = || check_cancelled(cancel_flag.as_deref());
+    check_cancel()?;
 
     let vname = req.version_name.trim();
     validate_version_id(&req.mc_version)?;
@@ -1506,15 +2201,19 @@ where
         format!("正在获取 Minecraft {} 元数据...", req.mc_version),
     ));
 
-    let all_mc = fetch_remote_mc_versions(mirror).await?;
-    check_cancelled()?;
+    let all_mc = fetch_mc_versions(&client, mirror, cancel_flag.as_deref()).await?;
+    check_cancel()?;
     let mc_entry = all_mc
         .into_iter()
         .find(|v| v.id == req.mc_version)
         .ok_or_else(|| AppError::NotFound(format!("未找到 Minecraft 版本 {}", req.mc_version)))?;
 
-    let mut ver_doc = fetch_json(&client, &urls_for(&mc_entry.url, mirror)).await?;
-    check_cancelled()?;
+    let mut ver_doc = fetch_json_cancellable(
+        &client,
+        &urls_for(&mc_entry.url, mirror),
+        cancel_flag.as_deref(),
+    )
+    .await?;
     if !ver_doc.is_object() {
         return Err(AppError::Other("无效的版本配置".into()));
     }
@@ -1542,7 +2241,7 @@ where
         },
     )
     .await?;
-    check_cancelled()?;
+    check_cancel()?;
 
     // 3. Loader integration + optional Forge/NeoForge processor patching (30..=90%)
     if !kind.is_empty() && kind != "none" {
@@ -1570,7 +2269,7 @@ where
             },
         )
         .await?;
-        check_cancelled()?;
+        check_cancel()?;
         on_progress(ProgressEvent::new(
             "install-version",
             45,
@@ -1609,7 +2308,9 @@ where
                             );
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| check_cancel().err().unwrap_or(err))?;
+                    check_cancel()?;
                     if super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
                         .is_some()
                     {
@@ -1626,11 +2327,12 @@ where
         drop(installer_tmp);
     }
 
-    check_cancelled()?;
+    check_cancel()?;
     let mods_dir = safe_join_under(if req.isolated { ver_dir } else { &root }, "mods")?;
     fs::create_dir_all(&mods_dir)?;
     let mut pending = None;
     if let Some(ver) = optifine {
+        check_cancel()?;
         let prog_of = on_progress.clone();
         pending = install_optifine(
             &client,
@@ -1642,6 +2344,7 @@ where
             ver,
             None,
             matches!(kind.as_str(), "forge" | "neoforge"),
+            cancel_flag.as_deref(),
             &move |evt| {
                 let scaled = 90 + ((evt.current.saturating_mul(6)) / evt.total.max(1)).min(6);
                 prog_of(ProgressEvent::new("install-version", scaled, 100, evt.label));
@@ -1657,6 +2360,7 @@ where
         100,
         format!("正在写入版本 {vname} 配置..."),
     ));
+    check_cancel()?;
     write_version_json(
         &safe_join_under(ver_dir, &format!("{vname}.json"))?,
         &ver_doc,
@@ -1664,7 +2368,7 @@ where
     if target.exists() {
         return Err(AppError::InvalidInput(format!("版本 {vname} 已存在")));
     }
-    fs::rename(ver_dir, &target)?;
+    stage.commit(&target, cancel_flag.as_deref())?;
     if let Some(mut guard) = pending {
         guard.commit();
     }
@@ -1775,6 +2479,7 @@ impl Drop for PendingMod {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_optifine<F: Fn(ProgressEvent)>(
     client: &Client,
     root: &Path,
@@ -1785,8 +2490,10 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     ver: &str,
     local: Option<&Path>,
     as_mod: bool,
+    cancel: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<Option<PendingMod>> {
+    check_cancelled(cancel)?;
     validate_version_id(mc)?;
     let (kind, patch) = split_optifine_version(ver)?;
     let version = format!("{kind}_{patch}");
@@ -1821,20 +2528,23 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     if let Some(path) = local {
         std::io::copy(&mut File::open(path)?, &mut File::create_new(&tmp.0)?)?;
     } else {
-        download(
+        download_cancellable(
             client,
             &[format!("{BMCLAPI_BASE}/optifine/{mc}/{kind}/{patch}")],
             &tmp.0,
             &Value::Null,
             "install-version",
             "正在下载 OptiFine",
+            cancel,
             on_progress,
         )
         .await?;
     }
+    check_cancelled(cancel)?;
     ZipArchive::new(File::open(&tmp.0)?)?;
     if as_mod {
         let hash = file_sha1(&tmp.0)?;
+        check_cancelled(cancel)?;
         // create_new prevents concurrent installs from claiming another version's shared file.
         let mut out = File::create_new(&dest)?;
         let pending = PendingMod(Some(dest));
@@ -1849,6 +2559,7 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
         }
         Ok(Some(pending))
     } else {
+        check_cancelled(cancel)?;
         fs::rename(&tmp.0, dest)?;
         patch_version_doc_optifine(doc, mc, &version);
         Ok(None)
@@ -1860,6 +2571,16 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
     mirror: &str,
     on_progress: F,
 ) -> AppResult<AddonOpResult> {
+    attach_addon_cancellable(req, mirror, None, on_progress).await
+}
+
+pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
+    req: &AttachAddonRequest,
+    mirror: &str,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> AppResult<AddonOpResult> {
+    check_cancelled(cancel)?;
     let root = PathBuf::from(req.root_path.trim());
     let dir = version_dir(&root, &req.version_id)?;
     let path = safe_join_under(&dir, &format!("{}.json", req.version_id))?;
@@ -1923,6 +2644,7 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
             version,
             local,
             as_mod,
+            cancel,
             &on_progress,
         )
         .await?;
@@ -1944,14 +2666,28 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
             ver.unwrap_or(""),
             local,
             mirror,
-            None,
+            cancel,
             &on_progress,
         )
         .await?
         .0
     };
-    backup_version_json(&path)?;
-    write_version_json(&path, &doc)?;
+    check_cancelled(cancel)?;
+    // Keep the original in place until the atomic rename. Only this attempt's
+    // backup can be discarded on cancellation, never a previous .orig.json.
+    let tmp = prepare_version_json(&path, &doc)?;
+    let backup = create_version_backup(&path)?;
+    on_progress(
+        ProgressEvent::new("attach-addon", 99, 100, format!("正在写入 {kind} 配置..."))
+            .with_stage("commit"),
+    );
+    if let Err(err) = check_cancelled(cancel) {
+        if let Some(backup) = backup {
+            fs::remove_file(backup)?;
+        }
+        return Err(err);
+    }
+    fs::rename(&tmp.0, &path)?;
     if let Some(mut guard) = pending {
         guard.commit();
     }
@@ -2029,6 +2765,68 @@ mod installer_regressions {
     use super::*;
 
     #[test]
+    fn cancelled_metadata_fetch_skips_all_mirrors() -> AppResult<()> {
+        let cancel = AtomicBool::new(true);
+        let client = build_client()?;
+        let result = tauri::async_runtime::block_on(fetch_json_cancellable(
+            &client,
+            &["invalid-url".into()],
+            Some(&cancel),
+        ));
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_version_commit_discards_staged_files() -> AppResult<()> {
+        let versions = tempfile::tempdir()?;
+        let stage = StagingDir::create(versions.path())?;
+        let target = versions.path().join("v");
+        fs::write(stage.0.join("v.jar"), b"client")?;
+        fs::write(stage.0.join("v.json"), b"{}")?;
+        let result = stage.commit(&target, Some(&AtomicBool::new(true)));
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        assert_eq!(fs::read_dir(versions.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_addon_preserves_current_json_and_existing_backup() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("versions/v");
+        fs::create_dir_all(&dir)?;
+        let original = br#"{ "id": "1.20.1", "mainClass": "net.minecraft.client.main.Main" }"#;
+        fs::write(dir.join("v.json"), original)?;
+        fs::write(dir.join("v.orig.json"), b"older")?;
+        let jar = root.path().join("OptiFine_test.jar");
+        build_test_zip(&jar, &[("test", b"data")])?;
+        let req = AttachAddonRequest {
+            root_path: root.path().to_string_lossy().into_owned(),
+            version_id: "v".into(),
+            addon_kind: "optifine".into(),
+            addon_version: Some("HD_U_I5".into()),
+            install_mode: Some("mod_jar".into()),
+            local_installer_path: Some(jar.to_string_lossy().into_owned()),
+        };
+        let cancel = AtomicBool::new(false);
+        let result = tauri::async_runtime::block_on(attach_addon_cancellable(
+            &req, "official", Some(&cancel), |event| {
+                if event.stage.as_deref() == Some("commit") {
+                    assert!(root.path().join("mods/OptiFine_test.jar").is_file());
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        ));
+        assert!(matches!(result, Err(AppError::Cancelled(_))), "{result:?}");
+        assert_eq!(fs::read(dir.join("v.json"))?, original);
+        assert_eq!(fs::read(dir.join("v.orig.json"))?, b"older");
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        assert_eq!(fs::read_dir(root.path().join("mods"))?.count(), 0);
+        assert!(jar.exists());
+        Ok(())
+    }
+
+    #[test]
     fn upgrade_preserves_option_value_pairs() {
         let mut doc = json!({"arguments":{"game":["--username","Alex"],"jvm":["-Xss1M"]}});
         for version in ["1", "2", "2"] {
@@ -2090,7 +2888,7 @@ mod installer_regressions {
         zip.start_file("install_profile.json", options)?;
         serde_json::to_writer(
             &mut zip,
-            &json!({"install":{"path":coord,"filePath":"universal.jar"},"versionInfo":{"libraries":[{"name":coord}]}}),
+            &json!({"install":{"path":coord,"filePath":"universal.jar"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":coord}]}}),
         )?;
         zip.start_file("universal.jar", options)?;
         zip.write_all(b"legacy")?;
@@ -2166,6 +2964,523 @@ mod installer_regressions {
                 "HD_U/I6",
             ]
         );
+        Ok(())
+    }
+
+    fn build_test_zip(path: &Path, entries: &[(&str, &[u8])]) -> AppResult<()> {
+        let mut zip = zip::ZipWriter::new(File::create(path)?);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            zip.start_file(*name, options)?;
+            zip.write_all(data)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn installer_url_whitelist_enforcement() {
+        assert!(validate_installer_url(
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.72/neoforge-21.1.72-installer.jar"
+        )
+        .is_ok());
+        assert!(validate_installer_url(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.3.0/forge-1.20.1-47.3.0-installer.jar"
+        )
+        .is_ok());
+        assert!(validate_installer_url(
+            "https://bmclapi2.bangbang93.com/neoforge/version/21.1.72/download/installer.jar"
+        )
+        .is_ok());
+        assert!(validate_installer_url(
+            "https://files.minecraftforge.net/maven/net/minecraftforge/forge/test.jar"
+        )
+        .is_ok());
+
+        // Reject HTTP, untrusted domains, credentials, custom ports, and backslashes
+        assert!(validate_installer_url("http://maven.neoforged.net/installer.jar").is_err());
+        assert!(validate_installer_url("https://evil.example.com/installer.jar").is_err());
+        assert!(validate_installer_url("https://user:pass@maven.neoforged.net/a.jar").is_err());
+        assert!(validate_installer_url("https://maven.neoforged.net:8443/a.jar").is_err());
+        assert!(validate_installer_url("https://maven.neoforged.net/a\\b.jar").is_err());
+
+        // Post-redirect final URLs allow HTTPS OpenBMCLAPI edge nodes, reject HTTP downgrade & credentials
+        let edge_https = reqwest::Url::parse("https://edge-01.openbmclapi.example/file.jar").unwrap();
+        let edge_http = reqwest::Url::parse("http://edge-01.openbmclapi.example/file.jar").unwrap();
+        let edge_creds = reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/file.jar").unwrap();
+        assert!(validate_installer_final_url(&edge_https).is_ok());
+        assert!(validate_installer_final_url(&edge_http).is_err());
+        assert!(validate_installer_final_url(&edge_creds).is_err());
+    }
+
+    #[test]
+    fn downloaded_installer_zip_and_manifest_validation() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Valid modern NeoForge installer
+        let modern = dir.path().join("modern.jar");
+        build_test_zip(
+            &modern,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"spec":1,"processors":[],"json":"/version.json"}"#,
+                ),
+                (
+                    "version.json",
+                    br#"{"id":"neoforge-21.1.72","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#,
+                ),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&modern).is_ok());
+        assert!(verified(&modern, &json!({"installer": true}))?);
+        assert!(verified_cached(&modern, &json!({"installer": true}))?);
+
+        // 2. Valid legacy Forge installer
+        let legacy = dir.path().join("legacy.jar");
+        build_test_zip(
+            &legacy,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"install":{"path":"net.minecraftforge:forge:1.12.2-14.23.5.2860","filePath":"universal.jar"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2860"}]}}"#,
+                ),
+                ("universal.jar", b"jar-bytes"),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&legacy).is_ok());
+
+        // 3. Non-ZIP file rejected
+        let not_zip = dir.path().join("not_zip.jar");
+        fs::write(&not_zip, b"not a zip archive")?;
+        assert!(validate_downloaded_installer(&not_zip).is_err());
+
+        // 4. Missing install_profile.json rejected
+        let no_ip = dir.path().join("no_ip.jar");
+        build_test_zip(
+            &no_ip,
+            &[(
+                "version.json",
+                br#"{"mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"a:b:1"}]}"#,
+            )],
+        )?;
+        assert!(validate_downloaded_installer(&no_ip).is_err());
+
+        // 5. Missing mainClass rejected
+        let no_main = dir.path().join("no_main.jar");
+        build_test_zip(
+            &no_main,
+            &[
+                ("install_profile.json", br#"{"processors":[]}"#),
+                ("version.json", br#"{"libraries":[{"name":"a:b:1"}]}"#),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&no_main).is_err());
+
+        // 6. Invalid mainClass rejected (spaces, leading/trailing whitespace, digit-leading segment)
+        for bad_mc in [
+            br#"{"mainClass":"bad class name","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+            br#"{"mainClass":" net.minecraft.client.main.Main\n","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+            br#"{"mainClass":"123.Invalid","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+        ] {
+            let bad_main = dir.path().join("bad_main.jar");
+            build_test_zip(
+                &bad_main,
+                &[
+                    ("install_profile.json", br#"{"processors":[]}"#),
+                    ("version.json", bad_mc),
+                ],
+            )?;
+            assert!(validate_downloaded_installer(&bad_main).is_err());
+        }
+
+        // 7. Zip-slip entry rejected
+        let slip = dir.path().join("slip.jar");
+        build_test_zip(
+            &slip,
+            &[
+                ("install_profile.json", br#"{"processors":[]}"#),
+                (
+                    "version.json",
+                    br#"{"mainClass":"net.minecraft.client.main.Main","libraries":[{"name":"a:b:1"}]}"#,
+                ),
+                ("../evil.jar", b"evil"),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&slip).is_err());
+
+        // 8. Missing referenced install.filePath rejected
+        let missing_fp = dir.path().join("missing_fp.jar");
+        build_test_zip(
+            &missing_fp,
+            &[(
+                "install_profile.json",
+                br#"{"install":{"filePath":"universal.jar"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"a:b:1"}]}}"#,
+            )],
+        )?;
+        assert!(validate_downloaded_installer(&missing_fp).is_err());
+
+        // 9. Unsafe ip["json"] path rejected
+        let bad_json_path = dir.path().join("bad_json_path.jar");
+        build_test_zip(
+            &bad_json_path,
+            &[
+                ("install_profile.json", br#"{"processors":[],"json":"../evil.json"}"#),
+                ("version.json", br#"{"mainClass":"a.B","libraries":[{"name":"a:b:1"}]}"#),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&bad_json_path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cached_strict_hash_mode() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lib.jar");
+        fs::write(&path, b"abc")?;
+        let valid_meta = json!({"size": 3, "sha1": "a9993e364706816aba3e25717850c26c9cd0d89d"});
+        let strict_meta = json!({
+            "size": 3,
+            "sha1": "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "strictHash": true
+        });
+
+        // Valid content passes both fast and strict modes
+        assert!(verified_cached_with_options(&path, &valid_meta, false)?);
+        assert!(verified_cached_with_options(&path, &valid_meta, true)?);
+        assert!(verified_cached(&path, &strict_meta)?);
+
+        // Same length, corrupted bytes: fast check accepts, strict check rejects
+        fs::write(&path, b"xyz")?;
+        assert!(verified_cached_with_options(&path, &valid_meta, false)?);
+        assert!(verified_cached(&path, &valid_meta)?);
+        assert!(!verified_cached_with_options(&path, &valid_meta, true)?);
+        assert!(!verified_cached(&path, &strict_meta)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn installer_redirect_policy_enforces_https_creds_and_hop_limit() -> AppResult<()> {
+        let https_url = reqwest::Url::parse("https://edge-01.openbmclapi.example/installer.jar").unwrap();
+        let http_url = reqwest::Url::parse("http://edge-01.openbmclapi.example/installer.jar").unwrap();
+        let ftp_url = reqwest::Url::parse("ftp://edge-01.openbmclapi.example/installer.jar").unwrap();
+        let creds_url = reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/installer.jar").unwrap();
+
+        // Up to MAX_INSTALLER_REDIRECTS HTTPS hops are allowed
+        for hop in 1..=MAX_INSTALLER_REDIRECTS {
+            assert!(installer_redirect_action(&https_url, hop).is_ok());
+        }
+        // Exceeding MAX_INSTALLER_REDIRECTS is rejected
+        assert!(installer_redirect_action(&https_url, MAX_INSTALLER_REDIRECTS + 1).is_err());
+
+        // Any HTTP/non-HTTPS hop or URL credentials are rejected immediately (prevents HTTPS -> HTTP -> HTTPS)
+        assert!(installer_redirect_action(&http_url, 1).is_err());
+        assert!(installer_redirect_action(&ftp_url, 1).is_err());
+        assert!(installer_redirect_action(&creds_url, 1).is_err());
+
+        // Building dedicated installer client succeeds
+        let _client = build_installer_client()?;
+
+        // Real reqwest redirect policy test against a local loopback listener:
+        // verify non-HTTPS hop, credentialed hop, and hop limit abort before contacting target.
+        let spawn_redirect_server = |locations: Vec<String>| {
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_c = hits.clone();
+            std::thread::spawn(move || {
+                for _ in 0..locations.len() + 2 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let idx = hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    if let Some(loc) = locations.get(idx) {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                }
+            });
+            (port, hits)
+        };
+
+        let policy_client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .redirect(build_installer_redirect_policy())
+            .build()
+            .map_err(|e| AppError::Other(e.to_string()))?;
+
+        // Hop 1 redirects to HTTP (simulates HTTPS -> HTTP -> HTTPS downgrade attempt)
+        let (downgrade_port, downgrade_hits) =
+            spawn_redirect_server(vec!["http://127.0.0.1:1/downgraded".to_string()]);
+        // Hop 1 redirects to HTTPS URL containing embedded credentials
+        let (cred_port, cred_hits) =
+            spawn_redirect_server(vec!["https://user:pass@127.0.0.1:1/cred".to_string()]);
+
+        tauri::async_runtime::block_on(async {
+            let err_chain = |e: &reqwest::Error| {
+                let mut parts = vec![e.to_string()];
+                let mut cur = std::error::Error::source(e);
+                while let Some(src) = cur {
+                    parts.push(src.to_string());
+                    cur = src.source();
+                }
+                parts.join(" | ")
+            };
+
+            let err = policy_client
+                .get(format!("http://127.0.0.1:{downgrade_port}/start"))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_redirect());
+            let detail = err_chain(&err);
+            assert!(detail.contains("非 HTTPS"), "unexpected err: {detail}");
+            assert_eq!(downgrade_hits.load(Ordering::SeqCst), 1);
+
+            let err = policy_client
+                .get(format!("http://127.0.0.1:{cred_port}/start"))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_redirect());
+            let detail = err_chain(&err);
+            assert!(detail.contains("凭据"), "unexpected err: {detail}");
+            assert_eq!(cred_hits.load(Ordering::SeqCst), 1);
+        });
+
+        Ok(())
+    }
+
+    #[test]
+    fn installer_zip_bomb_limits_target_matching_and_checksums() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Legacy installer with missing or empty install.filePath is rejected
+        let legacy_missing_fp = dir.path().join("legacy_missing_fp.jar");
+        build_test_zip(
+            &legacy_missing_fp,
+            &[(
+                "install_profile.json",
+                br#"{"install":{"path":"net.minecraftforge:forge:1.12.2-14.23.5.2860"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2860"}]}}"#,
+            )],
+        )?;
+        assert!(validate_downloaded_installer(&legacy_missing_fp).is_err());
+
+        let legacy_empty_fp = dir.path().join("legacy_empty_fp.jar");
+        build_test_zip(
+            &legacy_empty_fp,
+            &[(
+                "install_profile.json",
+                br#"{"install":{"path":"net.minecraftforge:forge:1.12.2-14.23.5.2860","filePath":"   "},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2860"}]}}"#,
+            )],
+        )?;
+        assert!(validate_downloaded_installer(&legacy_empty_fp).is_err());
+
+        // 2. Entry count exceeding MAX_INSTALLER_ZIP_ENTRIES is rejected
+        let many_entries = dir.path().join("many_entries.jar");
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&many_entries)?);
+            let options = zip::write::SimpleFileOptions::default();
+            for i in 0..=MAX_INSTALLER_ZIP_ENTRIES {
+                zip.start_file(format!("e/{i}"), options)?;
+            }
+            zip.finish()?;
+        }
+        assert!(validate_downloaded_installer(&many_entries).is_err());
+
+        // 3. Target MC version, loader type, and version matching
+        let neo_jar = dir.path().join("neo.jar");
+        build_test_zip(
+            &neo_jar,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"spec":1,"minecraft":"1.21.1","processors":[],"json":"/version.json"}"#,
+                ),
+                (
+                    "version.json",
+                    br#"{"id":"neoforge-21.1.72","inheritsFrom":"1.21.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#,
+                ),
+            ],
+        )?;
+        let (ip, profile) = validate_downloaded_installer(&neo_jar)?;
+        assert_eq!(
+            validate_installer_matches_target(&ip, &profile, "neoforge", "1.21.1", Some("21.1.72"))?,
+            "21.1.72"
+        );
+        // Wrong MC version
+        assert!(validate_installer_matches_target(&ip, &profile, "neoforge", "1.20.1", Some("21.1.72")).is_err());
+        // Wrong loader version
+        assert!(validate_installer_matches_target(&ip, &profile, "neoforge", "1.21.1", Some("21.1.99")).is_err());
+        // Wrong loader type
+        assert!(validate_installer_matches_target(&ip, &profile, "forge", "1.21.1", Some("21.1.72")).is_err());
+
+        // verified() enforces sha256 and expected loader metadata
+        let good_sha256 = file_sha256(&neo_jar)?;
+        let bad_sha256 = "0".repeat(64);
+        assert!(verified(
+            &neo_jar,
+            &json!({
+                "installer": true,
+                "sha256": good_sha256,
+                "expectedLoaderKind": "neoforge",
+                "expectedMcVersion": "1.21.1",
+                "expectedLoaderVersion": "21.1.72"
+            })
+        )?);
+        assert!(!verified(
+            &neo_jar,
+            &json!({
+                "installer": true,
+                "sha256": bad_sha256
+            })
+        )?);
+        assert!(!verified(
+            &neo_jar,
+            &json!({
+                "installer": true,
+                "expectedLoaderKind": "neoforge",
+                "expectedMcVersion": "1.21.1",
+                "expectedLoaderVersion": "21.1.99"
+            })
+        )?);
+
+        // 4. Missing declared MC version is rejected
+        let missing_mc_jar = dir.path().join("missing_mc.jar");
+        build_test_zip(
+            &missing_mc_jar,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"spec":1,"processors":[],"json":"/version.json"}"#,
+                ),
+                (
+                    "version.json",
+                    br#"{"id":"neoforge-21.1.72","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#,
+                ),
+            ],
+        )?;
+        let (mm_ip, mm_profile) = validate_downloaded_installer(&missing_mc_jar)?;
+        assert!(validate_installer_matches_target(
+            &mm_ip,
+            &mm_profile,
+            "neoforge",
+            "1.21.1",
+            Some("21.1.72")
+        )
+        .is_err());
+
+        // 5. Cross-loader library mismatch in version.json is rejected
+        let cross_lib_jar = dir.path().join("cross_lib.jar");
+        build_test_zip(
+            &cross_lib_jar,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"spec":1,"minecraft":"1.21.1","processors":[],"json":"/version.json"}"#,
+                ),
+                (
+                    "version.json",
+                    br#"{"id":"custom-loader","inheritsFrom":"1.21.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#,
+                ),
+            ],
+        )?;
+        let (cl_ip, cl_profile) = validate_downloaded_installer(&cross_lib_jar)?;
+        assert!(validate_installer_matches_target(
+            &cl_ip,
+            &cl_profile,
+            "forge",
+            "1.21.1",
+            None
+        )
+        .is_err());
+
+        // 6. Legacy install.filePath pointing to a directory entry is rejected
+        let legacy_dir_fp = dir.path().join("legacy_dir_fp.jar");
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&legacy_dir_fp)?);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.add_directory("maven/", options)?;
+            zip.start_file("install_profile.json", options)?;
+            zip.write_all(br#"{"install":{"path":"net.minecraftforge:forge:1.12.2-14.23.5.2860","filePath":"maven/"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2860"}]}}"#)?;
+            zip.finish()?;
+        }
+        assert!(validate_downloaded_installer(&legacy_dir_fp).is_err());
+
+        // 7. Legacy install.filePath with surrounding whitespace validates & extracts consistently
+        let legacy_ws_fp = dir.path().join("legacy_ws_fp.jar");
+        build_test_zip(
+            &legacy_ws_fp,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"install":{"path":"net.minecraftforge:forge:1.12.2-14.23.5.2860","filePath":" universal.jar "},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2860"}]}}"#,
+                ),
+                ("universal.jar", b"legacy-ws"),
+            ],
+        )?;
+        let mut ws_doc = json!({});
+        assert_eq!(
+            extract_forge_installer_into_version(
+                &legacy_ws_fp,
+                dir.path(),
+                &mut ws_doc,
+                "1.12.2",
+                "forge"
+            )?,
+            "14.23.5.2860"
+        );
+
+        // 8. Per-entry uncompressed size exceeding MAX_INSTALLER_ENTRY_BYTES is rejected
+        let big_entry_jar = dir.path().join("big_entry.jar");
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&big_entry_jar)?);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .large_file(true);
+            zip.start_file("install_profile.json", options)?;
+            zip.write_all(br#"{"spec":1,"minecraft":"1.21.1","processors":[],"json":"/version.json"}"#)?;
+            zip.start_file("version.json", options)?;
+            zip.write_all(br#"{"id":"neoforge-21.1.72","inheritsFrom":"1.21.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#)?;
+            zip.start_file("maven/bomb.bin", options)?;
+            let zeros = vec![0u8; 1024 * 1024];
+            let mut written: u64 = 0;
+            let target = MAX_INSTALLER_ENTRY_BYTES + 1;
+            while written < target {
+                let chunk = (target - written).min(zeros.len() as u64) as usize;
+                zip.write_all(&zeros[..chunk])?;
+                written += chunk as u64;
+            }
+            zip.finish()?;
+        }
+        assert!(validate_downloaded_installer(&big_entry_jar).is_err());
+
+        // 9. Maven sidecar checksum parser
+        let sha256_sample = "a".repeat(64);
+        let sha1_sample = "b".repeat(40);
+        assert_eq!(
+            parse_maven_checksum(&format!("{sha256_sample}  neoforge-21.1.72-installer.jar\n"), 64),
+            Some(sha256_sample.clone())
+        );
+        assert_eq!(
+            parse_maven_checksum(&sha1_sample.to_ascii_uppercase(), 40),
+            Some(sha1_sample)
+        );
+        assert_eq!(parse_maven_checksum("not-a-hash", 40), None);
+        assert_eq!(parse_maven_checksum(&"z".repeat(64), 64), None);
+
         Ok(())
     }
 }

@@ -20,9 +20,11 @@ import {
 import { useState } from "react";
 import { api } from "../api/tauri";
 import { useEscapeKey } from "../hooks/useEscapeKey";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, PresetDetail } from "../types";
 import { formatBytes, getLoaderStyle, normalizePathForCompare } from "../utils/format";
+import { isMigrationLocked, MIGRATION_LOCK_MESSAGE } from "../utils/migrationGuards";
 import { PageHeader } from "./layout/PageHeader";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { Tooltip } from "./ui/Tooltip";
@@ -47,6 +49,7 @@ export function PresetHeader({
   onOpenUpdateModal,
   onOpenMissingDepsModal,
 }: PresetHeaderProps) {
+  const { t } = useTranslation();
   const { preset, issues } = detail;
   const config = useAppStore((s) => s.config);
   const syncPreview = useAppStore((s) => s.syncPreview);
@@ -58,6 +61,8 @@ export function PresetHeader({
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
   const runningGames = useAppStore((s) => s.runningGames);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
+  const migrationLocked = isMigrationLocked(migrationPendingRestart);
   const setShowConsole = useAppStore((s) => s.setShowConsole);
 
   const [issuesExpanded, setIssuesExpanded] = useState(false);
@@ -111,7 +116,7 @@ export function PresetHeader({
   const overflowItems: ActionMenuItem[] = [
     {
       id: "check-updates",
-      label: "检查模组更新",
+      label: t("presets.header.checkUpdates"),
       icon: <ArrowUpCircle className="w-3.5 h-3.5" />,
       disabled: preset.totalMods === 0,
       onSelect: onOpenUpdateModal,
@@ -120,46 +125,46 @@ export function PresetHeader({
       ? [
           {
             id: "open-dir",
-            label: "打开同步目录",
+            label: t("presets.header.openSyncDir"),
             icon: <FolderOpen className="w-3.5 h-3.5" />,
             onSelect: () => {
               void api
                 .openFolderInExplorer(config!.gameModsDir!)
-                .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`));
+                .catch((e) => pushToast("error", t("errors.generic", { error: String(e) })));
             },
           },
         ]
       : []),
     {
       id: "change-dir",
-      label: "更改同步目录",
+      label: t("presets.header.changeSyncDir"),
       icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
       onSelect: onOpenSettings,
     },
     {
       id: "edit-preset",
-      label: "编辑预设",
+      label: t("presets.contextMenu.edit"),
       icon: <Edit3 className="w-3.5 h-3.5" />,
       dividerBefore: true,
       onSelect: onEditPreset,
     },
     {
       id: "clone-preset",
-      label: "克隆预设",
+      label: t("presets.contextMenu.clone"),
       icon: <Copy className="w-3.5 h-3.5" />,
       onSelect: () => {
-        void clonePreset(preset.id, `${preset.name} 副本`);
+        void clonePreset(preset.id, `${preset.name} (${t("presets.cloneSuffix")})`);
       },
     },
     {
       id: "export-preset",
-      label: "导出分享包",
+      label: t("presets.header.exportSharePack"),
       icon: <Share2 className="w-3.5 h-3.5" />,
       onSelect: onOpenExportModal,
     },
     {
       id: "delete-preset",
-      label: "删除预设",
+      label: t("presets.contextMenu.delete"),
       icon: <Trash2 className="w-3.5 h-3.5" />,
       dividerBefore: true,
       danger: true,
@@ -170,10 +175,10 @@ export function PresetHeader({
   const renderPrimaryActions = () => {
     if (!hasGameDir && !matchedVersion) {
       return (
-        <Tooltip content="尚未绑定游戏 mods 目录，点击前往设置">
+        <Tooltip content={t("presets.header.bindDirTooltip")}>
           <button type="button" onClick={onOpenSettings} className="btn btn-primary">
             <FolderOpen />
-            绑定目录
+            {t("presets.header.bindDir")}
           </button>
         </Tooltip>
       );
@@ -181,7 +186,7 @@ export function PresetHeader({
 
     if (matchedVersion && isMatchedRunning) {
       return (
-        <Tooltip content={`游戏版本 ${matchedVersion.id} 正在运行，点击查看实时日志`}>
+        <Tooltip content={t("presets.header.runningTooltip", { versionId: matchedVersion.id })}>
           <button
             type="button"
             onClick={() => setShowConsole(true)}
@@ -192,7 +197,7 @@ export function PresetHeader({
               aria-hidden="true"
             />
             <Terminal />
-            查看日志
+            {t("presets.header.viewLogs")}
           </button>
         </Tooltip>
       );
@@ -200,11 +205,11 @@ export function PresetHeader({
 
     if (matchedVersion && isMatchedLaunching) {
       return (
-        <Tooltip content={`正在启动游戏版本 ${matchedVersion.id}...`}>
+        <Tooltip content={t("presets.header.launchingTooltip", { versionId: matchedVersion.id })}>
           <span className="inline-flex">
             <button type="button" disabled className="btn btn-primary">
               <Loader2 className="animate-spin" />
-              启动中...
+              {t("presets.header.launching")}
             </button>
           </span>
         </Tooltip>
@@ -215,23 +220,25 @@ export function PresetHeader({
       return (
         <>
           {hasGameDir && (
-            <Tooltip content="仅将预设变更同步至游戏目录，暂不启动游戏">
+            <Tooltip content={t("presets.header.syncOnlyTooltip")}>
               <button type="button" onClick={onOpenSwitchModal} className="btn btn-secondary">
-                仅同步
+                {t("presets.header.syncOnly")}
               </button>
             </Tooltip>
           )}
           <Tooltip
             content={
-              launchingVersionId
-                ? "已有游戏正在启动，请稍候"
-                : `同步本预设并启动游戏版本 ${matchedVersion.id}`
+              migrationLocked
+                ? MIGRATION_LOCK_MESSAGE
+                : launchingVersionId
+                  ? t("presets.header.launchBusyTooltip")
+                  : t("presets.header.syncAndLaunchTooltip", { versionId: matchedVersion.id })
             }
           >
             <span className="inline-flex">
               <button
                 type="button"
-                disabled={Boolean(launchingVersionId)}
+                disabled={Boolean(launchingVersionId) || migrationLocked}
                 onClick={() =>
                   void launchGameVersion({
                     rootPath: matchedVersion.rootPath,
@@ -242,7 +249,7 @@ export function PresetHeader({
                 className="btn btn-primary"
               >
                 <Play className="fill-current" />
-                同步并启动
+                {t("presets.header.syncAndLaunch")}
               </button>
             </span>
           </Tooltip>
@@ -254,13 +261,17 @@ export function PresetHeader({
       return (
         <Tooltip
           content={
-            launchingVersionId ? "已有游戏正在启动，请稍候" : `启动游戏版本 ${matchedVersion.id}`
+            migrationLocked
+              ? MIGRATION_LOCK_MESSAGE
+              : launchingVersionId
+                ? t("presets.header.launchBusyTooltip")
+                : t("presets.header.launchTooltip", { versionId: matchedVersion.id })
           }
         >
           <span className="inline-flex">
             <button
               type="button"
-              disabled={Boolean(launchingVersionId)}
+              disabled={Boolean(launchingVersionId) || migrationLocked}
               onClick={() =>
                 void launchGameVersion({
                   rootPath: matchedVersion.rootPath,
@@ -271,7 +282,7 @@ export function PresetHeader({
               className="btn btn-primary"
             >
               <Gamepad2 />
-              启动游戏
+              {t("presets.header.launchGame")}
             </button>
           </span>
         </Tooltip>
@@ -283,13 +294,13 @@ export function PresetHeader({
         <Tooltip
           content={
             isActive
-              ? "游戏目录与预设内容不一致，点击预览并同步变更"
-              : "将游戏 mods 目录切换为此预设的内容"
+              ? t("presets.header.syncMismatchTooltip")
+              : t("presets.header.syncSwitchTooltip")
           }
         >
           <button type="button" onClick={onOpenSwitchModal} className="btn btn-primary">
             <RefreshCw />
-            同步预设
+            {t("presets.header.syncPreset")}
           </button>
         </Tooltip>
       );
@@ -299,12 +310,12 @@ export function PresetHeader({
       <div role="status" className="inline-flex items-center gap-0.5 text-xs text-[var(--text-muted)]">
         <span className="inline-flex items-center gap-1.5 px-2 h-8 text-[var(--text-secondary)]">
           <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent)]" />
-          已同步
+          {t("presets.header.inSync")}
         </span>
-        <Tooltip content="重新检测目录状态">
+        <Tooltip content={t("presets.header.recheckSync")}>
           <button
             type="button"
-            aria-label="重新检测目录状态"
+            aria-label={t("presets.header.recheckSync")}
             onClick={() => void refreshSyncStatus(preset.id)}
             className="btn-icon"
           >
@@ -348,7 +359,7 @@ export function PresetHeader({
               ·
             </span>
             <span className="tabular-nums shrink-0">
-              {preset.enabledMods}/{preset.totalMods} 启用
+              {t("presets.metaEnabled", { enabled: preset.enabledMods, total: preset.totalMods })}
             </span>
             <span aria-hidden="true" className="opacity-45">
               ·
@@ -362,9 +373,15 @@ export function PresetHeader({
                 </span>
                 <span
                   className="tabular-nums shrink-0 text-[var(--text-secondary)]"
-                  title={`新增 ${matchedSyncPreview.toAdd.length} 项，移除 ${matchedSyncPreview.toRemove.length} 项`}
+                  title={t("presets.header.pendingSyncTooltip", {
+                    add: matchedSyncPreview.toAdd.length,
+                    remove: matchedSyncPreview.toRemove.length,
+                  })}
                 >
-                  待同步 +{matchedSyncPreview.toAdd.length} −{matchedSyncPreview.toRemove.length}
+                  {t("presets.header.pendingSync", {
+                    add: matchedSyncPreview.toAdd.length,
+                    remove: matchedSyncPreview.toRemove.length,
+                  })}
                 </span>
               </>
             )}
@@ -385,7 +402,9 @@ export function PresetHeader({
                   }`}
                 >
                   <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  <span className="tabular-nums">{issues.length} 项问题</span>
+                  <span className="tabular-nums">
+                    {t("presets.header.issueCount", { count: issues.length })}
+                  </span>
                 </button>
               </>
             )}
@@ -397,8 +416,8 @@ export function PresetHeader({
             <ActionMenu
               align="right"
               trigger={<MoreHorizontal className="w-4 h-4" />}
-              triggerLabel="更多预设操作"
-              triggerTooltip="更多预设操作"
+              triggerLabel={t("presets.header.morePresetActions")}
+              triggerTooltip={t("presets.header.morePresetActions")}
               triggerClassName="btn btn-secondary w-8 px-0 text-[var(--text-secondary)]"
               items={overflowItems}
             />
@@ -422,8 +441,8 @@ export function PresetHeader({
                 }`}
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                检测到 {issues.length} 项模组体检问题
-                {errorCount > 0 && `（含 ${errorCount} 项冲突）`}
+                {t("presets.header.issuesHeader", { count: issues.length })}
+                {errorCount > 0 && t("presets.header.issuesConflicts", { count: errorCount })}
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 {hasMissingDeps && (
@@ -433,12 +452,12 @@ export function PresetHeader({
                     className="btn btn-sm btn-soft"
                   >
                     <Sparkles />
-                    补全缺失前置
+                    {t("presets.header.fixMissingDeps")}
                   </button>
                 )}
                 <button
                   type="button"
-                  aria-label="收起问题列表"
+                  aria-label={t("presets.header.collapseIssues")}
                   onClick={() => setIssuesExpanded(false)}
                   className="btn-icon btn-icon-sm"
                 >
@@ -480,12 +499,12 @@ export function PresetHeader({
               <div className="min-w-0">
                 <h2 id="delete-preset-confirm-title" className="modal-title">
                   <Trash2 className="text-[var(--danger)]" />
-                  删除预设「{preset.name}」
+                  {t("presets.deleteConfirm.title", { name: preset.name })}
                 </h2>
               </div>
               <button
                 type="button"
-                aria-label="关闭"
+                aria-label={t("common.close")}
                 onClick={() => setConfirmDelete(false)}
                 className="modal-close"
               >
@@ -493,7 +512,7 @@ export function PresetHeader({
               </button>
             </div>
             <div className="modal-body text-[var(--text-secondary)]">
-              确认删除此预设吗？中央模组库中的模组文件会被保留，不会从磁盘删除。
+              {t("presets.deleteConfirm.body")}
             </div>
             <div className="modal-footer">
               <button
@@ -501,7 +520,7 @@ export function PresetHeader({
                 onClick={() => setConfirmDelete(false)}
                 className="btn btn-ghost"
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -512,7 +531,7 @@ export function PresetHeader({
                 className="btn btn-danger"
               >
                 <Trash2 />
-                确认删除
+                {t("presets.deleteConfirm.confirm")}
               </button>
             </div>
           </div>

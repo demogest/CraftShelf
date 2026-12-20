@@ -3,21 +3,89 @@ use sha2::{Digest, Sha256, Sha512};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct CasStorage {
     root: PathBuf,
+    sync_lock: Arc<Mutex<()>>,
+    pub(crate) cas_lock: Arc<RwLock<()>>,
+    restart_required: Arc<AtomicBool>,
+    pending_installs: Arc<AtomicUsize>,
+}
+
+// Bundled mods can be temporarily unreferenced until the last download finishes.
+// Keep GC away from those entries without holding either lock over the network.
+pub(crate) struct PendingInstall(Arc<AtomicUsize>);
+impl Drop for PendingInstall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl CasStorage {
+    pub(crate) fn reserve_install(&self) -> AppResult<PendingInstall> {
+        let _guard = self.begin_write()?;
+        self.pending_installs.fetch_add(1, Ordering::AcqRel);
+        Ok(PendingInstall(self.pending_installs.clone()))
+    }
+
+    pub(crate) fn begin_maintenance(
+        &self,
+    ) -> AppResult<(MutexGuard<'_, ()>, RwLockWriteGuard<'_, ()>)> {
+        let guard = self.begin_write()?;
+        if self.pending_installs.load(Ordering::Acquire) > 0 {
+            return Err(AppError::Other(
+                "正在安装整合包或 Java，请在完成后再删除、清理或迁移".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
     pub fn new(data_dir: impl AsRef<Path>) -> AppResult<Self> {
         let root = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(root.join("vault").join("blobs"))?;
         fs::create_dir_all(root.join("vault").join("icons"))?;
         fs::create_dir_all(root.join("vault").join("avatars"))?;
         fs::create_dir_all(root.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            sync_lock: Default::default(),
+            cas_lock: Default::default(),
+            restart_required: Default::default(),
+            pending_installs: Default::default(),
+        })
+    }
+
+    /// Serialize local commits, always sync -> CAS. Never hold across network awaits.
+    pub(crate) fn begin_write(&self) -> AppResult<(MutexGuard<'_, ()>, RwLockWriteGuard<'_, ()>)> {
+        let sync = self
+            .sync_lock
+            .lock()
+            .map_err(|_| AppError::Other("同步锁异常".into()))?;
+        let cas = self
+            .cas_lock
+            .write()
+            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        self.ensure_writable()?;
+        Ok((sync, cas))
+    }
+
+    pub(crate) fn mark_migrated(&self) {
+        self.restart_required.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn ensure_writable(&self) -> AppResult<()> {
+        if self.restart_required.load(Ordering::Acquire) {
+            return Err(AppError::Other(
+                "数据已迁移，请重启 CraftShelf 后再写入".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -28,7 +96,46 @@ impl CasStorage {
         self.root.join("craftshelf.db")
     }
 
+    /// All readers (including share imports and dependency reuse) validate existing blobs.
     pub fn blob_path(&self, hash: &str) -> AppResult<PathBuf> {
+        let path = self.raw_blob_path(hash)?;
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() => {
+                return Err(AppError::Other(format!("CAS 文件类型异常: {hash}")))
+            }
+            Ok(_) => {}
+        }
+        let (actual, _) = Self::hash_file(&path)?;
+        if actual != hash {
+            self.ensure_writable()?;
+            let dir = self.root.join("vault/corrupted");
+            let dest = dir.join(format!("{hash}.{}.jar", Uuid::new_v4()));
+            fs::create_dir_all(&dir)
+                .and_then(|_| fs::rename(&path, &dest))
+                .map_err(|e| {
+                    AppError::Other(format!(
+                        "CAS SHA-256 不匹配 ({hash} != {actual})，隔离失败: {e}"
+                    ))
+                })?;
+            return Err(AppError::Other(format!(
+                "CAS SHA-256 不匹配 ({hash} != {actual})，已隔离至 {}",
+                dest.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    pub fn verify_blob(&self, hash: &str) -> AppResult<PathBuf> {
+        let path = self.blob_path(hash)?;
+        if !path.is_file() {
+            return Err(AppError::NotFound(format!("中央仓库缺失模组文件: {hash}")));
+        }
+        Ok(path)
+    }
+
+    fn raw_blob_path(&self, hash: &str) -> AppResult<PathBuf> {
         Self::validate_hash(hash)?;
         let prefix = &hash[..2];
         Ok(self
@@ -49,11 +156,7 @@ impl CasStorage {
     }
 
     pub fn validate_hash(hash: &str) -> AppResult<()> {
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(AppError::InvalidInput(format!("非法 SHA-256 哈希: {hash}")));
         }
         Ok(())
@@ -104,6 +207,7 @@ impl CasStorage {
         max_bytes: u64,
         expected_hash: Option<&str>,
     ) -> AppResult<(String, u64, bool)> {
+        self.ensure_writable()?;
         if let Some(exp) = expected_hash {
             Self::validate_hash(exp)?;
         }
@@ -152,9 +256,10 @@ impl CasStorage {
             }
         }
 
-        let dest = self.blob_path(&hash)?;
+        let dest = self.raw_blob_path(&hash)?;
         if dest.is_file() {
             let _ = fs::remove_file(&tmp);
+            self.verify_blob(&hash)?;
             return Ok((hash, size, false));
         }
         if let Some(parent) = dest.parent() {
@@ -166,6 +271,7 @@ impl CasStorage {
         if let Err(e) = fs::rename(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);
             if dest.is_file() {
+                self.verify_blob(&hash)?;
                 return Ok((hash, size, false));
             }
             return Err(e.into());
@@ -182,31 +288,12 @@ impl CasStorage {
 
     /// Store raw bytes into CAS using a unique temp file. Returns `(hash, newly_stored)`.
     pub fn store_blob_from_bytes(&self, bytes: &[u8]) -> AppResult<(String, bool)> {
-        let hash = Self::hash_bytes(bytes);
-        let dest = self.blob_path(&hash)?;
-        if dest.is_file() {
-            return Ok((hash, false));
-        }
-        let parent = dest
-            .parent()
-            .ok_or_else(|| AppError::Other("无法确定 CAS 存储目录".into()))?;
-        fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!("{hash}.{}.tmp", Uuid::new_v4()));
-        if let Err(e) = fs::write(&tmp, bytes) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Err(e) = fs::rename(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            if dest.is_file() {
-                return Ok((hash, false));
-            }
-            return Err(e.into());
-        }
-        Ok((hash, true))
+        let (hash, _, newly) = self.store_blob_from_reader(&mut &bytes[..], u64::MAX, None)?;
+        Ok((hash, newly))
     }
 
     pub fn store_icon(&self, hash: &str, bytes: &[u8]) -> AppResult<()> {
+        self.ensure_writable()?;
         let dest = self.icon_path(hash)?;
         if dest.is_file() {
             return Ok(());
@@ -249,7 +336,9 @@ impl CasStorage {
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
-            return Err(AppError::InvalidInput(format!("非法 UUID 标识: {uuid_hex}")));
+            return Err(AppError::InvalidInput(format!(
+                "非法 UUID 标识: {uuid_hex}"
+            )));
         }
         Ok(clean)
     }
@@ -264,6 +353,7 @@ impl CasStorage {
     }
 
     pub fn store_avatar(&self, uuid_hex: &str, bytes: &[u8]) -> AppResult<()> {
+        self.ensure_writable()?;
         let dest = self.avatar_path(uuid_hex)?;
         let parent = dest
             .parent()
@@ -293,6 +383,9 @@ impl CasStorage {
     }
 
     pub fn remove_avatar(&self, uuid_hex: &str) {
+        if self.ensure_writable().is_err() {
+            return;
+        }
         if let Ok(path) = self.avatar_path(uuid_hex) {
             let _ = fs::remove_file(path);
         }
@@ -300,7 +393,8 @@ impl CasStorage {
 
     pub fn remove_blob_and_icon(&self, hash: &str) -> AppResult<u64> {
         let mut freed = 0u64;
-        let blob = self.blob_path(hash)?;
+        self.ensure_writable()?;
+        let blob = self.raw_blob_path(hash)?;
         if let Ok(meta) = fs::symlink_metadata(&blob) {
             let len = meta.len();
             if fs::remove_file(&blob).is_ok() {
@@ -320,10 +414,8 @@ impl CasStorage {
     /// Link or copy a stored blob to a destination path (prefers NTFS hardlink for zero extra space,
     /// falling back to atomic temp copy + rename across volumes).
     pub fn materialize_blob(&self, hash: &str, dest: &Path) -> AppResult<()> {
-        let blob = self.blob_path(hash)?;
-        if !blob.is_file() {
-            return Err(AppError::NotFound(format!("中央仓库缺失模组文件: {hash}")));
-        }
+        self.ensure_writable()?;
+        let blob = self.verify_blob(hash)?;
         let parent = dest
             .parent()
             .ok_or_else(|| AppError::InvalidInput(format!("无效的目标路径: {}", dest.display())))?;
@@ -522,8 +614,8 @@ fn copy_dir_all(src: &Path, dst: &Path) -> AppResult<usize> {
                 .metadata()
                 .map_err(|e| AppError::Other(format!("读取源文件元数据失败: {e}")))?
                 .len();
-            let skip = target.is_file()
-                && fs::metadata(&target).map(|m| m.len()).ok() == Some(src_len);
+            let skip =
+                target.is_file() && fs::metadata(&target).map(|m| m.len()).ok() == Some(src_len);
             if !skip {
                 let tmp = target.with_extension(format!("{}.tmp", Uuid::new_v4()));
                 if let Err(e) = fs::copy(entry.path(), &tmp) {
@@ -570,85 +662,186 @@ pub fn migrate_data_directory_with_db(
 
     fs::create_dir_all(target_dir)?;
 
-    // Verify write permission on target_dir
-    let probe = target_dir.join(format!(".craftshelf_write_test.{}", Uuid::new_v4()));
-    fs::write(&probe, b"ok")
-        .map_err(|e| AppError::Other(format!("目标目录不可写 ({}): {e}", target_dir.display())))?;
-    let _ = fs::remove_file(&probe);
-
-    let mut copied = 0usize;
     let target_db = target_dir.join("craftshelf.db");
-
-    // Always clean stale WAL/SHM sidecar files in target before placing backed-up DB
-    for sidecar in ["craftshelf.db-wal", "craftshelf.db-shm"] {
-        let _ = fs::remove_file(target_dir.join(sidecar));
-    }
-
-    if let Some(database) = db {
-        database.backup_to_file(&target_db)?;
-        copied += 1;
-    } else {
-        let src_db = current_dir.join("craftshelf.db");
-        if src_db.is_file() {
-            let tmp_db = target_dir.join(format!("craftshelf.db.{}.tmp", Uuid::new_v4()));
-            if let Err(e) = fs::copy(&src_db, &tmp_db) {
-                let _ = fs::remove_file(&tmp_db);
-                return Err(e.into());
+    let rt = crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR;
+    for path in [&target_db, &target_dir.join("vault"), &target_dir.join(rt)] {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && path == &target_db && meta.len() == 0 => {}
+            Ok(meta)
+                if meta.is_dir() && path != &target_db && fs::read_dir(path)?.next().is_none() => {}
+            Ok(_) => {
+                return Err(AppError::InvalidInput(format!(
+                    "目标已存在数据，拒绝覆盖: {}",
+                    path.display()
+                )))
             }
-            if target_db.symlink_metadata().is_ok() {
-                if let Err(e) = fs::remove_file(&target_db) {
-                    let _ = fs::remove_file(&tmp_db);
-                    return Err(e.into());
-                }
-            }
-            if let Err(e) = fs::rename(&tmp_db, &target_db) {
-                let _ = fs::remove_file(&tmp_db);
-                return Err(e.into());
-            }
-            copied += 1;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
-
-    // Copy vault (blobs + icons) and managed Java runtimes
-    copied += copy_dir_all(&current_dir.join("vault"), &target_dir.join("vault"))?;
-    let old_runtimes = current_dir.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR);
-    let new_runtimes = target_dir.join(crate::core::java_config::DEFAULT_RUNTIMES_SUBDIR);
-    copied += copy_dir_all(&old_runtimes, &new_runtimes)?;
-
-    // Rebase default_java_path in migrated DB if it pointed inside old <data_dir>/runtimes
-    if target_db.is_file() {
-        if let Ok(migrated_db) = crate::db::Database::open(&target_db) {
-            if let Ok(Some(def_java)) = migrated_db.get_setting(crate::core::java_config::SETTING_DEFAULT_JAVA_PATH) {
-                let norm_old_rt = normalize_path_for_compare(&old_runtimes);
-                let norm_def = normalize_path_for_compare(Path::new(&def_java));
-                if let Ok(rel) = norm_def.strip_prefix(&norm_old_rt) {
-                    let rebased = new_runtimes.join(rel);
-                    let _ = migrated_db.set_setting(
-                        crate::core::java_config::SETTING_DEFAULT_JAVA_PATH,
-                        Some(&rebased.to_string_lossy()),
-                    );
-                }
-            }
-        }
-    }
-
-    // Persist pointer in default AppData
-    fs::create_dir_all(default_app_data)?;
-    let target_str = target_dir.to_string_lossy().to_string();
-    fs::write(default_app_data.join("data_dir.txt"), &target_str)?;
-
-    // Persist or clear pointer next to executable
-    if let Some(exe_dir) = current_exe_dir() {
-        let exe_ptr = exe_dir.join("craftshelf_data_dir.txt");
-        if is_portable {
-            let _ = fs::write(&exe_ptr, "PORTABLE");
+    // Validate a private copy before publishing any data or redirecting the app.
+    let stage = target_dir.join(format!(".migration-{}", Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let result = (|| -> AppResult<usize> {
+        let snapshot = stage.join("craftshelf.db");
+        if let Some(database) = db {
+            database.backup_to_file(&snapshot)?;
         } else {
-            // Remove stale portable pointer so non-portable migration takes effect cleanly
-            let _ = fs::remove_file(&exe_ptr);
+            let src = current_dir.join("craftshelf.db");
+            let conn = rusqlite::Connection::open_with_flags(
+                src,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            conn.execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])?;
         }
+        let mut copied = 1 + copy_dir_all(&current_dir.join("vault"), &stage.join("vault"))?;
+        let old_runtimes = current_dir.join(rt);
+        copied += copy_dir_all(&old_runtimes, &stage.join(rt))?;
+        let cas = CasStorage::new(&stage)?;
+        {
+            let conn = rusqlite::Connection::open(&snapshot)?;
+            let check: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if check != "ok" {
+                return Err(AppError::Other(format!("迁移数据库校验失败: {check}")));
+            }
+            conn.prepare("SELECT hash FROM mods")?;
+        }
+        let migrated_db = crate::db::Database::open(&snapshot)?;
+        let mut referenced: std::collections::HashSet<_> = migrated_db
+            .get_all_mods()?
+            .into_iter()
+            .map(|info| info.hash)
+            .collect();
+        for entry in walkdir::WalkDir::new(stage.join("vault/blobs")) {
+            let entry = entry.map_err(|e| AppError::Other(e.to_string()))?;
+            let path = entry.path();
+            if entry.file_type().is_file() && path.extension().is_some_and(|x| x == "jar") {
+                let hash = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                referenced.remove(hash);
+                if cas.verify_blob(hash)? != path {
+                    return Err(AppError::Other(format!(
+                        "迁移 Blob 路径错误: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        if let Some(hash) = referenced.iter().next() {
+            return Err(AppError::NotFound(format!(
+                "迁移数据库引用的 Blob 缺失: {hash}"
+            )));
+        }
+        if let Some(def_java) =
+            migrated_db.get_setting(crate::core::java_config::SETTING_DEFAULT_JAVA_PATH)?
+        {
+            if let Ok(rel) = normalize_path_for_compare(Path::new(&def_java))
+                .strip_prefix(normalize_path_for_compare(&old_runtimes))
+            {
+                let rebased = target_dir.join(rt).join(rel);
+                migrated_db.set_setting(
+                    crate::core::java_config::SETTING_DEFAULT_JAVA_PATH,
+                    Some(&rebased.to_string_lossy()),
+                )?;
+            }
+        }
+        migrated_db.checkpoint_wal()?;
+        drop(migrated_db);
+        for sidecar in [
+            "craftshelf.db-wal",
+            "craftshelf.db-shm",
+            "craftshelf.db-journal",
+        ] {
+            let path = target_dir.join(sidecar);
+            if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
+        }
+        for name in ["vault", rt] {
+            let dest = target_dir.join(name);
+            if dest.try_exists()? {
+                fs::remove_dir(&dest)?;
+            }
+            fs::rename(stage.join(name), dest)?;
+        }
+        if target_db.try_exists()? {
+            if target_db.metadata()?.len() != 0 {
+                return Err(AppError::Other("目标数据库已变化".into()));
+            }
+            fs::remove_file(&target_db)?;
+        }
+        fs::rename(snapshot, &target_db)?;
+        Ok(copied)
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    let copied = result?;
+
+    let exe_dir = current_exe_dir()
+        .ok_or_else(|| AppError::Other("无法确定数据指针所在的程序目录".into()))?;
+    persist_migration_pointers(default_app_data, &exe_dir, target_dir, is_portable)?;
+    Ok(copied)
+}
+
+fn persist_migration_pointers(
+    default_app_data: &Path,
+    exe_dir: &Path,
+    target_dir: &Path,
+    is_portable: bool,
+) -> AppResult<()> {
+    fn replace_pointer(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let result = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
     }
 
-    Ok(copied)
+    fs::create_dir_all(default_app_data)?;
+    let app_ptr = default_app_data.join("data_dir.txt");
+    let exe_ptr = exe_dir.join("craftshelf_data_dir.txt");
+    let previous = match fs::read(&app_ptr) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(AppError::Other(format!(
+                "读取数据目录指针 {} 失败: {e}",
+                app_ptr.display()
+            )))
+        }
+    };
+    replace_pointer(&app_ptr, target_dir.to_string_lossy().as_bytes()).map_err(|e| {
+        AppError::Other(format!("写入数据目录指针 {} 失败: {e}", app_ptr.display()))
+    })?;
+
+    // The executable pointer wins on restart. If it cannot be changed, restore
+    // the lower-priority pointer too, since the caller will unfreeze the old DB.
+    let result = if is_portable {
+        replace_pointer(&exe_ptr, b"PORTABLE")
+    } else {
+        match fs::remove_file(&exe_ptr) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    };
+    if let Err(e) = result {
+        let action = if is_portable { "写入" } else { "移除" };
+        let mut message = format!(
+            "迁移失败，无法{action}数据目录指针 {}: {e}",
+            exe_ptr.display()
+        );
+        let restore = match previous {
+            Some(bytes) => replace_pointer(&app_ptr, &bytes),
+            None => fs::remove_file(&app_ptr),
+        };
+        if let Err(err) = restore {
+            message.push_str(&format!("；还原 {} 失败: {err}", app_ptr.display()));
+        }
+        return Err(AppError::Other(message));
+    }
+    Ok(())
 }
 
 /// Migrate `vault/` and `craftshelf.db` from `current_dir` into `target_dir` and persist pointer files.
@@ -659,4 +852,96 @@ pub fn migrate_data_directory(
     is_portable: bool,
 ) -> AppResult<usize> {
     migrate_data_directory_with_db(None, current_dir, default_app_data, target_dir, is_portable)
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn corrupt_blob_cannot_be_reused_or_deployed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStorage::new(tmp.path()).unwrap();
+        let (hash, _) = cas.store_blob_from_bytes(b"good").unwrap();
+        let blob = cas.blob_path(&hash).unwrap();
+        fs::write(&blob, b"evil").unwrap();
+        let dest = tmp.path().join("out.jar");
+        assert!(cas.materialize_blob(&hash, &dest).is_err());
+        assert!(!dest.exists() && !blob.exists());
+        let quarantine = tmp.path().join("vault/corrupted");
+        let file = fs::read_dir(quarantine)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(file).unwrap(), b"evil");
+        fs::write(&blob, b"evil").unwrap();
+        assert!(cas.store_blob_from_bytes(b"good").is_err());
+        assert!(cas.store_blob_from_bytes(b"good").unwrap().1);
+        fs::write(&blob, b"evil").unwrap();
+        assert!(cas
+            .store_blob_from_reader(&mut &b"good"[..], 4, None)
+            .is_err());
+    }
+    #[test]
+    fn migration_protects_existing_db_and_rejects_bad_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        let cas = CasStorage::new(&src).unwrap();
+        let db = crate::db::Database::open(&cas.db_path()).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let target = dst.join("craftshelf.db");
+        fs::write(&target, b"existing").unwrap();
+        let migrate = || migrate_data_directory_with_db(Some(&db), &src, &src, &dst, false);
+        assert!(migrate().is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        fs::remove_file(target).unwrap();
+        let (hash, _) = cas.store_blob_from_bytes(b"ok").unwrap();
+        fs::write(cas.blob_path(&hash).unwrap(), b"no").unwrap();
+        assert!(migrate().is_err());
+        assert!(!src.join("data_dir.txt").exists());
+    }
+
+    #[test]
+    fn cloned_storage_serializes_commits_and_rejects_stale_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStorage::new(tmp.path()).unwrap();
+        let other = cas.clone();
+        let pending = cas.reserve_install().unwrap();
+        assert!(other.begin_maintenance().is_err());
+        assert!(other.begin_write().is_ok());
+        drop(pending);
+        let guard = cas.begin_maintenance().unwrap();
+        assert!(other.cas_lock.try_read().is_err());
+        cas.mark_migrated();
+        drop(guard);
+        assert!(other.begin_write().is_err());
+        assert!(other.store_blob_from_bytes(b"late").is_err());
+    }
+
+    #[test]
+    fn migration_pointer_failures_preserve_previous_app_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("data_dir.txt");
+        let exe = tmp.path().join("craftshelf_data_dir.txt");
+        fs::create_dir(&exe).unwrap();
+        let target = tmp.path().join("new");
+        for portable in [false, true] {
+            fs::write(&app, "old").unwrap();
+            let error =
+                persist_migration_pointers(tmp.path(), tmp.path(), &target, portable).unwrap_err();
+            assert!(error.to_string().contains("craftshelf_data_dir.txt"));
+            assert_eq!(fs::read_to_string(&app).unwrap(), "old");
+        }
+        fs::remove_dir(&exe).unwrap();
+        for portable in [false, true, false] {
+            persist_migration_pointers(tmp.path(), tmp.path(), &target, portable).unwrap();
+            assert_eq!(exe.exists(), portable);
+            if portable {
+                assert_eq!(fs::read_to_string(&exe).unwrap(), "PORTABLE");
+            }
+            assert_eq!(fs::read_to_string(&app).unwrap(), target.to_string_lossy());
+        }
+    }
 }

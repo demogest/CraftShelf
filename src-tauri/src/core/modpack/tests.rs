@@ -403,6 +403,7 @@ fn test_export_all_formats_round_trip_and_sensitive_file_exclusion() {
                         "logs".to_string(),
                         "usercache.json".to_string(),
                     ],
+                    server_subset_only: false,
                 },
                 |_| {},
             ))
