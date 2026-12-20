@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { TOUR_ANCHORS } from "../config/onboarding";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetSummary } from "../types";
 import { PlayerAvatar } from "./PlayerAvatar";
@@ -75,6 +76,7 @@ export function Sidebar({
   onEditPreset,
   onExportPreset,
 }: SidebarProps) {
+  const { t } = useTranslation();
   const config = useAppStore((s) => s.config);
   const presets = useAppStore((s) => s.presets);
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
@@ -101,42 +103,42 @@ export function Sidebar({
   const accountStatusLabel =
     activeAccount?.accountType === "microsoft"
       ? activeAccount.tokenStatus === "relogin_required"
-        ? "微软正版 · 需重登"
-        : "微软正版"
+        ? `${t("accounts.types.microsoft")} · ${t("accounts.status.reloginRequired")}`
+        : t("accounts.types.microsoft")
       : activeAccount
-        ? "离线模式"
-        : "未配置账号";
+        ? t("accounts.tabs.offline")
+        : t("accounts.status.unconfigured");
 
   return (
     <aside className="w-[184px] lg:w-[208px] shrink-0 flex flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none">
       {/* Primary Global Navigation */}
-      <nav aria-label="主导航" className="p-2 border-b border-[var(--border-subtle)] space-y-0.5">
+      <nav aria-label={t("nav.ariaLabel")} className="p-2 border-b border-[var(--border-subtle)] space-y-0.5">
         <NavItem
           active={activeView === "discover"}
           onClick={() => setActiveView("discover")}
           icon={<Compass className="w-4 h-4" />}
-          label="资源市场"
+          label={t("nav.discover")}
           dataTour={TOUR_ANCHORS.navDiscover}
         />
         <NavItem
           active={activeView === "versions"}
           onClick={() => setActiveView("versions")}
           icon={<Gamepad2 className="w-4 h-4" />}
-          label="游戏版本"
+          label={t("nav.versions")}
           dataTour={TOUR_ANCHORS.navVersions}
         />
         <NavItem
           active={activeView === "library"}
           onClick={() => setActiveView("library")}
           icon={<Package className="w-4 h-4" />}
-          label="模组库"
+          label={t("nav.library")}
           dataTour={TOUR_ANCHORS.navLibrary}
         />
         <NavItem
           active={activeView === "environment"}
           onClick={() => setActiveView("environment")}
           icon={<Radar className="w-4 h-4" />}
-          label="运行环境"
+          label={t("nav.environment")}
           dataTour={TOUR_ANCHORS.navEnvironment}
         />
       </nav>
@@ -145,7 +147,7 @@ export function Sidebar({
       <div data-tour={TOUR_ANCHORS.sidebarPresets} className="flex-1 min-h-0 flex flex-col">
         <div className="pl-3 pr-2 pt-3 pb-1.5 flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
-            <span>预设</span>
+            <span>{t("nav.presets")}</span>
             {presets.length > 0 && (
               <span className="tabular-nums font-normal text-[var(--text-faint)]">
                 {presets.length}
@@ -154,21 +156,21 @@ export function Sidebar({
           </div>
           <ActionMenu
             trigger={<Plus className="w-3.5 h-3.5 stroke-[2.25]" />}
-            triggerLabel="新建或导入预设"
-            triggerTooltip="新建或导入预设"
+            triggerLabel={t("presets.createOrImportTooltip")}
+            triggerTooltip={t("presets.createOrImportTooltip")}
             triggerClassName="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
             align="left"
             widthClass="w-52"
             items={[
               {
                 id: "create-preset",
-                label: "新建空白预设",
+                label: t("presets.createBlank"),
                 icon: <Plus className="w-3.5 h-3.5" />,
                 onSelect: onCreatePreset,
               },
               {
                 id: "import-preset",
-                label: "导入整合包 (.mrpack / .zip)",
+                label: t("presets.importModpackLabel"),
                 icon: <FolderUp className="w-3.5 h-3.5" />,
                 onSelect: onImportPresetClick,
               },
@@ -180,10 +182,10 @@ export function Sidebar({
         <div className="flex-1 min-h-0 overflow-y-auto px-2 space-y-0.5 pb-2">
           {presets.length === 0 ? (
             <div className="mx-0.5 mt-1 px-2.5 py-4 rounded-lg border border-dashed border-[var(--border-strong)] text-center flex flex-col items-center gap-2">
-              <p className="text-xs font-medium text-[var(--text-secondary)]">暂无预设</p>
+              <p className="text-xs font-medium text-[var(--text-secondary)]">{t("presets.sidebarEmpty")}</p>
               <button type="button" onClick={onCreatePreset} className="btn btn-secondary btn-sm">
                 <Plus />
-                新建预设
+                {t("presets.createFirst")}
               </button>
             </div>
           ) : (
@@ -206,39 +208,40 @@ export function Sidebar({
                       [
                         {
                           id: "preset-open",
-                          label: "查看预设",
+                          label: t("presets.contextMenu.open"),
                           icon: <FolderOpen className="w-3.5 h-3.5" />,
                           onSelect: () => void selectPreset(preset.id),
                         },
                         {
                           id: "preset-edit",
-                          label: "编辑预设",
+                          label: t("presets.contextMenu.edit"),
                           icon: <Edit3 className="w-3.5 h-3.5" />,
                           dividerBefore: true,
                           onSelect: () => onEditPreset(preset),
                         },
                         {
                           id: "preset-clone",
-                          label: "克隆预设",
+                          label: t("presets.contextMenu.clone"),
                           icon: <Copy className="w-3.5 h-3.5" />,
-                          onSelect: () => void clonePreset(preset.id, `${preset.name} (副本)`),
+                          onSelect: () =>
+                            void clonePreset(preset.id, `${preset.name} (${t("presets.cloneSuffix")})`),
                         },
                         {
                           id: "preset-export",
-                          label: "导出整合包 / 分享包",
+                          label: t("presets.contextMenu.export"),
                           icon: <Share2 className="w-3.5 h-3.5" />,
                           onSelect: () => onExportPreset(preset),
                         },
                         {
                           id: "preset-delete",
-                          label: "删除预设",
+                          label: t("presets.contextMenu.delete"),
                           icon: <Trash2 className="w-3.5 h-3.5" />,
                           dividerBefore: true,
                           danger: true,
                           onSelect: () => setDeletingPreset(preset),
                         },
                       ],
-                      `预设「${preset.name}」操作`,
+                      t("presets.contextMenu.ariaLabel", { name: preset.name }),
                     );
                   }}
                   className={`relative w-full text-left rounded-md px-2.5 py-1.5 transition-colors border ${
@@ -273,10 +276,10 @@ export function Sidebar({
                       </span>
                     </div>
                     {isActiveInGame && (
-                      <Tooltip content="当前已应用到游戏目录" side="right">
+                      <Tooltip content={t("presets.activeInGame")} side="right">
                         <span
                           className="shrink-0 inline-flex text-emerald-500"
-                          aria-label="当前已应用到游戏目录"
+                          aria-label={t("presets.activeInGame")}
                         >
                           <Check className="w-3.5 h-3.5 stroke-[2.5]" />
                         </span>
@@ -294,7 +297,7 @@ export function Sidebar({
       </div>
 
       <button type="button" className="btn btn-ghost mx-2 my-1 shrink-0 justify-start" onClick={openLinkImportModal}>
-        <Link2 /> 链接导入
+        <Link2 /> {t("nav.linkImport")}
       </button>
 
       {/* Bottom: Compact 48px Account Row */}
@@ -302,8 +305,11 @@ export function Sidebar({
         <Tooltip
           content={
             activeAccount
-              ? `${activeAccount.username}（${accountStatusLabel}）\n点击切换或管理启动账号`
-              : "点击管理或新建启动账号"
+              ? t("accounts.sidebarTooltip", {
+                  username: activeAccount.username,
+                  status: accountStatusLabel,
+                })
+              : t("accounts.sidebarEmptyTooltip")
           }
           side="right"
         >
@@ -322,7 +328,7 @@ export function Sidebar({
                 cacheKey={avatarVersion}
               />
               <span className="text-xs font-medium text-[var(--text-primary)] truncate">
-                {activeAccount?.username ?? "未配置账号"}
+                {activeAccount?.username ?? t("accounts.status.unconfigured")}
               </span>
             </div>
             <span
@@ -347,13 +353,13 @@ export function Sidebar({
             <div className="modal-header">
               <div className="min-w-0">
                 <h2 id="sidebar-delete-preset-title" className="modal-title">
-                  删除预设「{deletingPreset.name}」？
+                  {t("presets.deleteConfirm.title", { name: deletingPreset.name })}
                 </h2>
-                <p className="modal-subtitle">仅删除预设清单，中央模组库中的文件会保留。</p>
+                <p className="modal-subtitle">{t("presets.deleteConfirm.subtitle")}</p>
               </div>
               <button
                 type="button"
-                aria-label="关闭"
+                aria-label={t("common.close")}
                 onClick={() => setDeletingPreset(null)}
                 className="modal-close"
               >
@@ -367,7 +373,7 @@ export function Sidebar({
                 onClick={() => setDeletingPreset(null)}
                 className="btn btn-ghost"
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -379,7 +385,7 @@ export function Sidebar({
                 className="btn btn-danger"
               >
                 <Trash2 />
-                确认删除
+                {t("presets.deleteConfirm.confirm")}
               </button>
             </div>
           </div>

@@ -33,10 +33,12 @@ import { UpdateModsModal } from "./components/modals/UpdateModsModal";
 import { FeatureTour } from "./components/onboarding/FeatureTour";
 import { SetupWizardModal } from "./components/onboarding/SetupWizardModal";
 import { GlobalContextMenu } from "./components/ui/ContextMenu";
+import { useTranslation } from "./i18n/useTranslation";
 import { useAppStore } from "./store/useAppStore";
 import type { GameLogEvent, PresetSummary } from "./types";
 
 export default function App() {
+  const { t } = useTranslation();
   const init = useAppStore((s) => s.init);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const initialized = useAppStore((s) => s.initialized);
@@ -428,10 +430,10 @@ export default function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                    欢迎使用 CraftShelf
+                    {t("presets.welcomeTitle")}
                   </h1>
                   <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    创建或导入一套模组预设，按版本与加载器有序管理本地 Minecraft 模组。
+                    {t("presets.welcomeDesc")}
                   </p>
                 </div>
 
@@ -442,7 +444,7 @@ export default function App() {
                     className="btn btn-primary"
                   >
                     <Plus />
-                    新建空白预设
+                    {t("presets.createBlank")}
                   </button>
                   <button
                     type="button"
@@ -450,7 +452,7 @@ export default function App() {
                     className="btn btn-secondary"
                   >
                     <FolderUp />
-                    导入整合包
+                    {t("presets.importModpack")}
                   </button>
                   <button
                     type="button"
@@ -458,14 +460,14 @@ export default function App() {
                     className="btn btn-secondary"
                   >
                     <Wand2 />
-                    配置向导
+                    {t("presets.setupWizard")}
                   </button>
                 </div>
 
                 <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[var(--text-muted)]">
                   <button type="button" onClick={openLinkImportModal}
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors">
-                    <Link2 className="w-3.5 h-3.5" /> 通过链接导入
+                    <Link2 className="w-3.5 h-3.5" /> {t("presets.linkImport")}
                   </button>
                   <button
                     type="button"
@@ -473,7 +475,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors"
                   >
                     <Gamepad2 className="w-3.5 h-3.5" />
-                    管理游戏版本
+                    {t("presets.manageVersions")}
                   </button>
                   <span aria-hidden="true" className="opacity-40">
                     ·
@@ -484,14 +486,12 @@ export default function App() {
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors"
                   >
                     <Compass className="w-3.5 h-3.5" />
-                    30 秒功能导览
+                    {t("presets.tourCta")}
                   </button>
                 </div>
 
                 <p className="text-[11px] text-[var(--text-faint)]">
-                  支持随时将 <code className="text-[var(--text-muted)]">.jar</code>、
-                  <code className="text-[var(--text-muted)]">.mrpack</code> 或{" "}
-                  <code className="text-[var(--text-muted)]">.zip</code> 整合包拖入窗口一键部署游玩
+                  {t("presets.dragDropHint")}
                 </p>
               </div>
             </div>

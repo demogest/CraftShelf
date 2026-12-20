@@ -1256,6 +1256,8 @@ pub struct ExportModpackRequest {
     pub include_disabled: bool,
     #[serde(default)]
     pub include_overrides: Vec<String>,
+    #[serde(default)]
+    pub server_subset_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1268,6 +1270,10 @@ pub struct ExportModpackResult {
     pub override_file_count: usize,
     pub total_bytes: u64,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub excluded_client_only_mods: Vec<String>,
+    #[serde(default)]
+    pub unknown_side_mods: Vec<String>,
     pub elapsed_ms: u64,
 }
 

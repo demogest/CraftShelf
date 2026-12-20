@@ -405,6 +405,7 @@ export interface ExportModpackRequest {
   loaderVersion: string | null;
   includeDisabled: boolean;
   includeOverrides: string[];
+  serverSubsetOnly?: boolean;
 }
 
 export interface ExportModpackResult {
@@ -415,6 +416,8 @@ export interface ExportModpackResult {
   overrideFileCount: number;
   totalBytes: number;
   warnings: string[];
+  excludedClientOnlyMods: string[];
+  unknownSideMods: string[];
   elapsedMs: number;
 }
 
