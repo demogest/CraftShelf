@@ -864,6 +864,7 @@ export const zhCN = {
     subtitleOfflineOnly: "管理与切换多个离线及外置登录账号（当前构建暂未开放微软正版登录）",
     savedHeading: "已保存账号",
     switchHint: "点击账号卡片即可切换当前启动身份",
+    switched: "已切换为{{provider}}账号「{{username}}」",
     empty: "暂无已保存账号，请在下方登录正版/外置账号或创建一个离线账号。",
     activeBadge: "当前使用",
     copyUuidTooltip: "点击复制完整 UUID：{{uuid}}",

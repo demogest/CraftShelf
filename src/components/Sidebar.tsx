@@ -19,6 +19,7 @@ import { TOUR_ANCHORS } from "../config/onboarding";
 import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetSummary } from "../types";
+import { formatAccountProvider } from "../utils/format";
 import { PlayerAvatar } from "./PlayerAvatar";
 import { ActionMenu } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -93,21 +94,18 @@ export function Sidebar({
 
   const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
 
-  const accountStatusDot =
-    activeAccount?.accountType === "microsoft"
-      ? activeAccount.tokenStatus === "relogin_required"
-        ? "bg-amber-500"
-        : "bg-emerald-500"
-      : "bg-[var(--text-faint)]";
-
-  const accountStatusLabel =
-    activeAccount?.accountType === "microsoft"
-      ? activeAccount.tokenStatus === "relogin_required"
-        ? `${t("accounts.types.microsoft")} · ${t("accounts.status.reloginRequired")}`
-        : t("accounts.types.microsoft")
-      : activeAccount
-        ? t("accounts.tabs.offline")
-        : t("accounts.status.unconfigured");
+  const isExternal = activeAccount?.accountType === "yggdrasil";
+  const isOnline = isExternal || activeAccount?.accountType === "microsoft";
+  const needsLogin = isOnline && activeAccount?.tokenStatus === "relogin_required";
+  const accountStatusDot = !isOnline
+    ? "bg-[var(--text-faint)]"
+    : needsLogin ? "bg-amber-500" : "bg-emerald-500";
+  const provider = isOnline
+    ? formatAccountProvider(activeAccount, t)
+    : t("accounts.tabs.offline");
+  const accountStatusLabel = needsLogin
+    ? `${provider} · ${t("accounts.status.reloginRequired")}`
+    : provider;
 
   return (
     <aside className="w-[184px] lg:w-[208px] shrink-0 flex flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none">
@@ -315,7 +313,7 @@ export function Sidebar({
         >
           <button
             type="button"
-            onClick={() => openAccountModal()}
+            onClick={() => openAccountModal(isExternal ? "yggdrasil" : undefined)}
             className="w-full h-9 px-2 rounded-md hover:bg-[var(--bg-hover)] transition-colors flex items-center justify-between gap-2 text-left min-w-0"
           >
             <div className="flex items-center gap-2 min-w-0">
@@ -327,8 +325,15 @@ export function Sidebar({
                 size="sm"
                 cacheKey={avatarVersion}
               />
-              <span className="text-xs font-medium text-[var(--text-primary)] truncate">
-                {activeAccount?.username ?? t("accounts.status.unconfigured")}
+              <span className="min-w-0">
+                <span className="block truncate text-xs font-medium text-[var(--text-primary)]">
+                  {activeAccount?.username ?? t("accounts.status.unconfigured")}
+                </span>
+                {isExternal && (
+                  <span className="block truncate text-[10px] text-[var(--text-secondary)]">
+                    {provider}
+                  </span>
+                )}
               </span>
             </div>
             <span

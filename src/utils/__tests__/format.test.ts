@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { translate } from "../../i18n/index.ts";
 import {
+  formatAccountProvider,
   formatBytes,
   formatCount,
   formatDateTime,
@@ -9,6 +11,26 @@ import {
   joinPath,
   normalizePathForCompare,
 } from "../format.ts";
+
+describe("formatAccountProvider", () => {
+  const zh = (key: string) => translate("zh-CN", key);
+  const en = (key: string) => translate("en-US", key);
+
+  it("shows the authentication server only for external accounts", () => {
+    const account = { accountType: "yggdrasil", authServerName: " LittleSkin " };
+    assert.equal(formatAccountProvider(account, zh), "LittleSkin");
+    assert.equal(formatAccountProvider({ ...account, accountType: "microsoft" }, en), "Microsoft");
+    assert.equal(formatAccountProvider({ ...account, accountType: "offline" }, en), "Offline");
+  });
+
+  it("uses a localized external sign-in label for missing or blank server names", () => {
+    for (const authServerName of [undefined, null, "", "   "]) {
+      const account = { accountType: "yggdrasil", authServerName };
+      assert.equal(formatAccountProvider(account, zh), "外置登录");
+      assert.equal(formatAccountProvider(account, en), "External Auth");
+    }
+  });
+});
 
 describe("formatBytes", () => {
   it("formats zero, negative, and non-finite inputs as 0 B", () => {

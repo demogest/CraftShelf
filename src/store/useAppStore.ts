@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/tauri";
+import { t } from "../i18n";
 import {
   extractMissingJavaMajorFromError,
   isJavaInstallCancelledError,
@@ -9,6 +10,7 @@ import {
 } from "../config/java";
 import type {
   AccountSummary,
+  AccountTab,
   AppConfig,
   AppUpdateInfo,
   AppUpdateProgressEvent,
@@ -49,7 +51,7 @@ import type {
   UpdatePresetInput,
   UpdateSettingsInput,
 } from "../types";
-import { normalizePathForCompare } from "../utils/format";
+import { formatAccountProvider, normalizePathForCompare } from "../utils/format";
 import { classifyModpackInstallResult } from "../utils/modpackOutcome";
 import {
   MIGRATION_LOCK_MESSAGE,
@@ -137,7 +139,7 @@ interface AppStore {
   msAuthConfig: MsAuthConfigStatus | null;
   msAuthConfigError: string | null;
   showAccountModal: boolean;
-  accountModalInitialTab: "microsoft" | "offline";
+  accountModalInitialTab: AccountTab;
   avatarVersion: number;
 
   // Game Launcher state
@@ -270,7 +272,7 @@ interface AppStore {
   deleteAccount: (accountId: string) => Promise<boolean>;
   setMsAuthClientId: (clientId: string | null) => Promise<{ ok: boolean; error?: string }>;
   refreshMicrosoftAccount: (accountId: string) => Promise<boolean>;
-  openAccountModal: (initialTab?: "microsoft" | "offline") => void;
+  openAccountModal: (initialTab?: AccountTab) => void;
   closeAccountModal: () => void;
   bumpAvatarVersion: () => void;
 
@@ -1671,9 +1673,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ accounts });
       const active = accounts.find((a) => a.isActive);
       if (active) {
+        const provider = formatAccountProvider(active, t);
         get().pushToast(
           "success",
-          `已切换为${active.accountType === "microsoft" ? "微软正版" : "离线"}账号「${active.username}」`,
+          t("accounts.switched", { provider, username: active.username }),
         );
       }
       return true;

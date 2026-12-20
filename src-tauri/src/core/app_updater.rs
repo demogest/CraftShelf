@@ -1829,7 +1829,8 @@ mod tests {
     #[test]
     fn test_utf8_bom_powershell_scripts_with_chinese_and_apostrophe_paths() {
         let tmp = TempDir::new().unwrap();
-        let cn_dir = PathBuf::from(r"E:\我的世界\Player's CraftShelf (便携版)");
+        let parent = PathBuf::from(r"E:\我的世界");
+        let cn_dir = parent.join("Player's CraftShelf (便携版)");
         let exe = cn_dir.join("craftshelf.exe");
         let new_tmp = cn_dir.join(PORTABLE_NEW_EXE_TMP_NAME);
         let old_bak = cn_dir.join(PORTABLE_OLD_EXE_NAME);
@@ -1844,7 +1845,8 @@ mod tests {
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "script must start with UTF-8 BOM");
         let text = std::str::from_utf8(&bytes[3..]).unwrap();
         // Single quote inside path must be doubled for PowerShell single-quoted string safety
-        assert!(text.contains(r"'E:\我的世界\Player''s CraftShelf (便携版)\craftshelf.exe'"));
+        let escaped_dir = parent.join("Player''s CraftShelf (便携版)");
+        assert!(text.contains(&format!("'{}'", escaped_dir.join("craftshelf.exe").display())));
         assert!(text.contains("$targetPid = 4242"));
         assert!(text.contains("Move-Item -LiteralPath $oldExePath -Destination $exePath -Force"));
 
@@ -1857,7 +1859,7 @@ mod tests {
         assert_eq!(&nsis_bytes[..3], &[0xEF, 0xBB, 0xBF]);
         let nsis_text = std::str::from_utf8(&nsis_bytes[3..]).unwrap();
         assert!(nsis_text.contains("$installerArgs = '/P /D=' + $exeDir"));
-        assert!(nsis_text.contains(r"'E:\我的世界\Player''s CraftShelf (便携版)'"));
+        assert!(nsis_text.contains(&format!("'{}'", escaped_dir.display())));
     }
 
     #[cfg(target_os = "windows")]

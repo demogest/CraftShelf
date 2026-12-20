@@ -906,13 +906,15 @@ export interface LaunchGameRequest {
   syncPresetId?: string | null;
 }
 
+export type AccountTab = "microsoft" | "offline" | "yggdrasil";
+
 export interface RunningGameInfo {
   instanceId: string;
   versionId: string;
   rootPath: string;
   pid: number;
   playerName: string;
-  accountType?: "microsoft" | "offline" | string;
+  accountType?: AccountTab | string;
   javaPath: string;
   gameDir: string;
   startedAt: string;
@@ -920,7 +922,7 @@ export interface RunningGameInfo {
 
 export interface AccountSummary {
   id: string;
-  accountType: "microsoft" | "offline" | "yggdrasil" | string;
+  accountType: AccountTab | string;
   authServerUrl?: string | null;
   authServerName?: string | null;
   username: string;

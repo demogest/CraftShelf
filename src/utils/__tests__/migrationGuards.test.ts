@@ -73,6 +73,14 @@ describe("migrationGuards", () => {
     );
   });
 
+  it("blocks every Yggdrasil launch only until migration restart", () => {
+    for (const tokenStatus of ["valid", "needs_refresh", "relogin_required"]) {
+      const account = { accountType: "yggdrasil", tokenStatus };
+      assert.equal(shouldBlockLaunch(PENDING_MIGRATION, {}, account), true);
+      assert.equal(shouldBlockLaunch(null, {}, account), false);
+    }
+  });
+
   it("blocks Microsoft login whenever migration restart is pending", () => {
     assert.equal(shouldBlockMicrosoftLogin(null), false);
     assert.equal(shouldBlockMicrosoftLogin(undefined), false);

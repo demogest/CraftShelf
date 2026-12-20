@@ -289,12 +289,7 @@ async fn login_external(
         .available_profiles
         .iter()
         .chain(&session.selected_profile)
-        .any(|p| {
-            p.name.contains(password)
-                || p.name.contains(&access)
-                || p.id == password
-                || p.id == access
-        })
+        .any(|p| p.exposes_secret(password) || p.exposes_secret(&access))
     {
         return Err(AppError::Other("认证服务器返回了不安全的角色信息".into()));
     }
@@ -335,7 +330,7 @@ async fn login_external(
         let bound_access = bound
             .decrypt_access_token()
             .map_err(|_| AppError::Other("无法读取外置登录凭证".into()))?;
-        if bound.selected_profile.as_ref() != Some(target) || target.name.contains(&bound_access) {
+        if bound.selected_profile.as_ref() != Some(target) || target.exposes_secret(&bound_access) {
             return Err(AppError::Other(
                 "认证服务器未确认所选角色，请重新登录".into(),
             ));
@@ -395,7 +390,7 @@ mod tests {
         )?;
         let profile_id = "123456781234123412341234567890ab";
         let worker = std::thread::spawn(move || {
-            let profiles = r#"{"accessToken":"access-first","clientToken":"client-first","availableProfiles":[{"id":"123456781234123412341234567890ab","name":"Alex"},{"id":"123456781234123412341234567890ac","name":"Steve"}]}"#;
+            let profiles = r#"{"accessToken":"access-first","clientToken":"client-first","availableProfiles":[{"id":"123456781234123412341234567890ab","name":"Alex"},{"id":"123456781234123412341234567890ac","name":"Player123"}]}"#;
             let bound = r#"{"accessToken":"access-bound","clientToken":"client-bound","selectedProfile":{"id":"123456781234123412341234567890ab","name":"Alex"}}"#;
             let renewed = r#"{"accessToken":"access-new","clientToken":"client-new","selectedProfile":{"id":"123456781234123412341234567890ab","name":"Alex2"}}"#;
             for (endpoint, status, body) in [
@@ -444,7 +439,9 @@ mod tests {
         });
         tauri::async_runtime::block_on(async {
             let login = |id| login_external(&db, &storage, &server, "email", "secret-password", id);
-            let choices = serde_json::to_value(login(None).await?)?;
+            let choices = serde_json::to_value(
+                login_external(&db, &storage, &server, "email", "123", None).await?,
+            )?;
             assert_eq!(choices["availableProfiles"].as_array().unwrap().len(), 2);
             assert!(db.list_account_records()?.is_empty());
             let summary = serde_json::to_value(login(Some(profile_id)).await?)?;

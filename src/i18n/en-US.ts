@@ -866,6 +866,7 @@ export const enUS = {
     subtitleOfflineOnly: "Manage offline and external auth accounts (Microsoft sign-in is disabled in this build).",
     savedHeading: "Saved Accounts",
     switchHint: "Click a card to switch your active launch identity",
+    switched: "Switched to {{username}} ({{provider}})",
     empty: "No accounts saved yet. Sign in below or create an offline account.",
     activeBadge: "Active",
     copyUuidTooltip: "Click to copy full UUID: {{uuid}}",

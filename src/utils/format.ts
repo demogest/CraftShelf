@@ -1,4 +1,17 @@
-import type { ModLoader } from "../types";
+import type { TranslationKey } from "../i18n";
+import type { AccountSummary, ModLoader } from "../types";
+
+export function formatAccountProvider(
+  account: Pick<AccountSummary, "accountType" | "authServerName">,
+  t: (key: TranslationKey) => string,
+): string {
+  if (account.accountType === "yggdrasil") {
+    return account.authServerName?.trim() || t("accounts.tabs.external");
+  }
+  return account.accountType === "microsoft"
+    ? t("accounts.types.microsoft")
+    : t("accounts.types.offline");
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";

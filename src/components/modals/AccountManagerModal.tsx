@@ -21,7 +21,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
-import type { AccountSummary, DeviceCodeStartInfo, YggdrasilProfile, YggdrasilServer } from "../../types";
+import type { AccountSummary, AccountTab, DeviceCodeStartInfo, YggdrasilProfile, YggdrasilServer } from "../../types";
 import {
   isMigrationLocked,
   MIGRATION_LOCK_MESSAGE,
@@ -29,8 +29,6 @@ import {
 } from "../../utils/migrationGuards";
 import { PlayerAvatar } from "../PlayerAvatar";
 import { Tooltip } from "../ui/Tooltip";
-
-type AccountTab = "microsoft" | "offline" | "yggdrasil";
 
 interface AccountManagerModalProps {
   initialTab?: AccountTab;
@@ -471,18 +469,6 @@ export function AccountManagerModal({
     }
   };
 
-  const activateAccount = async (acc: AccountSummary) => {
-    if (isMigrationLocked(useAppStore.getState().migrationPendingRestart)) return;
-    if (acc.accountType !== "yggdrasil") return setActiveAccount(acc.id);
-    try {
-      const updated = await api.setActiveAccount(acc.id);
-      useAppStore.setState({ accounts: updated });
-      pushToast("success", `已切换为外置账号「${acc.username}」`);
-    } catch (err) {
-      pushToast("error", String(err));
-    }
-  };
-
   const handleRefreshAccount = async (acc: AccountSummary) => {
     if (refreshingId || isMigrationLocked(useAppStore.getState().migrationPendingRestart)) return;
     setRefreshingId(acc.id);
@@ -588,14 +574,14 @@ export function AccountManagerModal({
                       aria-disabled={blocked || undefined}
                       onClick={() => {
                         if (!isEditing && !isDeleting && !acc.isActive && !blocked) {
-                          void activateAccount(acc);
+                          void setActiveAccount(acc.id);
                         }
                       }}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget) return;
                         if ((e.key === "Enter" || e.key === " ") && !acc.isActive && !blocked) {
                           e.preventDefault();
-                          void activateAccount(acc);
+                          void setActiveAccount(acc.id);
                         }
                       }}
                       className={`p-3 rounded-xl border transition-colors flex items-center justify-between gap-3 ${

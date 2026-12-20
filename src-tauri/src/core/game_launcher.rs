@@ -1671,7 +1671,7 @@ pub(crate) async fn ensure_yggdrasil_session(
     if renewed
         .selected_profile
         .as_ref()
-        .is_some_and(|p| p.name.contains(&access) || p.name.contains(&new_access))
+        .is_some_and(|p| p.exposes_secret(&access) || p.exposes_secret(&new_access))
     {
         return Err(AppError::Other("认证服务器返回了不安全的角色信息".into()));
     }

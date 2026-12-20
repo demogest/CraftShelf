@@ -46,12 +46,12 @@
 - **灵活禁用策略与孤儿清理**：支持「重命名为 `.disabled`」或「从游戏目录移出」两种禁用方式；模组库支持按字段排序、点击查看每个模组的预设引用关系，并提供带预览二次确认的安全**孤儿模组垃圾回收（GC）**。
 
 ### 2. 在线资源市场、链接导入与协议接管
-- **Modrinth + CurseForge 聚合搜索**：一站式浏览与下载**模组（Mods）、光影包（Shaders）、材质包（Resource Packs）**；内置 **100+ 热门模组中文词典智能联想**与 MC 百科直达。
+- **全品类市场** 在 Modrinth 与 CurseForge 搜索模组、整合包、光影包、材质包和数据包。可按游戏版本筛选，支持热门模组中文联想与 MC 百科直达。
 - **`modrinth://` 与 `curseforge://` 协议接管**：免管理员权限通过 `HKCU\Software\Classes` 注册接管（安装版与便携版均适用），自动备份原有接管程序并支持无损还原，配合单实例唤醒避免多开冲突。
 - **应用内链接导入（含数据包）**：支持粘贴 Modrinth / CurseForge 网页或协议链接，统一解析并下载安装**模组、整合包、光影、材质包与数据包（Datapacks，可安装至指定存档或版本全局目录）**，全链路经过域名白名单与哈希/大小校验。
 - **跨搜索、跨分页批量安装队列**：在资源市场中连续勾选多个项目加入批量队列，系统自动按目标预设或游戏版本匹配最合适的 MC 版本与加载器，支持逐项覆写版本、自动解析并合并必需前置依赖、统一进度安装与随时取消，批量结束后仅执行一次目录同步。
-- **预设一键检查更新与依赖补齐**：基于 Modrinth **SHA-512** 精准匹配已安装文件，一键检测并应用模组更新；发现缺失前置依赖时可直接从市场解析并批量补齐。
-- **安全凭证托管**：CurseForge API Key 仅在本地通过 **Windows DPAPI (`CryptProtectData`)** 加密后存入 SQLite，前端不持有、不回显明文。
+- **双平台更新与快照回滚** 通过 Modrinth SHA-512 与 CurseForge 文件指纹匹配已安装模组，按游戏版本和加载器筛选更新。可以批量补齐前置依赖，在更新前创建预设快照，查看增删、版本与启用状态差异后再决定是否回滚。
+- **下载调度器** Rust 内核支持并发上限、带宽限制、断点续传、哈希校验和失败队列重试。具体下载流程可用的选项取决于该流程的接入情况。
 
 ### 3. 多加载器 `.jar` 并行解析与智能体检
 - **Rayon 多线程并行解析**：原生解析 **Fabric** (`fabric.mod.json`)、**Quilt** (`quilt.mod.json`)、**NeoForge** (`META-INF/neoforge.mods.toml`)、**Forge 1.13+** (`META-INF/mods.toml`，自动解析 `${file.jarVersion}`)、**Legacy Forge** (`mcmod.info`) 以及 **Jar-in-Jar 嵌套主模组**（如 `GAMELIBRARY` 封装的 NeoForge 模组，自动穿透 `META-INF/jarjar/metadata.json` 避免误判为旧版 Forge），并带无清单兜底与启动后台元数据缓存自动升级机制。
@@ -59,21 +59,29 @@
 - **Sinytra Connector 与多加载器体检**：自动识别 **NeoForge `provides` 别名声明、多加载器合一 JAR、Sinytra Connector（Fabric-on-NeoForge 兼容桥）与清单别名**，显著减少跨加载器误报；实时检测当前预设中的**重复 `modId`**、**模组加载器与预设不匹配**以及**缺失必需前置依赖**，在预设顶栏与模组详情抽屉中给出清晰提示与修复入口。
 
 ### 4. 游戏版本、加载器插件、实时安装进度与运行环境管理
+- **版本实例工作台与存档备份** 在实例内管理光影、材质、数据包、截图和配置文件。保存配置时自动生成 `.bak`。世界存档可单独备份为 ZIP，保存在 `craftshelf_backups/saves`。还原会替换现有存档，请先退出游戏并备份最新进度。
 - **多启动器目录自动发现**：自动扫描并兼容 **PCL2、HMCL、官方 `.minecraft`、PrismLauncher / MultiMC、Modrinth App** 等游戏根目录，支持多根目录自由切换与管理。
 - **完整版本与组件栈管理**：深度识别已安装版本的组件构成（**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**）与版本隔离状态；内置 **BMCLAPI 国内加速镜像 / 官方源** 切换，支持在线安装全新 MC 版本、为现有版本附加/升级/移除加载器或 OptiFine（含离线本地 `.jar` 安装包），并与 Mod 预设无重复联动。
 - **实时安装阶段步进器与取消**：整合包、版本与 Forge / NeoForge 补丁安装过程中展示阶段步进器、细粒度进度、可展开实时日志与一键取消，安全中止临时目录与子进程。
 - **Java 运行时探测与一键托管安装**：自动探测本机全部 Java（`JAVA_HOME`、`PATH`、Windows 注册表、主流发行商目录及 PCL2 内置 Java），提供系统内存建议与 MC–Java 版本兼容性诊断；支持从 **Adoptium / 清华 TUNA 镜像**在线下载、安装、取消与卸载内置托管 Java。
 
 ### 5. 账号管理与游戏直接启动
+- **Yggdrasil / Authlib-Injector 外置登录** 在账号管理中选择外置登录，连接 LittleSkin 或自建认证服务器，选择游戏角色。启动时校验会话，必要时刷新令牌，再通过 Authlib-Injector 启动。密码仅用于向所选服务认证，请确认服务器可信。
+- **智能崩溃诊断器** 结合崩溃报告、JVM 错误文件、游戏日志与预设体检结果，在本地识别 Java 版本不兼容、内存不足、缺失依赖和 Mixin 冲突。可查看可疑模组、关键日志与修复建议，复制脱敏的 Markdown 报告。
 - **内置启动与实时控制台**：支持为版本配置独立或全局 Java、JVM 内存与启动参数，直接从 CraftShelf 启动游戏并跟踪运行进程，支持实时查看日志的**游戏控制台抽屉**与一键终止进程（主动停止不会被误判为崩溃；Windows 长命令行 `@argfile` 在进程退出或延迟兜底后经所属句柄尽力覆写并删除，启动时历史残留仅在 `symlink_metadata()` 校验为普通文件后安全移除）。
-- **离线账号与微软正版登录（可选编译启用）**：内置多离线账号管理与皮肤头像缓存（`mcskin://` 协议）；通过编译期配置可开启微软官方 OAuth Device Code 登录，刷新令牌与访问令牌均经 Windows DPAPI 加密存储。
+- **离线账号与微软正版登录** 可管理多个离线账号并缓存头像。微软 OAuth 设备码登录已实现，官方构建启用仍待外部审批。
 
 ### 6. 通用整合包双向导入导出与分享
+- **整合包三方差异升级** 比较原始安装基线、本地实例与上游新版。可从 Modrinth 或 CurseForge 获取新版，也可选择本地包。默认保留本地配置，逐项选择采用上游变更时会先备份冲突文件。升级前自动创建预设快照，游戏和加载器版本保持不变。预设快照不包含世界存档。
+- **服务端模组子集导出** 导出时可排除已知仅客户端模组。无法确定运行端的模组会保留，并提示人工复核。
+- **`.mrpack` 文件关联** Windows 与 Linux 可在设置中单独注册或解除关联，双击整合包进入导入预览。macOS 暂需从应用内导入。
 - **7 格式统一导入**：自动识别并安全导入 **CraftShelf (`.mcpreset.zip`)**、**Modrinth (`.mrpack`)**、**CurseForge (`.zip`)**、**MCBBS（HMCL / PCL2）**、**MultiMC / PrismLauncher**、**旧版 HMCL (`modpack.json`)** 与**通用整合包压缩包 (`.zip`)**，支持预览本地 CAS 复用率、优先使用内嵌 JAR 与一键部署游玩 / 仅导入预设。
 - **5 格式流式导出**：支持将预设或已安装版本原子流式导出为 **`.mrpack`**（在线反查 Modrinth 哈希并按项目 `client_side` / `server_side` 映射环境字段）、**MCBBS**、**MultiMC / Prism**、**CurseForge** 与 **`.mcpreset.zip`**，自动剔除日志、缓存与敏感文件。
 - **文本清单导出**：支持一键复制 **Markdown 表格**或**纯文本**模组清单，便于整合包文档编写与社区分享。
 
 ### 7. 精炼现代的原生桌面体验
+- **中英双语切换** 在「设置 → 外观」选择简体中文、英语或跟随系统。部分功能面板和后端提示仍使用中文。
+- **虚拟列表** 模组库和预设列表只渲染可视区域附近的行或卡片，键盘移动焦点时自动滚动。
 - **跟随系统三态主题**：支持**跟随系统（默认）/ 浅色白桦 / 暗黑曜石**三态主题，内置首帧防闪烁主题脚本与满足 WCAG AA 对比度规范的视觉层级。
 - **高密度工作区与浮层详情**：默认 44px 紧凑列表视图（可切换卡片视图并持久化），右侧 352px 浮层模组详情抽屉打开时列表零位移，支持 `Esc` 关闭与 `↑` / `↓` 按当前筛选排序连续浏览。
 - **应用原生右键菜单**：屏蔽浏览器默认调试菜单与快捷键，在侧边栏预设、模组行、模组库、游戏版本、资源卡片、文本选区与输入框全面提供一致的定制右键操作菜单。
@@ -97,6 +105,10 @@
 | **绿色便携版（Portable ZIP）** | `CraftShelf-Portable-v0.5.0-win-x64.zip` | U 盘随身携带、多机同步、不想写入系统盘 | 同目录 `CraftShelfData/`（由 `craftshelf_data_dir.txt` 指示） | 应用内原地原子替换可执行文件并自动重启 |
 
 > **系统要求**：Windows 10 / 11 (x64)，内置 WebView2 运行时（Windows 11 默认自带，Windows 10 若缺失可从微软官网安装 Evergreen WebView2 Runtime）。
+
+### 跨平台适配
+
+[跨平台 CI](.github/workflows/cross-platform.yml) 覆盖 macOS Apple Silicon（App、DMG）与 Linux x64（DEB、AppImage）的构建和测试。Linux 使用 XDG 注册协议与文件关联，凭证存储需要可用的 Secret Service 和 `secret-tool`。下文的 NSIS、便携版原地更新和 SmartScreen 说明适用于 Windows。
 
 ### 首次运行提示（Windows SmartScreen）
 由于当前项目知名度与用户规模较小，SignPath Foundation 暂未批准本项目的免费开源代码签名申请，因此 GitHub Releases 发布的 Windows 可执行文件目前**未附带 Windows Authenticode 数字签名**。首次运行时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」提示。你可以点击「更多信息」核对文件来源后选择「仍要运行」——所有官方发行包均由 GitHub Actions 从公开源码自动编译生成，应用内更新仍强制执行 **Ed25519 签名 + SHA-256** 双重校验，同时建议通过发布页附带的 `SHA256SUMS.txt` 核验本地文件哈希：
@@ -152,7 +164,7 @@ Get-FileHash .\CraftShelf_0.5.0_x64-setup.exe -Algorithm SHA256
 | **桌面框架** | Tauri v2 (`tauri`, `plugin-dialog`, `plugin-opener`) | 原生 Windows 窗口、自定义协议、低内存 WebView2 容器 |
 | **后端语言与并发** | Rust (Edition 2021) + `rayon` | 并行 `.jar` 扫描解析、SHA-256 哈希与同步引擎 |
 | **数据库与存储** | `rusqlite` (bundled SQLite WAL) + 自研 CAS 目录 | 事务性元数据索引、SHA-256 去重文件仓库与图标缓存 |
-| **网络与加密校验** | `reqwest` (`rustls-tls`, HTTP/2) · `ed25519-dalek` · `sha2` · Windows DPAPI (`windows-sys`) | 市场/版本/Java 流式下载、更新包验签、本地敏感密钥加密 |
+| **网络与加密校验** | `reqwest` (`rustls-tls`, HTTP/2) · `ed25519-dalek` · `sha2` · Windows DPAPI · macOS Keychain · Linux Secret Service | 市场/版本/Java 流式下载、更新包验签、本地敏感密钥加密 |
 | **前端框架与状态** | React 19 + TypeScript + Vite 8 + Zustand 5 | 声明式桌面 UI、响应式全局状态与持久化视图偏好 |
 | **样式与交互** | Tailwind CSS v4 + `lucide-react` + `motion` + `driver.js` | 双主题 Token 系统、紧凑数据视图、动效与新手导览 |
 
@@ -259,10 +271,14 @@ Copy-Item scripts/.env.local.ps1.example scripts/.env.local.ps1
 # 开发模式热重载（自动探测 MSVC / Windows SDK 并启动 Vite + Tauri）
 pwsh -File scripts/dev.ps1
 
-# 仅执行前端 TypeScript 类型检查与 Vite 生产构建
+# 前端类型检查、生产构建与测试
 npm run build
+npm test
 
-# 运行 Rust 单元测试（在加载构建环境后）
+# 加载 Windows 构建环境，执行 Clippy 和 Rust 单元测试
+. ./scripts/common.ps1
+Initialize-CraftShelfBuildEnv
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 
 # 仅编译 Release 可执行文件（快速构建，不打包安装包）
@@ -297,7 +313,7 @@ pwsh -File scripts/bump-version.ps1 minor -Push
 
 推送 `v*` 标签或合入 `master` / `main` 分支后，[`.github/workflows/windows.yml`](.github/workflows/windows.yml) 会自动执行：
 - 版本一致性校验与 `ci-latest` 触发判定；
-- 前端类型检查与构建（`npm run build`）及条件前端测试（当 `package.json` 定义 `test` 脚本时自动执行 `npm test`）；
+- 前端类型检查与构建（`npm run build`）及工具函数和双语词典测试（`npm test`）；
 - Rust 格式检查（`cargo fmt --check`，当前为非阻塞提醒）、Clippy 静态检查（`cargo clippy --locked --all-targets`）与单元测试（`cargo test --locked`）；
 - 编译 Windows NSIS 安装包与白名单纯净 Portable ZIP（启用 SignPath 时校验 Authenticode 签名且 `Status -eq 'Valid'`），生成中文分组 Release Notes、Ed25519 签名的 `update-manifest.json` 与 `SHA256SUMS.txt`；
 - 按标签隔离并发组发布正式 GitHub Release；主分支提交按条件滚动更新 `ci-latest` 预发布版（先传二进制后更新清单，并通过非取消并发组降低中途损坏与错配窗口；GitHub Release API 本身非跨文件事务原子）。
@@ -307,8 +323,8 @@ pwsh -File scripts/bump-version.ps1 minor -Push
 ## 安全与隐私
 
 - **零遥测与本地优先**：CraftShelf 不收集任何遥测、统计、崩溃报告或广告标识，不运营任何自有后端服务器；所有模组库、预设和数据库完全保存在你的本地设备上。
-- **最小化外网连接**：仅在你主动发起搜索、安装、更新检测或开启对应功能时访问必要的第三方源（Modrinth、CurseForge、Mojang/BMCLAPI、Adoptium/TUNA、可选微软官方登录、GitHub Releases 或你配置的加速镜像）。
-- **凭证本地加密**：CurseForge API Key 与微软 OAuth 令牌均通过 Windows DPAPI 加密落盘，绝不以明文暴露给前端或写入仓库。
+- **最小化外网连接**：仅在你主动发起搜索、安装、更新检测或开启对应功能时访问必要的第三方源（Modrinth、CurseForge、Mojang/BMCLAPI、Adoptium/TUNA、所选外置认证服务器、Authlib-Injector 下载源、可选微软官方登录、GitHub Releases 或你配置的加速镜像）。
+- **本地凭证保护** CurseForge API Key、微软 OAuth 与外置登录令牌由 Windows DPAPI、macOS 钥匙串或 Linux Secret Service 保护。系统凭证服务不可用时拒绝明文存储。
 - **代码签名现状与构建溯源**：目前因项目知名度较低，SignPath Foundation 拒绝了本项目的免费开源代码签名申请，发行包暂未进行 Windows Authenticode 签名（待后续项目成长达到门槛后再考虑重新申请）。所有正式发行产物均由 GitHub Actions 公开工作流从源码自动构建，并附带 `SHA256SUMS.txt` 与 Ed25519 签名的 `update-manifest.json` 供独立校验；详见 [docs/code-signing-policy.md](docs/code-signing-policy.md)。
 
 ---

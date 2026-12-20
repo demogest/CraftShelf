@@ -22,7 +22,8 @@ export function shouldBlockVersionInstall(
  * Launching with `syncPresetId` applies the preset and persists `game_mods_dir`
  * and `active_preset_id` to SQLite. Launching a Microsoft account whose token
  * is not currently valid also triggers `complete_xbox_mc_and_persist` (DB + avatar
- * write). Both must be blocked while migration restart is pending.
+ * write). Yggdrasil always validates on launch and may rotate tokens, even
+ * when the cached status is valid.
  */
 export function shouldBlockLaunch(
   migrationPendingRestart: unknown,
@@ -33,10 +34,8 @@ export function shouldBlockLaunch(
   if (typeof req.syncPresetId === "string" && req.syncPresetId.trim().length > 0) {
     return true;
   }
-  if (account?.accountType === "microsoft" && account.tokenStatus !== "valid") {
-    return true;
-  }
-  return false;
+  return account?.accountType === "yggdrasil" ||
+    (account?.accountType === "microsoft" && account.tokenStatus !== "valid");
 }
 
 /**

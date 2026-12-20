@@ -100,6 +100,13 @@ pub struct YggdrasilProfile {
     pub name: String,
 }
 
+impl YggdrasilProfile {
+    pub(crate) fn exposes_secret(&self, secret: &str) -> bool {
+        // Short substrings such as "123" are common in legitimate player names.
+        self.id == secret || (secret.chars().count() >= 8 && self.name.contains(secret))
+    }
+}
+
 /// Parsed Yggdrasil authentication/refresh payload prior to secret encryption.
 ///
 /// Intentionally does NOT implement `Serialize`, and its `Debug` impl redacts `access_token`
@@ -1182,6 +1189,20 @@ pub async fn validate_encrypted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_secret_check_ignores_short_substrings_but_keeps_exact_id_checks() {
+        let profile = YggdrasilProfile {
+            id: "123456781234123412341234567890ab".into(),
+            uuid_dashed: "12345678-1234-1234-1234-1234567890ab".into(),
+            name: "Player12345678".into(),
+        };
+        assert!(!profile.exposes_secret("123"));
+        assert!(!profile.exposes_secret("1234567"));
+        assert!(profile.exposes_secret("12345678"));
+        assert!(profile.exposes_secret("Player123"));
+        assert!(profile.exposes_secret(&profile.id));
+    }
 
     #[test]
     fn test_normalize_api_url_shorthand_and_trailing_slash() {
