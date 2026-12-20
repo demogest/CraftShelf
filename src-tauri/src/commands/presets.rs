@@ -38,6 +38,7 @@ pub fn create_preset(
     state: State<'_, AppState>,
     input: CreatePresetInput,
 ) -> AppResult<PresetSummary> {
+    let _guard = state.storage.begin_write()?;
     state.db.create_preset(&input)
 }
 
@@ -46,11 +47,13 @@ pub fn update_preset(
     state: State<'_, AppState>,
     input: UpdatePresetInput,
 ) -> AppResult<PresetSummary> {
+    let _guard = state.storage.begin_write()?;
     state.db.update_preset(&input)
 }
 
 #[tauri::command]
 pub fn delete_preset(state: State<'_, AppState>, preset_id: String) -> AppResult<()> {
+    let _guard = state.storage.begin_write()?;
     state.db.delete_preset(&preset_id)
 }
 
@@ -60,6 +63,7 @@ pub fn clone_preset(
     source_id: String,
     new_name: String,
 ) -> AppResult<PresetSummary> {
+    let _guard = state.storage.begin_write()?;
     state.db.clone_preset(&source_id, &new_name)
 }
 
@@ -70,11 +74,9 @@ pub async fn add_library_mods_to_preset(
     mod_hashes: Vec<String>,
 ) -> AppResult<usize> {
     let db = state.db.clone();
-    let cas_lock = state.cas_lock.clone();
+    let storage = state.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_write()?;
         db.add_library_mods_to_preset_batch(&preset_id, &mod_hashes)
     })
     .await
@@ -88,6 +90,7 @@ pub fn set_preset_mods_enabled(
     mod_hashes: Vec<String>,
     enabled: bool,
 ) -> AppResult<()> {
+    let _guard = state.storage.begin_write()?;
     state
         .db
         .set_preset_mods_enabled(&preset_id, &mod_hashes, enabled)
@@ -99,6 +102,7 @@ pub fn remove_mods_from_preset(
     preset_id: String,
     mod_hashes: Vec<String>,
 ) -> AppResult<()> {
+    let _guard = state.storage.begin_write()?;
     state.db.remove_mods_from_preset(&preset_id, &mod_hashes)
 }
 
@@ -111,17 +115,10 @@ pub async fn scan_game_dir(
 ) -> AppResult<ScanDirResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let sync_lock = state.sync_lock.clone();
-    let cas_lock = state.cas_lock.clone();
     let pb = PathBuf::from(dir_path.trim());
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _sync_guard = sync_lock
-            .lock()
-            .map_err(|_| AppError::Other("同步锁异常".into()))?;
-        let _cas_guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_write()?;
         sync_engine::scan_game_dir(&db, &storage, &pb, create_preset_name, |evt| {
             let _ = app.emit("task-progress", evt);
         })
@@ -139,7 +136,9 @@ pub async fn preview_switch_preset(
     let data_dir = state.storage.data_dir().to_string_lossy().to_string();
     let cfg = db.get_config(&data_dir)?;
     let Some(game_dir) = cfg.game_mods_dir else {
-        return Err(AppError::InvalidInput("请先在设置或侧边栏绑定游戏 mods 目录".into()));
+        return Err(AppError::InvalidInput(
+            "请先在设置或侧边栏绑定游戏 mods 目录".into(),
+        ));
     };
     let disabled_mode = cfg.disabled_mode;
 
@@ -151,22 +150,12 @@ pub async fn preview_switch_preset(
 }
 
 #[tauri::command]
-pub async fn apply_preset(
-    state: State<'_, AppState>,
-    preset_id: String,
-) -> AppResult<SyncResult> {
+pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppResult<SyncResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let sync_lock = state.sync_lock.clone();
-    let cas_lock = state.cas_lock.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _sync_guard = sync_lock
-            .lock()
-            .map_err(|_| AppError::Other("同步锁异常".into()))?;
-        let _cas_guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_write()?;
 
         let data_dir = storage.data_dir().to_string_lossy().to_string();
         let cfg = db.get_config(&data_dir)?;
@@ -175,7 +164,7 @@ pub async fn apply_preset(
         };
         let disabled_mode = cfg.disabled_mode;
 
-        sync_engine::apply_preset(
+        sync_engine::apply_preset_locked(
             &db,
             &storage,
             &preset_id,

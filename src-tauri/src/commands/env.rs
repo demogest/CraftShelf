@@ -2,6 +2,7 @@ use crate::core::java_config::{
     IMAGE_TYPE_JRE, MIRROR_BMCLAPI, MIRROR_OFFICIAL, SETTING_DOWNLOAD_MIRROR,
     SETTING_JAVA_INSTALL_DIR,
 };
+use crate::core::storage::{CasStorage, PendingInstall};
 use crate::core::{env_detector, java_installer, mc_locator};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
 struct JavaInstallSlotGuard {
+    _reservation: PendingInstall,
     slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -27,8 +29,12 @@ impl Drop for JavaInstallSlotGuard {
 }
 
 fn acquire_java_install_slot(
+    storage: &CasStorage,
     slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
 ) -> AppResult<(Arc<AtomicBool>, JavaInstallSlotGuard)> {
+    // The installer writes its download, staging directory and final swap under
+    // runtimes/. Exclude migration for that whole interval without holding locks.
+    let reservation = storage.reserve_install()?;
     let mut guard = slot
         .lock()
         .map_err(|_| AppError::Other("Java 安装状态锁异常".into()))?;
@@ -39,7 +45,13 @@ fn acquire_java_install_slot(
     }
     let flag = Arc::new(AtomicBool::new(false));
     *guard = Some(flag.clone());
-    Ok((flag, JavaInstallSlotGuard { slot: slot.clone() }))
+    Ok((
+        flag,
+        JavaInstallSlotGuard {
+            slot: slot.clone(),
+            _reservation: reservation,
+        },
+    ))
 }
 
 fn cancel_java_install_slot(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) -> AppResult<bool> {
@@ -156,11 +168,15 @@ pub async fn install_java_runtime(
     state: State<'_, AppState>,
     req: InstallJavaRequest,
 ) -> AppResult<InstallJavaResult> {
-    let (cancel_flag, _slot_guard) = acquire_java_install_slot(&state.java_install_cancel)?;
+    state.storage.ensure_writable()?;
+    let (cancel_flag, _slot_guard) =
+        acquire_java_install_slot(&state.storage, &state.java_install_cancel)?;
     let mirror = state
         .db
         .get_setting(SETTING_DOWNLOAD_MIRROR)?
         .unwrap_or_else(|| MIRROR_BMCLAPI.to_string());
+    // The reservation keeps this check valid through the swap and DB registration.
+    state.storage.ensure_writable()?;
     java_installer::install_java_runtime(
         &state.db,
         state.storage.data_dir(),
@@ -186,13 +202,14 @@ pub async fn uninstall_managed_java(
     managed_id: Option<String>,
     install_dir: String,
 ) -> AppResult<Vec<JavaRuntime>> {
+    state.storage.ensure_writable()?;
     let db = state.db.clone();
-    let data_dir = state.storage.data_dir().to_path_buf();
+    let storage = state.storage.clone();
     let running_games = state.running_games.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        java_installer::uninstall_managed_java(
+        uninstall_java_from_storage(
+            &storage,
             &db,
-            &data_dir,
             &running_games,
             managed_id.as_deref(),
             &install_dir,
@@ -200,6 +217,24 @@ pub async fn uninstall_managed_java(
     })
     .await
     .map_err(|e| AppError::Other(format!("卸载 Java 异常: {e}")))?
+}
+
+fn uninstall_java_from_storage(
+    storage: &CasStorage,
+    db: &crate::db::Database,
+    running_games: &crate::core::game_launcher::RunningGameRegistry,
+    managed_id: Option<&str>,
+    install_dir: &str,
+) -> AppResult<Vec<JavaRuntime>> {
+    // begin_write rechecks ensure_writable after waiting for migration.
+    let _guard = storage.begin_write()?;
+    java_installer::uninstall_managed_java(
+        db,
+        storage.data_dir(),
+        running_games,
+        managed_id,
+        install_dir,
+    )
 }
 
 #[tauri::command]
@@ -286,17 +321,49 @@ mod tests {
 
     #[test]
     fn java_install_slot_prevents_concurrency_and_supports_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = CasStorage::new(tmp.path()).unwrap();
         let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         assert!(!cancel_java_install_slot(&slot).unwrap());
 
-        let (flag, guard) = acquire_java_install_slot(&slot).unwrap();
-        assert!(acquire_java_install_slot(&slot).is_err());
+        let (flag, guard) = acquire_java_install_slot(&storage, &slot).unwrap();
+        assert!(acquire_java_install_slot(&storage, &slot).is_err());
+        assert!(storage.begin_maintenance().is_err());
+        assert!(storage.begin_write().is_ok());
         assert!(!flag.load(Ordering::Relaxed));
         assert!(cancel_java_install_slot(&slot).unwrap());
         assert!(flag.load(Ordering::Relaxed));
 
         drop(guard);
         assert!(!cancel_java_install_slot(&slot).unwrap());
-        let (_flag2, _guard2) = acquire_java_install_slot(&slot).unwrap();
+        assert!(storage.begin_maintenance().is_ok());
+        let (_flag2, guard2) = acquire_java_install_slot(&storage, &slot).unwrap();
+        drop(guard2);
+        storage.mark_migrated();
+        assert!(acquire_java_install_slot(&storage, &slot).is_err());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn java_uninstall_after_freeze_keeps_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = CasStorage::new(tmp.path()).unwrap();
+        let db = crate::db::Database::open(&storage.db_path()).unwrap();
+        let runtime = java_installer::default_java_install_root(tmp.path()).join("test-java");
+        std::fs::create_dir(&runtime).unwrap();
+        let marker = runtime.join(crate::core::java_config::MANAGED_JAVA_MARKER);
+        std::fs::write(&marker, b"{}").unwrap();
+        storage.ensure_writable().unwrap();
+        // Migration completed while the uninstall was queued on the blocking pool.
+        storage.mark_migrated();
+        let result = uninstall_java_from_storage(
+            &storage,
+            &db,
+            &Default::default(),
+            None,
+            &runtime.to_string_lossy(),
+        );
+        assert!(marker.is_file());
+        assert!(result.is_err());
     }
 }

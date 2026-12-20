@@ -22,22 +22,13 @@ pub async fn import_jar_files(
 ) -> AppResult<BatchImportResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
-        sync_engine::import_jar_paths(
-            &db,
-            &storage,
-            &path_bufs,
-            preset_id.as_deref(),
-            |evt| {
-                let _ = app.emit("task-progress", evt);
-            },
-        )
+        let _guard = storage.begin_write()?;
+        sync_engine::import_jar_paths(&db, &storage, &path_bufs, preset_id.as_deref(), |evt| {
+            let _ = app.emit("task-progress", evt);
+        })
     })
     .await
     .map_err(|e| AppError::Other(format!("任务执行异常: {e}")))?
@@ -50,12 +41,9 @@ pub async fn delete_library_mods(
 ) -> AppResult<GcResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
-            .write()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_maintenance()?;
         let deleted_hashes = db.delete_mods_by_hashes_returning(&hashes)?;
         let mut freed_bytes = 0u64;
         for h in &deleted_hashes {
@@ -74,12 +62,9 @@ pub async fn delete_library_mods(
 pub async fn gc_orphan_mods(state: State<'_, AppState>) -> AppResult<GcResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
-            .write()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_maintenance()?;
         let orphans = db.delete_orphan_mods_atomic()?;
         if orphans.is_empty() {
             return Ok(GcResult {

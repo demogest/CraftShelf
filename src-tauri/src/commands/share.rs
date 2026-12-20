@@ -21,11 +21,11 @@ pub async fn export_preset_zip(
 ) -> AppResult<ExportResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
+    let export_lock = state.storage.cas_lock.clone();
     let out = PathBuf::from(output_path);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
+        let _cas_guard = export_lock
             .read()
             .map_err(|_| AppError::Other("仓库锁异常".into()))?;
         share_engine::export_preset_zip(&db, &storage, &preset_id, &out, include_disabled, |evt| {
@@ -57,13 +57,10 @@ pub async fn confirm_import_zip(
 ) -> AppResult<ImportResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
     let zp = PathBuf::from(zip_path);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _cas_guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_write()?;
         share_engine::confirm_import_zip(&db, &storage, &zp, custom_name, |evt| {
             let _ = app.emit("task-progress", evt);
         })
@@ -89,9 +86,12 @@ pub async fn preview_modpack(
     let db = state.db.clone();
     let storage = state.storage.clone();
     let fp = PathBuf::from(file_path);
-    tauri::async_runtime::spawn_blocking(move || modpack::installer::preview_modpack(&db, &storage, &fp))
-        .await
-        .map_err(|e| AppError::Other(format!("预览整合包异常: {e}")))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = storage.begin_write()?;
+        modpack::installer::preview_modpack(&db, &storage, &fp)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("预览整合包异常: {e}")))?
 }
 
 #[tauri::command]
@@ -116,26 +116,24 @@ pub async fn install_modpack(
 
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
+    let cas_lock = state.storage.cas_lock.clone();
     let app_for_evt = app.clone();
 
-    let res = modpack::installer::install_modpack(
-        db,
-        storage,
-        cas_lock,
-        cancel_flag,
-        req,
-        move |evt| {
-            let _ = app_for_evt.emit("task-progress", evt);
-        },
-    )
-    .await;
-
-    if let Ok(mut slot) = state.modpack_install_cancel.lock() {
-        *slot = None;
+    struct InstallSlot<'a>(&'a std::sync::Mutex<Option<Arc<AtomicBool>>>);
+    impl Drop for InstallSlot<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = self.0.lock() {
+                if let Some(cancel) = slot.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+        }
     }
-
-    res
+    let _slot = InstallSlot(&state.modpack_install_cancel);
+    modpack::installer::install_modpack(db, storage, cas_lock, cancel_flag, req, move |evt| {
+        let _ = app_for_evt.emit("task-progress", evt);
+    })
+    .await
 }
 
 #[tauri::command]
@@ -161,14 +159,11 @@ pub async fn complete_manual_modpack_mods(
 ) -> AppResult<CompleteManualModsResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
     let vdir = PathBuf::from(version_dir);
     let paths: Vec<PathBuf> = jar_paths.into_iter().map(PathBuf::from).collect();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = cas_lock
-            .read()
-            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        let _guard = storage.begin_write()?;
         modpack::installer::complete_manual_mods(&db, &storage, &vdir, preset_id.as_deref(), &paths)
     })
     .await
@@ -196,7 +191,7 @@ pub async fn export_modpack(
 ) -> AppResult<ExportModpackResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let cas_lock = state.cas_lock.clone();
+    let cas_lock = state.storage.cas_lock.clone();
     let app_for_evt = app.clone();
 
     modpack::exporter::export_modpack(db, storage, cas_lock, req, move |evt| {
