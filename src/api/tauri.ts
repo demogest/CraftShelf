@@ -10,6 +10,8 @@ import type {
   PresetSnapshot,
   SnapshotDiff,
   AccountSummary,
+  YggdrasilLoginResult,
+  YggdrasilServer,
   AddonOpResult,
   AppConfig,
   AppUpdateInfo,
@@ -112,6 +114,21 @@ export const api = {
 
   // Accounts & Microsoft Official Auth
   listAccounts: () => invoke<AccountSummary[]>("list_accounts"),
+  discoverYggdrasilServer: (rawUrl: string) =>
+    invoke<YggdrasilServer>("discover_yggdrasil_server", { rawUrl }),
+  loginYggdrasilAccount: (
+    { apiRoot, serverName, prefetchedMetaB64 }: YggdrasilServer,
+    emailOrUsername: string,
+    password: string,
+    selectedProfileId?: string,
+  ) =>
+    invoke<YggdrasilLoginResult>("login_yggdrasil_account", {
+      apiRoot, serverName, prefetchedMetaB64, emailOrUsername, password, selectedProfileId,
+    }),
+  refreshYggdrasilAccount: (accountId: string) =>
+    invoke<AccountSummary>("refresh_yggdrasil_account", { accountId }),
+  ensureAuthlibInjectorReady: () =>
+    invoke<{ version: string; source: string; sha256: string; jarPath: string }>("ensure_authlib_injector_ready"),
   setActiveAccount: (accountId: string) =>
     invoke<AccountSummary[]>("set_active_account", { accountId }),
   createOfflineAccount: (username: string) =>

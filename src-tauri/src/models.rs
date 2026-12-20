@@ -894,7 +894,11 @@ pub struct RunningGameInfo {
 #[derive(Debug, Clone)]
 pub struct AccountRecord {
     pub id: String,
-    pub account_type: String, // "microsoft" | "offline"
+    pub account_type: String, // "microsoft" | "offline" | "yggdrasil"
+    pub auth_server_url: Option<String>,
+    pub auth_server_name: Option<String>,
+    pub client_token_enc: Option<String>,
+    pub prefetched_meta_b64: Option<String>,
     pub username: String,
     pub uuid: String, // Canonical hyphenated UUID
     pub xuid: Option<String>,
@@ -913,7 +917,7 @@ pub struct AccountRecord {
 #[serde(rename_all = "camelCase")]
 pub struct AccountSummary {
     pub id: String,
-    pub account_type: String, // "microsoft" | "offline"
+    pub account_type: String, // "microsoft" | "offline" | "yggdrasil"
     pub username: String,
     pub uuid: String,
     pub xuid: Option<String>,
@@ -923,6 +927,16 @@ pub struct AccountSummary {
     pub mc_token_expires_at: Option<String>,
     pub last_used_at: Option<String>,
     pub created_at: String,
+}
+
+/// Flat IPC projection that extends the existing Microsoft/offline summary.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAccount {
+    #[serde(flatten)]
+    pub summary: AccountSummary,
+    pub auth_server_url: Option<String>,
+    pub auth_server_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

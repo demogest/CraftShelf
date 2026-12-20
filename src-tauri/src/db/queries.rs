@@ -1,4 +1,6 @@
+use crate::core::auth_crypto;
 use crate::core::modpack::hash::FileHashes;
+use crate::core::yggdrasil_auth::{normalize_api_url, YggdrasilAuthResult};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -9,6 +11,60 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 use uuid::Uuid;
+
+fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
+    Ok(AccountRecord {
+        id: row.get("id")?,
+        account_type: row.get("account_type")?,
+        username: row.get("username")?,
+        uuid: row.get("uuid")?,
+        xuid: row.get("xuid")?,
+        ms_refresh_token_enc: row.get("ms_refresh_token_enc")?,
+        mc_access_token_enc: row.get("mc_access_token_enc")?,
+        mc_token_expires_at: row.get("mc_token_expires_at")?,
+        skin_url: row.get("skin_url")?,
+        has_avatar: row.get("has_avatar")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        last_used_at: row.get("last_used_at")?,
+        auth_server_url: row.get("auth_server_url")?,
+        auth_server_name: row.get("auth_server_name")?,
+        client_token_enc: row.get("client_token_enc")?,
+        prefetched_meta_b64: row.get("prefetched_meta_b64")?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn yggdrasil_upsert_scopes_uuid_to_server_and_rejects_stale_refresh() -> AppResult<()> {
+    let db = Database::open(std::path::Path::new(":memory:"))?;
+    let mut session = YggdrasilAuthResult {
+        api_root: "https://one.example/".into(),
+        access_token_enc: auth_crypto::encrypt_secret("first")?,
+        client_token: "client".into(),
+        selected_profile: Some(crate::core::yggdrasil_auth::YggdrasilProfile {
+            id: "123456781234123412341234567890ab".into(),
+            uuid_dashed: "12345678-1234-1234-1234-1234567890ab".into(),
+            name: "Alex".into(),
+        }),
+        available_profiles: vec![],
+        user_id: None,
+    };
+    let old = db.upsert_yggdrasil_account(&session, "One", None)?;
+    session.access_token_enc = auth_crypto::encrypt_secret("second")?;
+    let updated = db.upsert_yggdrasil_account(&session, "Renamed", Some("e30="))?;
+    assert_eq!(old.id, updated.id);
+    assert_eq!(updated.auth_server_name.as_deref(), Some("Renamed"));
+    assert!(db.update_yggdrasil_tokens(&old, &session).is_err());
+    session.api_root = "https://two.example/".into();
+    let other = db.upsert_yggdrasil_account(&session, "Two", None)?;
+    assert_ne!(other.id, updated.id);
+    assert_eq!(db.list_account_records()?.len(), 2);
+    db.delete_account(&other.id)?;
+    assert_eq!(db.get_active_account_id()?, Some(updated.id));
+    assert!(db.update_yggdrasil_tokens(&other, &session).is_err());
+    Ok(())
+}
 
 fn normalize_game_root_path(raw: &str) -> String {
     let mut s = raw.trim().to_string();
@@ -1264,68 +1320,82 @@ impl Database {
     pub fn list_account_records(&self) -> AppResult<Vec<AccountRecord>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, account_type, username, uuid, xuid,
-                        ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
-                        skin_url, has_avatar, created_at, updated_at, last_used_at
-                 FROM accounts
+                "SELECT * FROM accounts
                  ORDER BY CASE WHEN account_type = 'microsoft' THEN 0 ELSE 1 END,
                           COALESCE(last_used_at, created_at) DESC,
                           created_at ASC",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(AccountRecord {
-                    id: r.get(0)?,
-                    account_type: r.get(1)?,
-                    username: r.get(2)?,
-                    uuid: r.get(3)?,
-                    xuid: r.get(4)?,
-                    ms_refresh_token_enc: r.get(5)?,
-                    mc_access_token_enc: r.get(6)?,
-                    mc_token_expires_at: r.get(7)?,
-                    skin_url: r.get(8)?,
-                    has_avatar: r.get::<_, i64>(9)? != 0,
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
-                    last_used_at: r.get(12)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            let rows = stmt.query_map([], account_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
 
     pub fn get_account_record(&self, account_id: &str) -> AppResult<Option<AccountRecord>> {
         self.with_conn(|conn| {
-            let rec = conn
+            Ok(conn
                 .query_row(
-                    "SELECT id, account_type, username, uuid, xuid,
-                            ms_refresh_token_enc, mc_access_token_enc, mc_token_expires_at,
-                            skin_url, has_avatar, created_at, updated_at, last_used_at
-                     FROM accounts WHERE id = ?1 LIMIT 1",
-                    params![account_id],
-                    |r| {
-                        Ok(AccountRecord {
-                            id: r.get(0)?,
-                            account_type: r.get(1)?,
-                            username: r.get(2)?,
-                            uuid: r.get(3)?,
-                            xuid: r.get(4)?,
-                            ms_refresh_token_enc: r.get(5)?,
-                            mc_access_token_enc: r.get(6)?,
-                            mc_token_expires_at: r.get(7)?,
-                            skin_url: r.get(8)?,
-                            has_avatar: r.get::<_, i64>(9)? != 0,
-                            created_at: r.get(10)?,
-                            updated_at: r.get(11)?,
-                            last_used_at: r.get(12)?,
-                        })
-                    },
+                    "SELECT * FROM accounts WHERE id = ?1",
+                    [account_id],
+                    account_from_row,
                 )
-                .optional()?;
-            Ok(rec)
+                .optional()?)
+        })
+    }
+
+    pub fn upsert_yggdrasil_account(
+        &self,
+        session: &YggdrasilAuthResult,
+        server_name: &str,
+        prefetched_meta_b64: Option<&str>,
+    ) -> AppResult<AccountRecord> {
+        let profile = session
+            .selected_profile
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidInput("请先选择角色".into()))?;
+        let client_enc = auth_crypto::encrypt_secret(&session.client_token)?;
+        let root = normalize_api_url(&session.api_root)?;
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let record = tx.query_row(
+                "INSERT INTO accounts (id, account_type, username, uuid, auth_server_url, auth_server_name,
+                    mc_access_token_enc, client_token_enc, prefetched_meta_b64, created_at, updated_at)
+                 VALUES (?1, 'yggdrasil', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(auth_server_url, uuid COLLATE NOCASE) WHERE account_type = 'yggdrasil'
+                 DO UPDATE SET username=excluded.username, auth_server_name=excluded.auth_server_name,
+                    mc_access_token_enc=excluded.mc_access_token_enc, client_token_enc=excluded.client_token_enc,
+                    prefetched_meta_b64=excluded.prefetched_meta_b64, updated_at=excluded.updated_at
+                 RETURNING *",
+                params![Uuid::new_v4().to_string(), profile.name, profile.uuid_dashed, root,
+                    server_name, session.access_token_enc, client_enc, prefetched_meta_b64, now],
+                account_from_row,
+            )?;
+            tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('active_account_id', ?1)", [&record.id])?;
+            tx.commit()?;
+            Ok(record)
+        })
+    }
+
+    pub fn update_yggdrasil_tokens(
+        &self,
+        previous: &AccountRecord,
+        session: &YggdrasilAuthResult,
+    ) -> AppResult<AccountRecord> {
+        let profile = session
+            .selected_profile
+            .as_ref()
+            .filter(|p| p.uuid_dashed.eq_ignore_ascii_case(&previous.uuid))
+            .ok_or_else(|| AppError::Other("服务器未返回原角色，请重新登录外置账号".into()))?;
+        let client_enc = auth_crypto::encrypt_secret(&session.client_token)?;
+        self.with_conn(|conn| {
+            conn.query_row(
+                "UPDATE accounts SET username=?1, mc_access_token_enc=?2, client_token_enc=?3, updated_at=?4
+                 WHERE id=?5 AND account_type='yggdrasil' AND auth_server_url=?6 AND mc_access_token_enc=?7
+                 RETURNING *",
+                params![profile.name, session.access_token_enc, client_enc, Utc::now().to_rfc3339(),
+                    previous.id, session.api_root, previous.mc_access_token_enc],
+                account_from_row,
+            ).optional()?.ok_or_else(|| AppError::Other("外置账号已被移除或更新，请重试".into()))
         })
     }
 

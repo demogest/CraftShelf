@@ -916,7 +916,9 @@ export interface RunningGameInfo {
 
 export interface AccountSummary {
   id: string;
-  accountType: "microsoft" | "offline" | string;
+  accountType: "microsoft" | "offline" | "yggdrasil" | string;
+  authServerUrl?: string | null;
+  authServerName?: string | null;
   username: string;
   uuid: string;
   xuid: string | null;
@@ -927,6 +929,20 @@ export interface AccountSummary {
   lastUsedAt: string | null;
   createdAt: string;
 }
+
+export interface YggdrasilServer {
+  apiRoot: string;
+  serverName: string;
+  skinDomains: string[];
+  prefetchedMetaB64: string;
+}
+
+export interface YggdrasilProfile {
+  id: string;
+  name: string;
+}
+
+export type YggdrasilLoginResult = AccountSummary | { availableProfiles: YggdrasilProfile[] };
 
 export interface MsAuthConfigStatus {
   enabled: boolean;

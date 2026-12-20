@@ -1,6 +1,6 @@
 use crate::core::env_detector;
 use crate::core::marketplace::detect_windows_system_proxy;
-use crate::core::ms_auth;
+use crate::core::{auth_crypto, authlib_injector, ms_auth, storage::CasStorage, yggdrasil_auth};
 use crate::core::version_installer::{
     self as installer, download, urls_for, verified, verified_cached, StagingDir, TempFile,
 };
@@ -8,7 +8,7 @@ use crate::core::version_scanner;
 use crate::core::version_scanner::{safe_join_under, validate_version_id, version_dir};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::models::JavaRuntime;
+use crate::models::{AccountRecord, JavaRuntime};
 use crate::models::{
     GameExitEvent, GameLogEvent, LaunchGameRequest, LaunchProfileConfig, ProgressEvent,
     RunningGameInfo,
@@ -1618,8 +1618,77 @@ fn substitute_vars(template: &str, vars: &HashMap<&str, String>) -> String {
     result
 }
 
+pub(crate) async fn ensure_injector(
+    db: &Database,
+    storage: &CasStorage,
+) -> AppResult<authlib_injector::InstalledAuthlibMeta> {
+    storage.ensure_writable()?;
+    let _reservation = storage.reserve_install()?;
+    let mirror = db.get_setting("download_mirror")?;
+    let prefer_mirror = mirror.as_deref().unwrap_or("bmclapi") == "bmclapi";
+    authlib_injector::ensure_authlib_injector(storage.data_dir(), prefer_mirror, false).await
+}
+
+fn external_secret(value: Option<&str>) -> AppResult<String> {
+    value
+        .and_then(|enc| auth_crypto::decrypt_secret(enc).ok())
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .ok_or_else(|| AppError::Other("无法读取外置登录凭证，请重新登录".into()))
+}
+
+fn external_root(account: &AccountRecord) -> AppResult<&str> {
+    account
+        .auth_server_url
+        .as_deref()
+        .filter(|_| account.account_type == "yggdrasil")
+        .ok_or_else(|| AppError::InvalidInput("外置账号或认证服务器地址无效，请重新登录".into()))
+}
+
+pub(crate) async fn ensure_yggdrasil_session(
+    db: &Database,
+    storage: &CasStorage,
+    id: &str,
+) -> AppResult<AccountRecord> {
+    storage.ensure_writable()?;
+    let account = db
+        .get_account_record(id)?
+        .ok_or_else(|| AppError::NotFound("未找到外置账号".into()))?;
+    let root = external_root(&account)?;
+    let access = external_secret(account.mc_access_token_enc.as_deref())?;
+    let client = external_secret(account.client_token_enc.as_deref())?;
+    if yggdrasil_auth::validate(root, &access, &client)
+        .await
+        .map_err(|_| AppError::Other("无法校验外置登录凭证，请检查网络和认证服务器".into()))?
+    {
+        storage.ensure_writable()?;
+        return Ok(account);
+    }
+    storage.ensure_writable()?;
+    let renewed = yggdrasil_auth::refresh(root, &access, &client, None)
+        .await
+        .map_err(|_| AppError::Other("外置登录续期失败，请检查网络或重新登录".into()))?;
+    let new_access = external_secret(Some(&renewed.access_token_enc))?;
+    if renewed
+        .selected_profile
+        .as_ref()
+        .is_some_and(|p| p.name.contains(&access) || p.name.contains(&new_access))
+    {
+        return Err(AppError::Other("认证服务器返回了不安全的角色信息".into()));
+    }
+    let _guard = storage.begin_write()?;
+    db.update_yggdrasil_tokens(&account, &renewed)
+}
+
+fn redact_game_line(line: &str, token: &str) -> String {
+    if token.is_empty() {
+        line.to_owned()
+    } else {
+        line.replace(token, "<redacted>")
+    }
+}
+
 /// Resolved authentication payload passed into Minecraft JVM/game argument expansion.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LaunchAuthContext {
     pub player_name: String,
     pub uuid_arg: String,
@@ -1629,6 +1698,7 @@ pub struct LaunchAuthContext {
     pub xuid: String,
     pub client_id: String,
     pub account_type: String,
+    agent_args: Vec<String>,
 }
 
 impl LaunchAuthContext {
@@ -1642,6 +1712,7 @@ impl LaunchAuthContext {
             xuid: "0".to_string(),
             client_id: "0".to_string(),
             account_type: "offline".to_string(),
+            agent_args: Vec::new(),
         }
     }
 
@@ -1664,7 +1735,30 @@ impl LaunchAuthContext {
             xuid: xuid.into(),
             client_id: client_id.into(),
             account_type: "microsoft".to_string(),
+            agent_args: Vec::new(),
         }
+    }
+
+    pub(crate) fn yggdrasil(account: &AccountRecord, jar_path: &Path) -> AppResult<Self> {
+        let api_root = external_root(account)?;
+        let agent_args = authlib_injector::build_authlib_jvm_args(
+            jar_path,
+            api_root,
+            account.prefetched_meta_b64.as_deref(),
+        )?;
+        let uuid_arg = ms_auth::strip_uuid_dashes(&account.uuid)?;
+        let access_token = external_secret(account.mc_access_token_enc.as_deref())?;
+        Ok(Self {
+            player_name: account.username.clone(),
+            auth_session: format!("token:{access_token}:{uuid_arg}"),
+            uuid_arg,
+            access_token,
+            user_type: "mojang".into(),
+            xuid: "0".into(),
+            client_id: "0".into(),
+            account_type: "yggdrasil".into(),
+            agent_args,
+        })
     }
 }
 
@@ -1868,6 +1962,7 @@ fn build_for_arch(
         args.push(classpath_str.to_string());
     }
 
+    args.extend_from_slice(&auth.agent_args);
     args.push(main_class.clone());
 
     // Game arguments
@@ -2118,6 +2213,14 @@ pub async fn launch_game(
     };
 
     let (auth_ctx, active_account_id) = match resolved_account {
+        Some(acc) if acc.account_type == "yggdrasil" => {
+            emit_prog(1, 5, "正在检查 authlib-injector…".into());
+            let installed = ensure_injector(db, storage).await?;
+            emit_prog(1, 5, "正在验证外置登录凭证…".into());
+            let updated = ensure_yggdrasil_session(db, storage, &acc.id).await?;
+            let auth = LaunchAuthContext::yggdrasil(&updated, Path::new(&installed.jar_path))?;
+            (auth, Some(updated.id))
+        }
         Some(acc) if acc.account_type == "microsoft" => {
             emit_prog(1, 5, format!("正在验证/刷新微软正版凭证 ({})...", acc.username));
             let (_updated_rec, session) =
@@ -2603,10 +2706,10 @@ pub async fn launch_game(
     let child_arc = Arc::new(Mutex::new(child));
     registry.insert(info.clone(), child_arc.clone());
 
-    let account_mode_label = if auth_ctx.account_type == "microsoft" {
-        "微软正版"
-    } else {
-        "离线模式"
+    let account_mode_label = match auth_ctx.account_type.as_str() {
+        "microsoft" => "微软正版",
+        "yggdrasil" => "外置登录",
+        _ => "离线模式",
     };
     let _ = app.emit(
         "game-log",
@@ -2634,24 +2737,28 @@ pub async fn launch_game(
         None
     };
 
+    let log_token = if auth_ctx.account_type == "offline" {
+        String::new()
+    } else {
+        auth_ctx.access_token
+    };
     // Stream stdout
     if let Some(out) = stdout {
+        let token = log_token.clone();
         let app_c = app.clone();
         let iid = instance_id.clone();
         let vid = ver_id.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(out);
             for bytes in reader.split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches('\r')
-                    .to_owned();
+                let line = String::from_utf8_lossy(&bytes);
                 let _ = app_c.emit(
                     "game-log",
                     GameLogEvent {
                         instance_id: iid.clone(),
                         version_id: vid.clone(),
                         stream: "stdout".to_string(),
-                        line,
+                        line: redact_game_line(line.trim_end_matches('\r'), &token),
                     },
                 );
             }
@@ -2660,22 +2767,21 @@ pub async fn launch_game(
 
     // Stream stderr
     if let Some(err) = stderr {
+        let token = log_token;
         let app_c = app.clone();
         let iid = instance_id.clone();
         let vid = ver_id.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(err);
             for bytes in reader.split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches('\r')
-                    .to_owned();
+                let line = String::from_utf8_lossy(&bytes);
                 let _ = app_c.emit(
                     "game-log",
                     GameLogEvent {
                         instance_id: iid.clone(),
                         version_id: vid.clone(),
                         stream: "stderr".to_string(),
-                        line,
+                        line: redact_game_line(line.trim_end_matches('\r'), &token),
                     },
                 );
             }
@@ -2727,6 +2833,60 @@ pub async fn launch_game(
 #[cfg(test)]
 mod launcher_regressions {
     use super::*;
+
+    #[test]
+    fn yggdrasil_agent_precedes_main_class_and_logs_hide_tokens() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path();
+        let jar = p.join("agent with spaces.jar");
+        fs::write(&jar, b"PK\x03\x04")?;
+        let db = Database::open(&p.join("accounts.db"))?;
+        let session = crate::core::yggdrasil_auth::YggdrasilAuthResult {
+            api_root: "https://skin.example/api/".into(),
+            access_token_enc: crate::core::auth_crypto::encrypt_secret("private-access")?,
+            client_token: "private-client".into(),
+            selected_profile: Some(crate::core::yggdrasil_auth::YggdrasilProfile {
+                name: "Alex".into(),
+                id: "123456781234123412341234567890ab".into(),
+                uuid_dashed: "12345678-1234-1234-1234-1234567890ab".into(),
+            }),
+            available_profiles: vec![],
+            user_id: None,
+        };
+        let account = db.upsert_yggdrasil_account(&session, "Skin", Some("e30="))?;
+        let auth = LaunchAuthContext::yggdrasil(&account, &jar)?;
+        let doc = json!({"mainClass":"Main","arguments":{"game":[
+            "${auth_player_name}", "${auth_uuid}", "${user_type}", "--accessToken", "${auth_access_token}"
+        ]}});
+        let (_, args) = build_jvm_and_game_args_with_auth(
+            &doc, p, p, "test", p, p, "cp", &auth, 2048, 512, 0, 0, "",
+        )?;
+        let main = args.iter().position(|arg| arg == "Main").unwrap();
+        assert!(args[..main].iter().any(|a| a.starts_with("-javaagent:")
+            && a.ends_with("agent with spaces.jar=https://skin.example/api/")));
+        assert!(args[..main]
+            .iter()
+            .any(|a| a == "-Dauthlibinjector.yggdrasil.prefetched=e30="));
+        assert_eq!(
+            &args[main + 1..],
+            [
+                "Alex",
+                "123456781234123412341234567890ab",
+                "mojang",
+                "--accessToken",
+                "private-access"
+            ]
+        );
+        assert!(!args[..main].join(" ").contains("private-access"));
+        assert!(!args.join(" ").contains("private-client"));
+        let log = redact_game_line(
+            "token:private-access:uuid private-access",
+            &auth.access_token,
+        );
+        assert!(!log.contains("private-access"));
+        Ok(())
+    }
+
     #[test]
     fn windows_arguments_and_manifest() -> AppResult<()> {
         assert_eq!(
