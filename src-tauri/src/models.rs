@@ -322,6 +322,12 @@ pub struct GcResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub task: String,
     pub current: usize,
     pub total: usize,
@@ -341,12 +347,30 @@ impl ProgressEvent {
     ) -> Self {
         Self {
             task: task.into(),
+            task_id: None,
+            cancellable: None,
+            status: None,
             current,
             total,
             label: label.into(),
             stage: None,
             detail: None,
         }
+    }
+
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    pub fn with_cancellable(mut self, cancellable: bool) -> Self {
+        self.cancellable = Some(cancellable);
+        self
+    }
+
+    pub fn with_status(mut self, status: impl Into<String>) -> Self {
+        self.status = Some(status.into());
+        self
     }
 
     pub fn with_stage(mut self, stage: impl Into<String>) -> Self {
@@ -1245,4 +1269,29 @@ pub struct ExportModpackResult {
     pub total_bytes: u64,
     pub warnings: Vec<String>,
     pub elapsed_ms: u64,
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::ProgressEvent;
+    use serde_json::json;
+
+    #[test]
+    fn progress_round_trips_legacy_and_identified_tasks() {
+        let legacy = json!({"task":"install-version","current":1,"total":2,"label":"test"});
+        let event: ProgressEvent = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+        let event = ProgressEvent::new("install-version", 1, 2, "test");
+        assert_eq!(serde_json::to_value(&event).unwrap(), legacy);
+
+        let extended = json!({"task":"install-version","current":1,"total":2,"label":"test",
+                              "taskId":"abc","cancellable":false,"status":"cancelled"});
+        let identified = event
+            .with_task_id("abc")
+            .with_cancellable(false)
+            .with_status("cancelled");
+        assert_eq!(serde_json::to_value(identified).unwrap(), extended);
+        let event: ProgressEvent = serde_json::from_value(extended.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), extended);
+    }
 }

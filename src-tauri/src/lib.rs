@@ -26,6 +26,8 @@ pub struct AppState {
     pub pending_deep_links: Arc<Mutex<VecDeque<String>>>,
     pub frontend_ready: Arc<AtomicBool>,
     pub market_modpack_download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub version_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub addon_attach_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub modpack_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -127,6 +129,8 @@ pub fn run() {
                 pending_deep_links,
                 frontend_ready,
                 market_modpack_download_cancel: Arc::new(Mutex::new(None)),
+                version_install_cancel: Arc::new(Mutex::new(None)),
+                addon_attach_cancel: Arc::new(Mutex::new(None)),
                 modpack_install_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
@@ -263,7 +267,9 @@ pub fn run() {
             commands::versions::fetch_remote_mc_versions,
             commands::versions::fetch_remote_addons,
             commands::versions::install_game_version,
+            commands::versions::cancel_version_install,
             commands::versions::attach_version_addon,
+            commands::versions::cancel_addon_attach,
             commands::versions::remove_version_addon,
             commands::protocol::get_protocol_handler_statuses,
             commands::protocol::register_protocol_handler,

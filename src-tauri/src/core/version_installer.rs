@@ -125,6 +125,13 @@ pub fn rewrite_url_for_mirror(url: &str, mirror: &str) -> String {
     url.to_string()
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> AppResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(AppError::Cancelled("已取消安装并清理临时文件".into()));
+    }
+    Ok(())
+}
+
 pub(crate) struct TempFile(pub PathBuf);
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -138,6 +145,12 @@ impl StagingDir {
         let path = safe_join_under(parent, &format!(".craftshelf-{}", Uuid::new_v4()))?;
         fs::create_dir(&path)?;
         Ok(Self(path))
+    }
+
+    fn commit(self, target: &Path, cancel: Option<&AtomicBool>) -> AppResult<()> {
+        check_cancelled(cancel)?;
+        fs::rename(&self.0, target)?;
+        Ok(())
     }
 }
 impl Drop for StagingDir {
@@ -368,17 +381,13 @@ pub(crate) async fn download_cancellable<F: Fn(ProgressEvent)>(
 ) -> AppResult<()> {
     let mut errors = Vec::new();
     for url in urls.iter().filter(|u| !u.is_empty()) {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
+        check_cancelled(cancel_flag)?;
         match download_file_stream(client, url, dest, meta, task, label, cancel_flag, on_progress)
             .await
         {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                    return Err(err);
-                }
+                check_cancelled(cancel_flag)?;
                 errors.push(err.to_string());
             }
         }
@@ -427,9 +436,7 @@ async fn download_file_stream<F>(
 where
     F: Fn(ProgressEvent),
 {
-    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-        return Err(AppError::Other("用户已取消整合包安装".into()));
-    }
+    check_cancelled(cancel_flag)?;
     if meta["installer"] == true {
         validate_installer_url(url)?;
     }
@@ -473,9 +480,7 @@ where
     }
 
     while let Some(chunk) = stream.next().await {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
+        check_cancelled(cancel_flag)?;
         let bytes = chunk.map_err(|e| AppError::Other(format!("读取下载流失败: {e}")))?;
         downloaded = downloaded.saturating_add(bytes.len());
         if meta["installer"] == true && downloaded as u64 > MAX_INSTALLER_DOWNLOAD_BYTES {
@@ -513,6 +518,7 @@ where
             format_download_progress_label(label, downloaded, total),
         ));
     }
+    check_cancelled(cancel_flag)?;
     if !verified(&tmp.0, meta)? {
         return Err(AppError::Other(format!("下载内容校验失败：{url}")));
     }
@@ -521,8 +527,17 @@ where
 }
 
 pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Value> {
+    fetch_json_cancellable(client, urls, None).await
+}
+
+async fn fetch_json_cancellable(
+    client: &Client,
+    urls: &[String],
+    cancel: Option<&AtomicBool>,
+) -> AppResult<Value> {
     let mut errors = vec![];
     for url in urls {
+        check_cancelled(cancel)?;
         let result = async {
             client
                 .get(url)
@@ -533,6 +548,7 @@ pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Va
                 .await
         }
         .await;
+        check_cancelled(cancel)?;
         match result {
             Ok(v) => return Ok(v),
             Err(e) => errors.push(format!("{url}：{e}")),
@@ -545,13 +561,21 @@ pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Va
 }
 
 pub async fn fetch_remote_mc_versions(mirror: &str) -> AppResult<Vec<RemoteMcVersion>> {
-    let client = build_client()?;
-    let doc = fetch_json(
-        &client,
+    fetch_mc_versions(&build_client()?, mirror, None).await
+}
+
+async fn fetch_mc_versions(
+    client: &Client,
+    mirror: &str,
+    cancel: Option<&AtomicBool>,
+) -> AppResult<Vec<RemoteMcVersion>> {
+    let doc = fetch_json_cancellable(
+        client,
         &urls_for(
             "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
             mirror,
         ),
+        cancel,
     )
     .await?;
     if !doc["versions"].is_array() {
@@ -865,8 +889,12 @@ async fn fetch_options(
 // ============================================================
 
 pub fn backup_version_json(json_path: &Path) -> AppResult<()> {
+    create_version_backup(json_path).map(|_| ())
+}
+
+fn create_version_backup(json_path: &Path) -> AppResult<Option<PathBuf>> {
     if !json_path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let parent = json_path
         .parent()
@@ -885,18 +913,23 @@ pub fn backup_version_json(json_path: &Path) -> AppResult<()> {
     } else {
         original
     };
-    let mut out = File::create_new(dest)?;
+    let mut out = File::create_new(&dest)?;
     std::io::copy(&mut File::open(json_path)?, &mut out)?;
     out.sync_all()?;
-    Ok(())
+    Ok(Some(dest))
 }
 
-pub(crate) fn write_version_json(path: &Path, doc: &Value) -> AppResult<()> {
+fn prepare_version_json(path: &Path, doc: &Value) -> AppResult<TempFile> {
     let tmp = TempFile(path.with_file_name(format!("{}.json.tmp", Uuid::new_v4())));
     let mut file = File::create_new(&tmp.0)?;
     serde_json::to_writer_pretty(&mut file, doc)?;
     file.sync_all()?;
     drop(file);
+    Ok(tmp)
+}
+
+pub(crate) fn write_version_json(path: &Path, doc: &Value) -> AppResult<()> {
+    let tmp = prepare_version_json(path, doc)?;
     fs::rename(&tmp.0, path)?;
     Ok(())
 }
@@ -1421,6 +1454,7 @@ pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent)>(
     cancel_flag: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<()> {
+    check_cancelled(cancel_flag)?;
     let installer_client = build_installer_client()?;
     let official_url = official_installer_url(kind, mc, version);
     let mut meta = json!({
@@ -1963,7 +1997,9 @@ fn extract_forge_installer_into_version_with_expected(
     mc: &str,
     kind: &str,
     expected_version: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> AppResult<String> {
+    check_cancelled(cancel)?;
     let (ip, profile) = validate_downloaded_installer(path)?;
     let version = validate_installer_matches_target(&ip, &profile, kind, mc, expected_version)?;
     super::game_launcher::validate_metadata_paths(root, &profile)?;
@@ -1977,6 +2013,7 @@ fn extract_forge_installer_into_version_with_expected(
     }
     let mut total_extracted: u64 = 0;
     for (entry, dest) in files {
+        check_cancelled(cancel)?;
         let source = zip.by_name(&entry)?;
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
@@ -1999,6 +2036,7 @@ fn extract_forge_installer_into_version_with_expected(
                 "加载器安装包实际解压总大小超出安全上限".into(),
             ));
         }
+        check_cancelled(cancel)?;
         fs::rename(&tmp.0, &dest)?;
     }
     merge_loader_profile_into_version(doc, mc, kind, &version, &profile);
@@ -2020,7 +2058,7 @@ fn extract_forge_installer_into_version(
     mc: &str,
     kind: &str,
 ) -> AppResult<String> {
-    extract_forge_installer_into_version_with_expected(path, root, doc, mc, kind, None)
+    extract_forge_installer_into_version_with_expected(path, root, doc, mc, kind, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2036,6 +2074,7 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     cancel_flag: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<(String, Option<TempFile>)> {
+    check_cancelled(cancel_flag)?;
     validate_version_id(mc)?;
     if local.is_none() {
         validate_version_id(version)?;
@@ -2043,7 +2082,7 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     match kind {
         "fabric" | "quilt" if local.is_none() => {
             let url = format!("{}/{version}/profile/json", loader_url(kind, mc));
-            let profile = fetch_json(client, &urls_for(&url, mirror)).await?;
+            let profile = fetch_json_cancellable(client, &urls_for(&url, mirror), cancel_flag).await?;
             if !profile["mainClass"].is_string() {
                 return Err(AppError::Other(format!("{kind} 配置无效")));
             }
@@ -2088,6 +2127,7 @@ async fn add_loader<F: Fn(ProgressEvent)>(
                 mc,
                 kind,
                 expected_ver,
+                cancel_flag,
             )?;
             Ok((ver, downloaded_tmp))
         }
@@ -2121,13 +2161,8 @@ where
 {
     let start = Instant::now();
     let on_progress = Arc::new(on_progress);
-    let check_cancelled = || -> AppResult<()> {
-        if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
-        Ok(())
-    };
-    check_cancelled()?;
+    let check_cancel = || check_cancelled(cancel_flag.as_deref());
+    check_cancel()?;
 
     let vname = req.version_name.trim();
     validate_version_id(&req.mc_version)?;
@@ -2166,15 +2201,19 @@ where
         format!("正在获取 Minecraft {} 元数据...", req.mc_version),
     ));
 
-    let all_mc = fetch_remote_mc_versions(mirror).await?;
-    check_cancelled()?;
+    let all_mc = fetch_mc_versions(&client, mirror, cancel_flag.as_deref()).await?;
+    check_cancel()?;
     let mc_entry = all_mc
         .into_iter()
         .find(|v| v.id == req.mc_version)
         .ok_or_else(|| AppError::NotFound(format!("未找到 Minecraft 版本 {}", req.mc_version)))?;
 
-    let mut ver_doc = fetch_json(&client, &urls_for(&mc_entry.url, mirror)).await?;
-    check_cancelled()?;
+    let mut ver_doc = fetch_json_cancellable(
+        &client,
+        &urls_for(&mc_entry.url, mirror),
+        cancel_flag.as_deref(),
+    )
+    .await?;
     if !ver_doc.is_object() {
         return Err(AppError::Other("无效的版本配置".into()));
     }
@@ -2202,7 +2241,7 @@ where
         },
     )
     .await?;
-    check_cancelled()?;
+    check_cancel()?;
 
     // 3. Loader integration + optional Forge/NeoForge processor patching (30..=90%)
     if !kind.is_empty() && kind != "none" {
@@ -2230,7 +2269,7 @@ where
             },
         )
         .await?;
-        check_cancelled()?;
+        check_cancel()?;
         on_progress(ProgressEvent::new(
             "install-version",
             45,
@@ -2269,7 +2308,9 @@ where
                             );
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| check_cancel().err().unwrap_or(err))?;
+                    check_cancel()?;
                     if super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
                         .is_some()
                     {
@@ -2286,11 +2327,12 @@ where
         drop(installer_tmp);
     }
 
-    check_cancelled()?;
+    check_cancel()?;
     let mods_dir = safe_join_under(if req.isolated { ver_dir } else { &root }, "mods")?;
     fs::create_dir_all(&mods_dir)?;
     let mut pending = None;
     if let Some(ver) = optifine {
+        check_cancel()?;
         let prog_of = on_progress.clone();
         pending = install_optifine(
             &client,
@@ -2302,6 +2344,7 @@ where
             ver,
             None,
             matches!(kind.as_str(), "forge" | "neoforge"),
+            cancel_flag.as_deref(),
             &move |evt| {
                 let scaled = 90 + ((evt.current.saturating_mul(6)) / evt.total.max(1)).min(6);
                 prog_of(ProgressEvent::new("install-version", scaled, 100, evt.label));
@@ -2317,6 +2360,7 @@ where
         100,
         format!("正在写入版本 {vname} 配置..."),
     ));
+    check_cancel()?;
     write_version_json(
         &safe_join_under(ver_dir, &format!("{vname}.json"))?,
         &ver_doc,
@@ -2324,7 +2368,7 @@ where
     if target.exists() {
         return Err(AppError::InvalidInput(format!("版本 {vname} 已存在")));
     }
-    fs::rename(ver_dir, &target)?;
+    stage.commit(&target, cancel_flag.as_deref())?;
     if let Some(mut guard) = pending {
         guard.commit();
     }
@@ -2435,6 +2479,7 @@ impl Drop for PendingMod {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_optifine<F: Fn(ProgressEvent)>(
     client: &Client,
     root: &Path,
@@ -2445,8 +2490,10 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     ver: &str,
     local: Option<&Path>,
     as_mod: bool,
+    cancel: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<Option<PendingMod>> {
+    check_cancelled(cancel)?;
     validate_version_id(mc)?;
     let (kind, patch) = split_optifine_version(ver)?;
     let version = format!("{kind}_{patch}");
@@ -2481,20 +2528,23 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     if let Some(path) = local {
         std::io::copy(&mut File::open(path)?, &mut File::create_new(&tmp.0)?)?;
     } else {
-        download(
+        download_cancellable(
             client,
             &[format!("{BMCLAPI_BASE}/optifine/{mc}/{kind}/{patch}")],
             &tmp.0,
             &Value::Null,
             "install-version",
             "正在下载 OptiFine",
+            cancel,
             on_progress,
         )
         .await?;
     }
+    check_cancelled(cancel)?;
     ZipArchive::new(File::open(&tmp.0)?)?;
     if as_mod {
         let hash = file_sha1(&tmp.0)?;
+        check_cancelled(cancel)?;
         // create_new prevents concurrent installs from claiming another version's shared file.
         let mut out = File::create_new(&dest)?;
         let pending = PendingMod(Some(dest));
@@ -2509,6 +2559,7 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
         }
         Ok(Some(pending))
     } else {
+        check_cancelled(cancel)?;
         fs::rename(&tmp.0, dest)?;
         patch_version_doc_optifine(doc, mc, &version);
         Ok(None)
@@ -2520,6 +2571,16 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
     mirror: &str,
     on_progress: F,
 ) -> AppResult<AddonOpResult> {
+    attach_addon_cancellable(req, mirror, None, on_progress).await
+}
+
+pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
+    req: &AttachAddonRequest,
+    mirror: &str,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> AppResult<AddonOpResult> {
+    check_cancelled(cancel)?;
     let root = PathBuf::from(req.root_path.trim());
     let dir = version_dir(&root, &req.version_id)?;
     let path = safe_join_under(&dir, &format!("{}.json", req.version_id))?;
@@ -2583,6 +2644,7 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
             version,
             local,
             as_mod,
+            cancel,
             &on_progress,
         )
         .await?;
@@ -2604,14 +2666,28 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
             ver.unwrap_or(""),
             local,
             mirror,
-            None,
+            cancel,
             &on_progress,
         )
         .await?
         .0
     };
-    backup_version_json(&path)?;
-    write_version_json(&path, &doc)?;
+    check_cancelled(cancel)?;
+    // Keep the original in place until the atomic rename. Only this attempt's
+    // backup can be discarded on cancellation, never a previous .orig.json.
+    let tmp = prepare_version_json(&path, &doc)?;
+    let backup = create_version_backup(&path)?;
+    on_progress(
+        ProgressEvent::new("attach-addon", 99, 100, format!("正在写入 {kind} 配置..."))
+            .with_stage("commit"),
+    );
+    if let Err(err) = check_cancelled(cancel) {
+        if let Some(backup) = backup {
+            fs::remove_file(backup)?;
+        }
+        return Err(err);
+    }
+    fs::rename(&tmp.0, &path)?;
     if let Some(mut guard) = pending {
         guard.commit();
     }
@@ -2687,6 +2763,68 @@ pub fn remove_addon_from_version(
 #[cfg(test)]
 mod installer_regressions {
     use super::*;
+
+    #[test]
+    fn cancelled_metadata_fetch_skips_all_mirrors() -> AppResult<()> {
+        let cancel = AtomicBool::new(true);
+        let client = build_client()?;
+        let result = tauri::async_runtime::block_on(fetch_json_cancellable(
+            &client,
+            &["invalid-url".into()],
+            Some(&cancel),
+        ));
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_version_commit_discards_staged_files() -> AppResult<()> {
+        let versions = tempfile::tempdir()?;
+        let stage = StagingDir::create(versions.path())?;
+        let target = versions.path().join("v");
+        fs::write(stage.0.join("v.jar"), b"client")?;
+        fs::write(stage.0.join("v.json"), b"{}")?;
+        let result = stage.commit(&target, Some(&AtomicBool::new(true)));
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        assert_eq!(fs::read_dir(versions.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_addon_preserves_current_json_and_existing_backup() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("versions/v");
+        fs::create_dir_all(&dir)?;
+        let original = br#"{ "id": "1.20.1", "mainClass": "net.minecraft.client.main.Main" }"#;
+        fs::write(dir.join("v.json"), original)?;
+        fs::write(dir.join("v.orig.json"), b"older")?;
+        let jar = root.path().join("OptiFine_test.jar");
+        build_test_zip(&jar, &[("test", b"data")])?;
+        let req = AttachAddonRequest {
+            root_path: root.path().to_string_lossy().into_owned(),
+            version_id: "v".into(),
+            addon_kind: "optifine".into(),
+            addon_version: Some("HD_U_I5".into()),
+            install_mode: Some("mod_jar".into()),
+            local_installer_path: Some(jar.to_string_lossy().into_owned()),
+        };
+        let cancel = AtomicBool::new(false);
+        let result = tauri::async_runtime::block_on(attach_addon_cancellable(
+            &req, "official", Some(&cancel), |event| {
+                if event.stage.as_deref() == Some("commit") {
+                    assert!(root.path().join("mods/OptiFine_test.jar").is_file());
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        ));
+        assert!(matches!(result, Err(AppError::Cancelled(_))), "{result:?}");
+        assert_eq!(fs::read(dir.join("v.json"))?, original);
+        assert_eq!(fs::read(dir.join("v.orig.json"))?, b"older");
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        assert_eq!(fs::read_dir(root.path().join("mods"))?.count(), 0);
+        assert!(jar.exists());
+        Ok(())
+    }
 
     #[test]
     fn upgrade_preserves_option_value_pairs() {

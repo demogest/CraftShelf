@@ -430,6 +430,9 @@ export interface GcResult {
 
 export interface ProgressEvent {
   task: string;
+  taskId?: string;
+  cancellable?: boolean;
+  status?: "running" | "completed" | "cancelled" | "failed" | string;
   current: number;
   total: number;
   label: string;
