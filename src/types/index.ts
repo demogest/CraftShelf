@@ -1,4 +1,13 @@
 export type { CrashAnalysisReport, CrashCategory } from "./crash";
+export type {
+  AssetListing,
+  DeletedWorldResult,
+  InstanceAssetItem,
+  InstanceAssetKind,
+  InstanceConfigEntry,
+  InstanceFileInfo,
+  WorldSaveDetailed,
+} from "./assets";
 
 export type ModLoader =
   | "fabric"

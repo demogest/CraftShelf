@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Edit3,
+  FolderCog,
   FolderOpen,
   FolderPlus,
   FolderUp,
@@ -32,6 +33,7 @@ import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format"
 import { PageHeader } from "./layout/PageHeader";
 import { ExportModal } from "./modals/ExportModal";
 import { InstallVersionModal } from "./modals/InstallVersionModal";
+import { InstanceWorkspaceModal, type WorkspaceTab } from "./modals/InstanceWorkspaceModal";
 import { ManageAddonsModal } from "./modals/ManageAddonsModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -111,10 +113,32 @@ export function VersionsView() {
   const [query, setQuery] = useState("");
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [managingVersion, setManagingVersion] = useState<InstalledVersion | null>(null);
+  const [workspaceTarget, setWorkspaceTarget] = useState<{
+    version: InstalledVersion;
+    initialTab?: WorkspaceTab;
+  } | null>(null);
   const [exportingVersion, setExportingVersion] = useState<InstalledVersion | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameInput, setRenameInput] = useState("");
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<InstalledVersion | null>(null);
+  const [ackDeleteSaves, setAckDeleteSaves] = useState(false);
+
+  const isDeletingVersionRunning = useMemo(() => {
+    if (!confirmDeleteVersion) return false;
+    return runningGames.some(
+      (g) =>
+        g.versionId === confirmDeleteVersion.id &&
+        normalizePathForCompare(g.rootPath) ===
+          normalizePathForCompare(confirmDeleteVersion.rootPath),
+    );
+  }, [confirmDeleteVersion, runningGames]);
+
+  const deleteRequiresSaveAck = Boolean(
+    confirmDeleteVersion &&
+      !isDeletingVersionRunning &&
+      confirmDeleteVersion.isIsolated &&
+      confirmDeleteVersion.saveCount > 0,
+  );
 
   useEscapeKey(() => setConfirmDeleteVersion(null), !confirmDeleteVersion);
 
@@ -442,6 +466,12 @@ export function VersionsView() {
 
               const rowMenuItems: ActionMenuItem[] = [
                 {
+                  id: "open-workspace",
+                  label: "实例工作台（光影/存档/配置）",
+                  icon: <FolderCog className="w-3.5 h-3.5" />,
+                  onSelect: () => setWorkspaceTarget({ version: ver, initialTab: "shaderpacks" }),
+                },
+                {
                   id: "manage-addons",
                   label: "管理插件 / 加载器",
                   icon: <Puzzle className="w-3.5 h-3.5" />,
@@ -509,7 +539,10 @@ export function VersionsView() {
                   label: "删除版本",
                   icon: <Trash2 className="w-3.5 h-3.5" />,
                   danger: true,
-                  onSelect: () => setConfirmDeleteVersion(ver),
+                  onSelect: () => {
+                    setAckDeleteSaves(false);
+                    setConfirmDeleteVersion(ver);
+                  },
                 },
               ];
 
@@ -740,6 +773,19 @@ export function VersionsView() {
                       </Tooltip>
                     )}
 
+                    <Tooltip content="实例工作台：管理光影、材质、数据包、存档、配置与截图">
+                      <button
+                        type="button"
+                        aria-label={`打开 ${ver.id} 实例工作台`}
+                        onClick={() =>
+                          setWorkspaceTarget({ version: ver, initialTab: "shaderpacks" })
+                        }
+                        className="btn-icon"
+                      >
+                        <FolderCog className="w-4 h-4" />
+                      </button>
+                    </Tooltip>
+
                     <ActionMenu
                       align="right"
                       trigger={<MoreHorizontal className="w-4 h-4" />}
@@ -784,16 +830,79 @@ export function VersionsView() {
                 <X />
               </button>
             </div>
-            <div className="modal-body text-[var(--text-secondary)] space-y-1.5">
-              <p>
-                确认从磁盘永久删除游戏版本{" "}
-                <strong className="text-[var(--text-primary)]">{confirmDeleteVersion.id}</strong>{" "}
-                吗？此操作不可撤销。
-              </p>
-              {confirmDeleteVersion.isIsolated && (
-                <p className="text-[11px] text-[var(--warning)]">
-                  注意：该版本开启了独立目录，其文件夹内的存档、光影与本地 mods 也会一并移除。
-                </p>
+            <div className="modal-body text-[var(--text-secondary)] space-y-2.5 text-xs">
+              {isDeletingVersionRunning ? (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/12 p-3 flex items-start gap-2 text-rose-700 dark:text-rose-300"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <strong>该版本正在运行中，无法删除！</strong>
+                    <p className="mt-1">
+                      请先在控制台或版本列表中强制停止运行中的游戏进程，再执行删除操作。
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p>
+                    确认从磁盘永久删除游戏版本{" "}
+                    <strong className="text-[var(--text-primary)]">{confirmDeleteVersion.id}</strong>{" "}
+                    吗？此操作不可撤销。
+                  </p>
+                  {confirmDeleteVersion.saveCount > 0 && confirmDeleteVersion.isIsolated && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-amber-500/45 bg-amber-500/12 p-3 space-y-2 text-amber-800 dark:text-amber-200"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                        <div>
+                          <strong>
+                            检测到 {confirmDeleteVersion.saveCount} 个世界存档！
+                          </strong>
+                          <p className="mt-0.5 text-[11px]">
+                            该版本开启了独立目录，删除版本将同时永久删除其文件夹内的全部存档、光影、配置与本地 mods。
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = confirmDeleteVersion;
+                          setConfirmDeleteVersion(null);
+                          setWorkspaceTarget({ version: target, initialTab: "saves" });
+                        }}
+                        className="btn btn-sm btn-secondary"
+                      >
+                        <FolderCog />
+                        先前往工作台备份存档
+                      </button>
+                      <label className="flex items-start gap-2 pt-1 cursor-pointer text-[var(--text-primary)]">
+                        <input
+                          type="checkbox"
+                          checked={ackDeleteSaves}
+                          onChange={(e) => setAckDeleteSaves(e.target.checked)}
+                          className="mt-0.5 accent-rose-500"
+                        />
+                        <span className="text-[11px]">
+                          我已确认备份或不再需要这 {confirmDeleteVersion.saveCount} 个世界存档
+                        </span>
+                      </label>
+                    </div>
+                  )}
+                  {confirmDeleteVersion.saveCount > 0 && !confirmDeleteVersion.isIsolated && (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      提示：该版本使用共享目录，其关联的 {confirmDeleteVersion.saveCount} 个世界存档位于根目录 <code className="text-[10px]">saves/</code> 下，不会随此版本文件夹被删除。
+                    </p>
+                  )}
+                  {confirmDeleteVersion.isIsolated && confirmDeleteVersion.saveCount === 0 && (
+                    <p className="text-[11px] text-[var(--warning)]">
+                      注意：该版本开启了独立目录，其文件夹内的光影、材质、配置与本地 mods 也会一并移除。
+                    </p>
+                  )}
+                </>
               )}
             </div>
             <div className="modal-footer">
@@ -806,6 +915,7 @@ export function VersionsView() {
               </button>
               <button
                 type="button"
+                disabled={isDeletingVersionRunning || (deleteRequiresSaveAck && !ackDeleteSaves)}
                 onClick={() => {
                   const target = confirmDeleteVersion;
                   setConfirmDeleteVersion(null);
@@ -814,7 +924,7 @@ export function VersionsView() {
                 className="btn btn-danger"
               >
                 <Trash2 />
-                确认删除
+                {isDeletingVersionRunning ? "运行中不可删除" : "确认删除"}
               </button>
             </div>
           </div>
@@ -843,6 +953,18 @@ export function VersionsView() {
             installedVersions.find((v) => v.id === exportingVersion.id) ?? exportingVersion
           }
           onClose={() => setExportingVersion(null)}
+        />
+      )}
+
+      {workspaceTarget && (
+        <InstanceWorkspaceModal
+          version={
+            installedVersions.find((v) => v.id === workspaceTarget.version.id) ??
+            workspaceTarget.version
+          }
+          initialTab={workspaceTarget.initialTab}
+          onClose={() => setWorkspaceTarget(null)}
+          onAssetsChanged={() => void refreshInstalledVersions(workspaceTarget.version.rootPath)}
         />
       )}
     </div>

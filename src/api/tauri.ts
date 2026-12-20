@@ -11,11 +11,13 @@ import type {
   ApplyAppUpdateResult,
   ApplyUpdateItem,
   ApplyUpdatesResult,
+  AssetListing,
   AttachAddonRequest,
   BatchImportResult,
   CompleteManualModsResult,
   CrashAnalysisReport,
   CreatePresetInput,
+  DeletedWorldResult,
   DependencyPlan,
   DetectedMcDir,
   DeviceCodeStartInfo,
@@ -30,6 +32,10 @@ import type {
   ImportPreview,
   ImportResult,
   InstalledVersion,
+  InstanceAssetItem,
+  InstanceAssetKind,
+  InstanceConfigEntry,
+  InstanceFileInfo,
   InstallJavaRequest,
   InstallJavaResult,
   InstallMarketItemRequest,
@@ -71,6 +77,7 @@ import type {
   UpdatePresetInput,
   UpdateSettingsInput,
   VersionExportInspect,
+  WorldSaveDetailed,
 } from "../types";
 
 export const api = {
@@ -222,6 +229,91 @@ export const api = {
     invoke<void>("rename_game_version", { rootPath, oldId, newId }),
   deleteGameVersion: (rootPath: string, versionId: string) =>
     invoke<void>("delete_game_version", { rootPath, versionId }),
+
+  // Instance Assets Workspace
+  listInstanceAssets: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    saveName: string | null = null,
+  ) =>
+    invoke<AssetListing<InstanceAssetItem>>("list_instance_assets", {
+      gameDir,
+      kind,
+      saveName,
+    }),
+  toggleInstanceAsset: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    fileName: string,
+    enabled: boolean,
+    saveName: string | null = null,
+  ) =>
+    invoke<string>("toggle_instance_asset", {
+      gameDir,
+      kind,
+      fileName,
+      enabled,
+      saveName,
+    }),
+  deleteInstanceAsset: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    fileName: string,
+    saveName: string | null = null,
+  ) =>
+    invoke<void>("delete_instance_asset", {
+      gameDir,
+      kind,
+      fileName,
+      saveName,
+    }),
+  importInstanceAssets: (
+    gameDir: string,
+    kind: InstanceAssetKind,
+    sourcePaths: string[],
+    saveName: string | null = null,
+  ) =>
+    invoke<string[]>("import_instance_assets", {
+      gameDir,
+      kind,
+      sourcePaths,
+      saveName,
+    }),
+  listWorldSavesDetailed: (gameDir: string) =>
+    invoke<AssetListing<WorldSaveDetailed>>("list_world_saves_detailed", { gameDir }),
+  backupWorldSave: (gameDir: string, saveName: string) =>
+    invoke<InstanceFileInfo>("backup_world_save", { gameDir, saveName }),
+  listWorldSaveBackups: (gameDir: string, saveName: string) =>
+    invoke<AssetListing<InstanceFileInfo>>("list_world_save_backups", { gameDir, saveName }),
+  restoreWorldSaveBackup: (gameDir: string, saveName: string, backupFileName: string) =>
+    invoke<void>("restore_world_save_backup", { gameDir, saveName, backupFileName }),
+  deleteWorldSave: (gameDir: string, saveName: string, backupFirst: boolean) =>
+    invoke<DeletedWorldResult>("delete_world_save", { gameDir, saveName, backupFirst }),
+  listInstanceScreenshots: (gameDir: string) =>
+    invoke<AssetListing<InstanceFileInfo>>("list_instance_screenshots", { gameDir }),
+  listInstanceConfigs: (gameDir: string) =>
+    invoke<AssetListing<InstanceConfigEntry>>("list_instance_configs", { gameDir }),
+  readInstanceConfig: (gameDir: string, relPath: string) =>
+    invoke<string>("read_instance_config", { gameDir, relPath }),
+  saveInstanceConfig: (gameDir: string, relPath: string, content: string) =>
+    invoke<void>("save_instance_config", { gameDir, relPath, content }),
+  pickAssetFiles: async (kind: "shaderpacks" | "resourcepacks" | "datapacks"): Promise<string[]> => {
+    const labelMap = {
+      shaderpacks: "光影包 (.zip)",
+      resourcepacks: "材质包 (.zip)",
+      datapacks: "数据包 (.zip)",
+    };
+    const res = await open({
+      multiple: true,
+      title: `选择要导入的${labelMap[kind]}`,
+      filters: [
+        { name: labelMap[kind], extensions: ["zip", "disabled"] },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    if (!res) return [];
+    return Array.isArray(res) ? res : [res];
+  },
   fetchRemoteMcVersions: () => invoke<RemoteMcVersion[]>("fetch_remote_mc_versions"),
   fetchRemoteAddons: (mcVersion: string) =>
     invoke<RemoteAddonsBundle>("fetch_remote_addons", { mcVersion }),
