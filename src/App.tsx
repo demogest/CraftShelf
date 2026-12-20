@@ -82,6 +82,7 @@ export default function App() {
   const pushToast = useAppStore((s) => s.pushToast);
   const [confirmBannerRestart, setConfirmBannerRestart] = useState(false);
   const [deepLinks, setDeepLinks] = useState<string[]>([]);
+  const [modpackFiles, setModpackFiles] = useState<string[]>([]);
   const [linksReady, setLinksReady] = useState(false);
 
   const [dragging, setDragging] = useState(false);
@@ -101,18 +102,32 @@ export default function App() {
     if (!initialized) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let unlistenModpack: (() => void) | undefined;
     const subscribe = async () => {
       try {
         unlisten = await api.onDeepLinkReceived((url) => {
           if (!disposed) setDeepLinks((queue) => [...queue, url]);
         });
         if (disposed) return unlisten();
-        // Draining switches Rust to live events. Keep earlier links ahead of any
-        // events that arrived while the IPC response was in flight.
-        const pending = await api.takePendingDeepLinks();
-        if (!disposed) setDeepLinks((queue) => [...pending, ...queue]);
+        unlistenModpack = await api.onModpackFileReceived((filePath) => {
+          if (!disposed) setModpackFiles((queue) => [...queue, filePath]);
+        });
+        if (disposed) {
+          unlisten();
+          return unlistenModpack();
+        }
+        // Draining switches Rust to live events. Keep earlier payloads ahead of any
+        // events that arrived while the IPC responses were in flight.
+        const [pendingLinks, pendingPacks] = await Promise.all([
+          api.takePendingDeepLinks(),
+          api.takePendingModpackFiles(),
+        ]);
+        if (!disposed) {
+          setDeepLinks((queue) => [...pendingLinks, ...queue]);
+          setModpackFiles((queue) => [...pendingPacks, ...queue]);
+        }
       } catch (e) {
-        if (!disposed) useAppStore.getState().pushToast("error", `接收浏览器链接失败：${String(e)}`);
+        if (!disposed) useAppStore.getState().pushToast("error", `接收启动链接或整合包失败：${String(e)}`);
       } finally {
         if (!disposed) setLinksReady(true);
       }
@@ -121,12 +136,13 @@ export default function App() {
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenModpack?.();
     };
   }, [initialized]);
 
   useEffect(() => {
     if (!initialized || !linksReady || onboardingMode !== "idle" || linkActive ||
-        pendingModpackPreview || (!deepLinks.length && promptChecked)) return;
+        pendingModpackPreview || (!deepLinks.length && !modpackFiles.length && promptChecked)) return;
     // Some dialogs (including marketplace details) are owned by child views.
     // Wait for them to close so one Escape press never dismisses two dialogs.
     const processNext = () => {
@@ -135,6 +151,9 @@ export default function App() {
       if (deepLinks.length) {
         setDeepLinks((queue) => queue.slice(1));
         void state.handleExternalLink(deepLinks[0]);
+      } else if (modpackFiles.length) {
+        setModpackFiles((queue) => queue.slice(1));
+        void state.openModpackPreview(modpackFiles[0]);
       } else {
         state.checkStartupProtocolPrompt();
       }
@@ -147,7 +166,7 @@ export default function App() {
     });
     observer.observe(document.body, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, deepLinks, promptChecked]);
+  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, deepLinks, modpackFiles, promptChecked]);
 
   // Refresh mod lists when background startup metadata/icon cache upgrade finishes
   useEffect(() => {

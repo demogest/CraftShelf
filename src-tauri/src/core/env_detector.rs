@@ -173,7 +173,9 @@ fn bundled(path: &Path) -> bool {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    normalized.contains("/.minecraft/runtime/") || normalized.starts_with(".minecraft/runtime/")
+    normalized.contains("/.minecraft/runtime/")
+        || normalized.starts_with(".minecraft/runtime/")
+        || normalized.contains("/library/application support/minecraft/runtime/")
 }
 
 pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<JavaRuntime> {
@@ -437,38 +439,25 @@ pub fn detect_java_runtimes_with_managed(
         }
     }
 
-    // 3. Common installation roots
-    let common_roots = [
-        ("C:\\Program Files\\Java", "系统目录"),
-        ("C:\\Program Files\\Eclipse Adoptium", "Adoptium"),
-        ("C:\\Program Files\\Zulu", "Azul Zulu"),
-        ("C:\\Program Files\\Microsoft", "Microsoft"),
-        ("C:\\Program Files\\BellSoft", "BellSoft"),
-        ("C:\\Program Files\\Amazon Corretto", "Corretto"),
-        ("C:\\Program Files\\Semeru", "IBM Semeru"),
-        ("C:\\Program Files (x86)\\Java", "系统目录 (x86)"),
-    ];
-    for (root, label) in common_roots {
-        scan_java_root(Path::new(root), label, 2, &mut plain_candidates);
+    // 3. Platform-specific JVM & bundled launcher runtime roots
+    let home_dir = dirs::home_dir();
+    let data_dir = dirs::data_dir();
+    let data_local_dir = dirs::data_local_dir();
+    for (root, label, depth) in java_scan_roots_for_platform(
+        std::env::consts::OS,
+        home_dir.as_deref(),
+        data_dir.as_deref(),
+        data_local_dir.as_deref(),
+    ) {
+        scan_java_root(&root, label, depth, &mut plain_candidates);
     }
 
-    // Official Minecraft Launcher bundled runtime
-    if let Some(local) = dirs::data_local_dir() {
-        let uwp_runtime = local
-            .join("Packages")
-            .join("Microsoft.4297127D64EC6_8wekyb3d8bbwe")
-            .join("LocalCache")
-            .join("Local")
-            .join("runtime");
-        scan_java_root(&uwp_runtime, "官方启动器内置", 4, &mut plain_candidates);
-
-        let scoop_java = local.join("Programs").join("Eclipse Adoptium");
-        scan_java_root(&scoop_java, "用户目录", 2, &mut plain_candidates);
-    }
-
-    if let Some(roaming) = dirs::data_dir() {
-        let mc_runtime = roaming.join(".minecraft").join("runtime");
-        scan_java_root(&mc_runtime, ".minecraft 内置", 4, &mut plain_candidates);
+    // Homebrew OpenJDK formulas on macOS (filter package names to avoid scanning all of opt/)
+    #[cfg(target_os = "macos")]
+    for opt_root in ["/opt/homebrew/opt", "/usr/local/opt"] {
+        for java_root in collect_homebrew_java_dirs(Path::new(opt_root)) {
+            scan_java_root(&java_root, "Homebrew OpenJDK", 3, &mut plain_candidates);
+        }
     }
 
     // 4. Windows Registry (JavaSoft, Adoptium, Azul, PCL2)
@@ -508,6 +497,144 @@ pub fn detect_java_runtimes_with_managed(
             .then_with(|| a.path.cmp(&b.path))
     });
     runtimes
+}
+
+pub(crate) fn java_scan_roots_for_platform(
+    os: &str,
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+    data_local_dir: Option<&Path>,
+) -> Vec<(PathBuf, &'static str, usize)> {
+    let mut roots = Vec::new();
+    match os {
+        "windows" => {
+            for (root, label) in [
+                (r"C:\Program Files\Java", "系统目录"),
+                (r"C:\Program Files\Eclipse Adoptium", "Adoptium"),
+                (r"C:\Program Files\Zulu", "Azul Zulu"),
+                (r"C:\Program Files\Microsoft", "Microsoft"),
+                (r"C:\Program Files\BellSoft", "BellSoft"),
+                (r"C:\Program Files\Amazon Corretto", "Corretto"),
+                (r"C:\Program Files\Semeru", "IBM Semeru"),
+                (r"C:\Program Files (x86)\Java", "系统目录 (x86)"),
+            ] {
+                roots.push((PathBuf::from(root), label, 2));
+            }
+            if let Some(local) = data_local_dir {
+                roots.push((
+                    local
+                        .join("Packages")
+                        .join("Microsoft.4297127D64EC6_8wekyb3d8bbwe")
+                        .join("LocalCache")
+                        .join("Local")
+                        .join("runtime"),
+                    "官方启动器内置",
+                    4,
+                ));
+                roots.push((
+                    local.join("Programs").join("Eclipse Adoptium"),
+                    "用户目录",
+                    2,
+                ));
+            }
+            if let Some(roaming) = data_dir {
+                roots.push((roaming.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+            }
+        }
+        "macos" => {
+            roots.push((PathBuf::from("/Library/Java/JavaVirtualMachines"), "系统 JVM", 4));
+            if let Some(home) = home {
+                roots.push((
+                    home.join("Library").join("Java").join("JavaVirtualMachines"),
+                    "用户 JVM",
+                    4,
+                ));
+                roots.push((
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("minecraft")
+                        .join("runtime"),
+                    ".minecraft 内置",
+                    4,
+                ));
+                roots.push((
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("ModrinthApp")
+                        .join("meta")
+                        .join("java_versions"),
+                    "Modrinth 内置",
+                    4,
+                ));
+                roots.push((home.join(".sdkman").join("candidates").join("java"), "SDKMAN", 3));
+            }
+            if let Some(data) = data_dir {
+                roots.push((data.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+            }
+        }
+        "linux" => {
+            roots.push((PathBuf::from("/usr/lib/jvm"), "系统 JVM", 3));
+            roots.push((PathBuf::from("/usr/lib64/jvm"), "系统 JVM", 3));
+            if let Some(home) = home {
+                roots.push((home.join(".sdkman").join("candidates").join("java"), "SDKMAN", 3));
+                roots.push((home.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+                roots.push((
+                    home.join(".local")
+                        .join("share")
+                        .join("ModrinthApp")
+                        .join("meta")
+                        .join("java_versions"),
+                    "Modrinth 内置",
+                    4,
+                ));
+                roots.push((
+                    home.join(".config")
+                        .join("ModrinthApp")
+                        .join("meta")
+                        .join("java_versions"),
+                    "Modrinth 内置",
+                    4,
+                ));
+            }
+            if let Some(data) = data_dir {
+                roots.push((data.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+            }
+        }
+        _ => {}
+    }
+    roots
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_homebrew_java_formula(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "java"
+        || lower.starts_with("java@")
+        || lower == "openjdk"
+        || lower.starts_with("openjdk@")
+        || lower.starts_with("temurin")
+        || lower.starts_with("zulu")
+        || lower.starts_with("corretto")
+        || lower.starts_with("liberica")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn collect_homebrew_java_dirs(opt_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(opt_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_homebrew_java_formula(&name) {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs.sort();
+    dirs
 }
 
 fn scan_java_root(root: &Path, label: &str, max_depth: usize, out: &mut Vec<(PathBuf, String)>) {
@@ -875,5 +1002,68 @@ mod detection_regressions {
             r.source == MANAGED_JAVA_SOURCE && r.managed_id.as_deref() == Some("mj-21")
         }));
         Ok(())
+    }
+
+    #[test]
+    fn cross_platform_java_scan_roots_cover_macos_linux_and_windows() {
+        let home = Path::new("/Users/player");
+        let data = Path::new("/Users/player/Library/Application Support");
+
+        let mac_roots = java_scan_roots_for_platform("macos", Some(home), Some(data), None);
+        let mac_paths: Vec<String> = mac_roots
+            .iter()
+            .map(|(p, _, _)| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(mac_paths.iter().any(|p| p == "/Library/Java/JavaVirtualMachines"));
+        assert!(mac_paths
+            .iter()
+            .any(|p| p == "/Users/player/Library/Java/JavaVirtualMachines"));
+        assert!(mac_paths
+            .iter()
+            .any(|p| p == "/Users/player/Library/Application Support/minecraft/runtime"));
+
+        let lhome = Path::new("/home/player");
+        let ldata = Path::new("/home/player/.local/share");
+        let linux_roots = java_scan_roots_for_platform("linux", Some(lhome), Some(ldata), None);
+        let linux_paths: Vec<String> = linux_roots
+            .iter()
+            .map(|(p, _, _)| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(linux_paths.iter().any(|p| p == "/usr/lib/jvm"));
+        assert!(linux_paths.iter().any(|p| p == "/usr/lib64/jvm"));
+        assert!(linux_paths
+            .iter()
+            .any(|p| p == "/home/player/.sdkman/candidates/java"));
+        assert!(linux_paths.iter().any(|p| p == "/home/player/.minecraft/runtime"));
+
+        let win_data = Path::new(r"C:\Users\player\AppData\Roaming");
+        let win_local = Path::new(r"C:\Users\player\AppData\Local");
+        let win_roots =
+            java_scan_roots_for_platform("windows", None, Some(win_data), Some(win_local));
+        assert!(win_roots
+            .iter()
+            .any(|(p, _, _)| p == Path::new(r"C:\Program Files\Eclipse Adoptium")));
+        assert!(win_roots.iter().any(|(_, label, _)| *label == "官方启动器内置"));
+
+        assert!(is_homebrew_java_formula("openjdk"));
+        assert!(is_homebrew_java_formula("openjdk@21"));
+        assert!(is_homebrew_java_formula("temurin@17"));
+        assert!(!is_homebrew_java_formula("openssl@3"));
+        assert!(!is_homebrew_java_formula("node"));
+        let hb_tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(hb_tmp.path().join("openjdk@21")).unwrap();
+        fs::create_dir(hb_tmp.path().join("openssl@3")).unwrap();
+        fs::create_dir(hb_tmp.path().join("temurin@17")).unwrap();
+        let hb_dirs = collect_homebrew_java_dirs(hb_tmp.path());
+        assert_eq!(
+            hb_dirs
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["openjdk@21".to_string(), "temurin@17".to_string()]
+        );
+        assert!(bundled(Path::new(
+            "/Users/player/Library/Application Support/minecraft/runtime/java-runtime-delta/bin/java"
+        )));
     }
 }
