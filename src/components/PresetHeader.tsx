@@ -23,7 +23,17 @@ import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, PresetDetail } from "../types";
-import { formatBytes, getLoaderStyle, normalizePathForCompare } from "../utils/format";
+import {
+  CONNECTOR_BRIDGE_STYLE,
+  formatBytes,
+  getLoaderStyle,
+  normalizePathForCompare,
+} from "../utils/format";
+import {
+  allowsFabricBridge,
+  countEnabledBridgedMods,
+  hasSinytraConnector,
+} from "../utils/modLoader";
 import { isMigrationLocked, MIGRATION_LOCK_MESSAGE } from "../utils/migrationGuards";
 import { PageHeader } from "./layout/PageHeader";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
@@ -106,6 +116,9 @@ export function PresetHeader({
     );
 
   const loaderStyle = getLoaderStyle(preset.loader);
+  const hasConnector = hasSinytraConnector(detail.mods);
+  const connectorBridgeActive = allowsFabricBridge(preset.loader, hasConnector);
+  const bridgedModCount = countEnabledBridgedMods(detail.mods, preset.loader, hasConnector);
   const isActive = config?.activePresetId === preset.id;
   const matchedSyncPreview = syncPreview?.presetId === preset.id ? syncPreview : null;
   const isInSync = isActive && matchedSyncPreview?.isInSync === true;
@@ -355,6 +368,26 @@ export function PresetHeader({
               </>
             )}
             <span className="shrink-0">{loaderStyle.label}</span>
+            {connectorBridgeActive && (
+              <Tooltip
+                content={
+                  bridgedModCount > 0
+                    ? t("presets.header.connectorBridgeTooltipWithCount", {
+                        loader: loaderStyle.label,
+                        count: bridgedModCount,
+                      })
+                    : t("presets.header.connectorBridgeTooltip", {
+                        loader: loaderStyle.label,
+                      })
+                }
+              >
+                <span
+                  className={`badge shrink-0 cursor-help ${CONNECTOR_BRIDGE_STYLE.bg} ${CONNECTOR_BRIDGE_STYLE.text} ${CONNECTOR_BRIDGE_STYLE.border}`}
+                >
+                  {t("presets.header.connectorBridgeLabel")}
+                </span>
+              </Tooltip>
+            )}
             <span aria-hidden="true" className="opacity-45">
               ·
             </span>

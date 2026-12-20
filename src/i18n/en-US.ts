@@ -187,6 +187,11 @@ export const enUS = {
       openSyncDir: "Open Sync Folder",
       changeSyncDir: "Change Sync Folder",
       exportSharePack: "Export Share Pack",
+      connectorBridgeLabel: "Connector Bridge",
+      connectorBridgeTooltip:
+        "Sinytra Connector is enabled to bridge Fabric mods on {{loader}}",
+      connectorBridgeTooltipWithCount:
+        "Sinytra Connector is enabled; {{count}} Fabric mods are running on {{loader}} via the bridge",
     },
     switchModal: {
       title: "Switch Preset · Sync Diff Preview",

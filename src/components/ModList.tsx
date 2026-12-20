@@ -23,7 +23,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, 
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { PresetDetail, PresetModItem } from "../types";
-import { formatBytes, getLoaderStyle } from "../utils/format";
+import { CONNECTOR_BRIDGE_STYLE, formatBytes, getLoaderStyle } from "../utils/format";
+import {
+  getPresetLoaderFilterOptions,
+  hasSinytraConnector,
+  isSingleTargetPresetLoader,
+  matchesPresetLoaderFilter,
+  resolvePresetModLoader,
+} from "../utils/modLoader";
 import { ModIcon } from "./ModIcon";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -78,16 +85,29 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
     return s;
   }, [issues]);
 
-  // Hide loader column & filter automatically when all mods match the preset's single loader
-  const showLoaderColumn = useMemo(() => {
-    if (mods.length === 0) return false;
-    const presetLoader = preset.loader.toLowerCase();
-    if (!presetLoader || presetLoader === "mixed" || presetLoader === "unknown") {
-      const distinctLoaders = new Set(mods.map((m) => m.modInfo.loader.toLowerCase()));
-      return distinctLoaders.size > 1 || presetLoader === "mixed";
-    }
-    return mods.some((m) => m.modInfo.loader.toLowerCase() !== presetLoader);
-  }, [mods, preset.loader]);
+  const hasConnector = useMemo(() => hasSinytraConnector(mods), [mods]);
+  const isSingleLoaderPreset = useMemo(
+    () => isSingleTargetPresetLoader(preset.loader),
+    [preset.loader],
+  );
+  const presetLoaderLabel = useMemo(
+    () => getLoaderStyle(preset.loader).label,
+    [preset.loader],
+  );
+
+  // Show loader filter only when non-native/bridged mods exist or preset is mixed
+  const loaderFilterOptions = useMemo(
+    () => getPresetLoaderFilterOptions(mods, preset.loader, hasConnector),
+    [mods, preset.loader, hasConnector],
+  );
+  const showLoaderFilter = loaderFilterOptions.length > 0;
+  // Mixed presets keep a dedicated right-hand loader column; single-loader presets only surface
+  // inline Connector-bridged / mismatched badges so native rows stay clean and aligned.
+  const showDedicatedLoaderColumn = !isSingleLoaderPreset && showLoaderFilter;
+  const effectiveLoaderFilter =
+    loaderFilter === "all" || loaderFilterOptions.some((opt) => opt.value === loaderFilter)
+      ? loaderFilter
+      : "all";
 
   const filteredMods = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -95,7 +115,11 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
       if (statusFilter === "enabled" && !item.enabled) return false;
       if (statusFilter === "disabled" && item.enabled) return false;
       if (statusFilter === "issues" && !issueHashSet.has(item.modHash)) return false;
-      if (showLoaderColumn && loaderFilter !== "all" && item.modInfo.loader !== loaderFilter) {
+      if (
+        showLoaderFilter &&
+        effectiveLoaderFilter !== "all" &&
+        !matchesPresetLoaderFilter(item, effectiveLoaderFilter, preset.loader, hasConnector)
+      ) {
         return false;
       }
       if (!q) return true;
@@ -114,7 +138,17 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
       return a.modInfo.name.localeCompare(b.modInfo.name, "zh-CN");
     });
     return list;
-  }, [mods, query, statusFilter, loaderFilter, showLoaderColumn, sortBy, issueHashSet]);
+  }, [
+    mods,
+    query,
+    statusFilter,
+    effectiveLoaderFilter,
+    showLoaderFilter,
+    preset.loader,
+    hasConnector,
+    sortBy,
+    issueHashSet,
+  ]);
 
   useEffect(() => {
     setVisibleModHashes(filteredMods.map((m) => m.modHash));
@@ -280,6 +314,56 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
     </Tooltip>
   );
 
+  const renderModLoaderBadge = (item: PresetModItem, placement: "inline" | "column" | "grid") => {
+    const resolved = resolvePresetModLoader(item.modInfo, preset.loader, hasConnector);
+
+    if (isSingleLoaderPreset) {
+      if (!resolved.showBadgeInSingleLoaderPreset) return null;
+      const responsiveClass = placement === "inline" ? "hidden @[520px]:inline-flex" : "";
+      if (resolved.status === "bridged") {
+        return (
+          <Tooltip
+            content={`Fabric 模组 · 通过 Sinytra Connector 在 ${presetLoaderLabel} 中桥接运行`}
+          >
+            <span
+              className={`badge shrink-0 cursor-help ${responsiveClass} ${CONNECTOR_BRIDGE_STYLE.bg} ${CONNECTOR_BRIDGE_STYLE.text} ${CONNECTOR_BRIDGE_STYLE.border}`}
+            >
+              {CONNECTOR_BRIDGE_STYLE.label}
+            </span>
+          </Tooltip>
+        );
+      }
+      const mismatchStyle = getLoaderStyle(resolved.effectiveLoader);
+      return (
+        <Tooltip
+          content={`该模组为 ${mismatchStyle.label}，与当前预设 (${presetLoaderLabel}) 不匹配`}
+        >
+          <span
+            className={`badge shrink-0 cursor-help ${responsiveClass} ${mismatchStyle.bg} ${mismatchStyle.text} ${mismatchStyle.border}`}
+          >
+            {mismatchStyle.label}
+          </span>
+        </Tooltip>
+      );
+    }
+
+    if (!showDedicatedLoaderColumn) return null;
+    const loaderStyle = getLoaderStyle(resolved.effectiveLoader);
+    const responsiveClass = placement === "column" ? "hidden @[560px]:inline-flex" : "";
+    const badge = (
+      <span
+        className={`badge shrink-0 ${responsiveClass} ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
+      >
+        {loaderStyle.label}
+      </span>
+    );
+    if (resolved.isMultiLoader) {
+      const supportedLabels = resolved.allLoaders.map((l) => getLoaderStyle(l).label).join(" / ");
+      return <Tooltip content={`多加载器包 · 支持 ${supportedLabels}`}>{badge}</Tooltip>;
+    }
+    return badge;
+  };
+
   const handleModContextMenu = (e: MouseEvent<HTMLDivElement>, item: PresetModItem) => {
     const pushToast = useAppStore.getState().pushToast;
     openContextMenu(
@@ -436,21 +520,29 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
             {issues.length > 0 && <option value="issues">存在问题 ({issueHashSet.size})</option>}
           </select>
 
-          {/* Loader Filter — only shown for mixed / mismatched presets */}
-          {showLoaderColumn && (
+          {/* Loader Filter — only shown for mixed / bridged / mismatched presets */}
+          {showLoaderFilter && (
             <select
-              value={loaderFilter}
+              value={effectiveLoaderFilter}
               onChange={(e) => setLoaderFilter(e.target.value)}
               aria-label="按加载器筛选"
               className={`${selectClass} hidden @[680px]:block`}
             >
-              <option value="all">全部加载器</option>
-              <option value="fabric">Fabric</option>
-              <option value="neoforge">NeoForge</option>
-              <option value="forge">Forge</option>
-              <option value="quilt">Quilt</option>
-              <option value="forge-legacy">Forge 1.12-</option>
-              <option value="unknown">未知</option>
+              {loaderFilterOptions.map((opt) => {
+                const label =
+                  opt.kind === "all"
+                    ? "全部加载器"
+                    : opt.kind === "native"
+                      ? `${getLoaderStyle(opt.loader ?? preset.loader).label}（原生）`
+                      : opt.kind === "bridged"
+                        ? CONNECTOR_BRIDGE_STYLE.label
+                        : getLoaderStyle(opt.loader ?? "unknown").label;
+                return (
+                  <option key={opt.value} value={opt.value}>
+                    {label}
+                  </option>
+                );
+              })}
             </select>
           )}
 
@@ -568,7 +660,6 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
           className="@container flex-1 min-h-0 px-5 pt-2.5 pb-4"
           innerClassName="rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden"
           renderItem={(item, index) => {
-            const loaderStyle = getLoaderStyle(item.modInfo.loader);
             const hasIssue = issueHashSet.has(item.modHash);
             const isSelected = selectedMod?.hash === item.modHash;
             const isChecked = checked.has(item.modHash);
@@ -614,6 +705,7 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
                     {item.modInfo.name}
                   </span>
                   {hasIssue && renderIssueIcon()}
+                  {isSingleLoaderPreset && renderModLoaderBadge(item, "inline")}
                 </div>
                 <span
                   className="text-[11px] font-mono text-[var(--text-muted)] truncate max-w-[130px] @[680px]:max-w-[180px] text-right shrink-0"
@@ -621,13 +713,7 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
                 >
                   {item.modInfo.version}
                 </span>
-                {showLoaderColumn && (
-                  <span
-                    className={`badge hidden @[560px]:inline-flex shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
-                  >
-                    {loaderStyle.label}
-                  </span>
-                )}
+                {showDedicatedLoaderColumn && renderModLoaderBadge(item, "column")}
                 <span className="hidden @[480px]:inline-block text-xs text-[var(--text-muted)] tabular-nums w-[68px] text-right shrink-0">
                   {formatBytes(item.modInfo.fileSize)}
                 </span>
@@ -652,7 +738,6 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
           className="@container flex-1 min-h-0 px-5 pt-2.5 pb-4"
           nonVirtualizedInnerClassName="grid grid-cols-1 @[560px]:grid-cols-2 @[880px]:grid-cols-3 gap-2.5"
           renderItem={(item, index) => {
-            const loaderStyle = getLoaderStyle(item.modInfo.loader);
             const hasIssue = issueHashSet.has(item.modHash);
             const isSelected = selectedMod?.hash === item.modHash;
             const isChecked = checked.has(item.modHash);
@@ -714,13 +799,8 @@ export function ModList({ detail, onOpenAddFromLibrary }: ModListProps) {
                           {hasIssue && renderIssueIcon()}
                         </div>
                         <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-                          {showLoaderColumn && (
-                            <span
-                              className={`badge shrink-0 ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}
-                            >
-                              {loaderStyle.label}
-                            </span>
-                          )}
+                          {(isSingleLoaderPreset || showDedicatedLoaderColumn) &&
+                            renderModLoaderBadge(item, "grid")}
                           <span
                             className="text-[11px] font-mono text-[var(--text-muted)] truncate"
                             title={item.modInfo.version}

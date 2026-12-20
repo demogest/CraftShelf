@@ -108,6 +108,14 @@ const LOADER_STYLES: Record<string, LoaderStyle> = {
   },
 };
 
+export const CONNECTOR_BRIDGE_STYLE: LoaderStyle = {
+  label: "Fabric · Connector",
+  bg: "bg-cyan-500/12",
+  text: "text-cyan-700 dark:text-cyan-300",
+  border: "border-cyan-500/25",
+  dot: "#06B6D4",
+};
+
 export function getLoaderStyle(loader: ModLoader | string): LoaderStyle {
   return LOADER_STYLES[loader.toLowerCase()] ?? LOADER_STYLES.unknown;
 }

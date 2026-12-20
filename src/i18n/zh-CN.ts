@@ -185,6 +185,10 @@ export const zhCN = {
       openSyncDir: "打开同步目录",
       changeSyncDir: "更改同步目录",
       exportSharePack: "导出分享包",
+      connectorBridgeLabel: "Connector 桥接",
+      connectorBridgeTooltip: "已启用 Sinytra Connector，可在 {{loader}} 中桥接运行 Fabric 模组",
+      connectorBridgeTooltipWithCount:
+        "已启用 Sinytra Connector，当前有 {{count}} 个 Fabric 模组通过桥接在 {{loader}} 中运行",
     },
     switchModal: {
       title: "切换预设 · 同步差异预览",

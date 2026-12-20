@@ -16,7 +16,17 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
-import { formatBytes, formatDateTime, getLoaderStyle } from "../utils/format";
+import {
+  CONNECTOR_BRIDGE_STYLE,
+  formatBytes,
+  formatDateTime,
+  getLoaderStyle,
+} from "../utils/format";
+import {
+  getModAllLoaders,
+  hasSinytraConnector,
+  resolvePresetModLoader,
+} from "../utils/modLoader";
 import { ModIcon } from "./ModIcon";
 import { Tooltip } from "./ui/Tooltip";
 
@@ -187,26 +197,38 @@ export function ModDetailDrawer() {
     return tokens;
   }, [currentDetail]);
 
+  const hasConnector = useMemo(
+    () =>
+      activeView === "preset" && currentDetail ? hasSinytraConnector(currentDetail.mods) : false,
+    [activeView, currentDetail],
+  );
+
   if (!mod) return null;
 
   const presetLoader =
     activeView === "preset" ? currentDetail?.preset.loader?.trim().toLowerCase() ?? "" : "";
-  const modAllLoaders = [
-    mod.loader,
-    ...(mod.supportedLoaders ?? []).filter((l) => l !== mod.loader),
-  ];
+  const resolvedLoader =
+    activeView === "preset" && currentDetail
+      ? resolvePresetModLoader(mod, presetLoader, hasConnector)
+      : null;
   const activeLoaderScope =
-    presetLoader && presetLoader !== "mixed" && presetLoader !== "all"
-      ? modAllLoaders.includes(presetLoader as typeof mod.loader)
-        ? presetLoader
-        : null
+    resolvedLoader && (resolvedLoader.status === "native" || resolvedLoader.status === "bridged")
+      ? resolvedLoader.effectiveLoader
       : null;
   const depMatchesScope = (depLoader?: string | null) =>
     !depLoader || !activeLoaderScope || depLoader.toLowerCase() === activeLoaderScope;
 
-  const loaderStyle = getLoaderStyle(
-    (activeLoaderScope as typeof mod.loader | null) ?? mod.loader,
-  );
+  const isConnectorBridged = resolvedLoader?.bridgedViaConnector === true;
+  const presetLoaderLabel = presetLoader ? getLoaderStyle(presetLoader).label : "";
+  const allModLoaders = getModAllLoaders(mod);
+  const loaderStyle = isConnectorBridged
+    ? CONNECTOR_BRIDGE_STYLE
+    : getLoaderStyle(resolvedLoader?.effectiveLoader ?? mod.loader);
+  const loaderDetailText = isConnectorBridged
+    ? `Fabric（经 Sinytra Connector 在 ${presetLoaderLabel} 中运行）`
+    : allModLoaders.length > 1
+      ? allModLoaders.map((l) => getLoaderStyle(l).label).join(" / ")
+      : getLoaderStyle(mod.loader).label;
   const declaredDeps = mod.dependencies.filter(
     (d) => d.kind !== "provides" && depMatchesScope(d.loader),
   );
@@ -306,7 +328,19 @@ export function ModDetailDrawer() {
               <span aria-hidden="true" className="opacity-45">
                 ·
               </span>
-              <span className="shrink-0">{loaderStyle.label}</span>
+              {isConnectorBridged ? (
+                <Tooltip
+                  content={`Fabric 模组 · 通过 Sinytra Connector 在 ${presetLoaderLabel} 中桥接运行`}
+                >
+                  <span
+                    className={`shrink-0 font-medium cursor-help ${CONNECTOR_BRIDGE_STYLE.text}`}
+                  >
+                    {CONNECTOR_BRIDGE_STYLE.label}
+                  </span>
+                </Tooltip>
+              ) : (
+                <span className="shrink-0">{loaderStyle.label}</span>
+              )}
               {activeView === "library" && (
                 <>
                   <span aria-hidden="true" className="opacity-45">
@@ -568,6 +602,15 @@ export function ModDetailDrawer() {
                   )}
                 </button>
               </Tooltip>
+            </div>
+            <div className={metaRow}>
+              <span className={metaKey}>加载器</span>
+              <span
+                className="text-[var(--text-primary)] text-right truncate"
+                title={loaderDetailText}
+              >
+                {loaderDetailText}
+              </span>
             </div>
             <div className={metaRow}>
               <span className={metaKey}>适配 MC 版本</span>
