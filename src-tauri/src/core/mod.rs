@@ -6,6 +6,7 @@ pub mod authlib_injector;
 pub mod cn_mod_dict;
 pub mod crash_analyzer;
 pub mod dep_resolver;
+pub mod download_scheduler;
 pub mod env_detector;
 pub mod fs_safety;
 pub mod game_launcher;
