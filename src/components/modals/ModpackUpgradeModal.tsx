@@ -63,13 +63,14 @@ export function ModpackUpgradeModal({ presetId, onClose }: Props) {
   }
 
   async function prepare(upstream: boolean) {
-    if (!pack) return;
+    if (!pack || useAppStore.getState().migrationPendingRestart) return;
     reset();
     setBusy(upstream ? "正在检查兼容版本" : "正在选择整合包");
     try {
       let file: string | null;
       if (upstream) {
         const version = await api.checkModpackUpstreamUpdate(id);
+        if (useAppStore.getState().migrationPendingRestart) return;
         if (!version) {
           setInfo("未发现可用的兼容更新。");
           return;
@@ -81,7 +82,7 @@ export function ModpackUpgradeModal({ presetId, onClose }: Props) {
       } else {
         file = await api.pickImportZip();
       }
-      if (!file) return;
+      if (!file || useAppStore.getState().migrationPendingRestart) return;
       setBusy("正在校验目标包并比较本地文件，缺失的模组将自动下载");
       setPath(file);
       setPreview(await api.previewModpackUpgrade(id, file));
@@ -93,7 +94,7 @@ export function ModpackUpgradeModal({ presetId, onClose }: Props) {
   }
 
   async function apply() {
-    if (!pack || !preview) return;
+    if (!pack || !preview || useAppStore.getState().migrationPendingRestart) return;
     setBusy("正在创建快照并应用升级");
     setError("");
     try {

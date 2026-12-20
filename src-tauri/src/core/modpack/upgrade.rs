@@ -175,12 +175,17 @@ pub async fn check_modpack_upstream_update(
     } else {
         None
     };
+    let loader = pack
+        .loader
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
     let versions = marketplace::get_project_versions(
         db,
         source,
         project,
         pack.mc_version.as_deref(),
-        pack.loader.as_deref(),
+        loader,
         None,
         key.as_deref(),
     )
@@ -193,7 +198,7 @@ pub async fn check_modpack_upstream_update(
                 && pack.mc_version.as_ref().is_none_or(|mc| {
                     mc.is_empty() || v.game_versions.is_empty() || v.game_versions.contains(mc)
                 })
-                && pack.loader.as_ref().is_none_or(|l| {
+                && loader.is_none_or(|l| {
                     v.loaders.is_empty() || v.loaders.iter().any(|x| x.eq_ignore_ascii_case(l))
                 })
         })
@@ -595,7 +600,9 @@ fn compare(db: &Database, base: &InstalledModpack, target: &Target) -> AppResult
         for rel in paths {
             let key = rel.to_lowercase();
             if !seen.insert(key.clone())
-                || key.starts_with("mods/") && is_mod_jar_name(&key)
+                || key
+                    .strip_prefix("mods/")
+                    .is_some_and(|rest| !rest.contains('/') && is_mod_jar_name(rest))
                 || root
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -804,8 +811,9 @@ impl Deployment<'_> {
             .iter()
             .map(|m| (m.disk_name(), m.sha256.clone()))
             .collect();
-        let paths: BTreeSet<_> = desired.keys().chain(plan.disk.keys()).collect();
-        for name in paths {
+        // Vacate old spellings before writing case-only renames on Windows.
+        let removals = plan.disk.keys().filter(|name| !desired.contains_key(*name));
+        for name in removals.chain(desired.keys()) {
             let old = plan.disk.get(name).map(String::as_str);
             let next = desired.get(name).map(String::as_str);
             if old == next {
@@ -958,16 +966,17 @@ pub fn apply_modpack_upgrade(
             "modpack_upgrade",
         )?;
         target.pack.preset_id = Some(pid.clone());
-        // A user addition can also appear in a later release. Never take ownership of it.
+        // Only claim target builds that the upgrade actually manages.
         target.pack.mod_baseline_json = serde_json::to_string(
             &target
                 .mods
                 .iter()
                 .filter(|m| {
-                    !preview
-                        .preserved_user_mods
-                        .iter()
-                        .any(|u| u.sha256 == m.sha256)
+                    !preview.skipped_mods.contains(&m.file_name)
+                        && !preview
+                            .preserved_user_mods
+                            .iter()
+                            .any(|u| u.sha256 == m.sha256)
                 })
                 .collect::<Vec<_>>(),
         )?;
@@ -1000,7 +1009,9 @@ pub fn apply_modpack_upgrade(
         });
         if let Err(e) = commit {
             drop(journal);
-            snapshots::delete_preset_snapshot(db, &snapshot)?;
+            if let Err(cleanup) = snapshots::delete_preset_snapshot(db, &snapshot) {
+                eprintln!("清理升级快照 {snapshot} 失败：{cleanup}");
+            }
             return Err(e);
         }
         journal.commit();
@@ -1018,7 +1029,9 @@ pub fn apply_modpack_upgrade(
         })
     })();
     if result.is_err() && base.preset_id.is_none() {
-        db.delete_preset(&pid)?;
+        if let Err(cleanup) = db.delete_preset(&pid) {
+            eprintln!("清理临时升级预设 {pid} 失败：{cleanup}");
+        }
     }
     result
 }
@@ -1055,9 +1068,11 @@ pub(crate) fn restore_files(
     if !root.is_dir() {
         return Err(AppError::NotFound("游戏目录不存在".into()));
     }
+    // Remove files introduced by the upgrade before restoring their old spellings.
     let mut stmt = tx.prepare(
         "SELECT rel_path,target_hash,original_mod,original_data
-         FROM modpack_rollback_files WHERE snapshot_id=?",
+         FROM modpack_rollback_files WHERE snapshot_id=?
+         ORDER BY (original_mod IS NULL AND original_data IS NULL) DESC, rel_path",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(r) = rows.next()? {
@@ -1206,6 +1221,14 @@ mod tests {
         fn preview(&self) -> ModpackUpgradePreview {
             preview_modpack_upgrade(&self.db, &self.storage, &self.base.id, &self.pack).unwrap()
         }
+        fn set_target(&self, entries: &[(&str, &[u8])]) {
+            let mut files = vec![(
+                "modrinth.index.json",
+                br#"{"formatVersion":1,"name":"Example","versionId":"2","files":[],"dependencies":{"minecraft":"1.20.1"}}"#.as_slice(),
+            )];
+            files.extend_from_slice(entries);
+            fs::write(&self.pack, zip(&files)).unwrap();
+        }
         fn apply(
             &self,
             p: ModpackUpgradePreview,
@@ -1239,6 +1262,120 @@ mod tests {
                 "rename_disabled",
             )
         }
+    }
+
+    #[test]
+    fn skipped_targets_never_become_pack_owned() {
+        let f = Fixture::new();
+        let pid = f.base.preset_id.as_deref().unwrap();
+        let removed =
+            f.db.get_preset_mods(pid)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.file_name == "example-1.jar")
+                .unwrap();
+        f.db.remove_mods_from_preset(pid, &[removed.mod_hash])
+            .unwrap();
+        fs::remove_file(f.root.join("mods/example-1.jar")).unwrap();
+        let mine = jar("custom", "1");
+        fs::write(f.root.join("mods/added.jar"), &mine).unwrap();
+        let skipped = jar("example", "2");
+        f.set_target(&[
+            ("overrides/mods/example-2.jar", &skipped),
+            ("overrides/mods/added.jar", &jar("added", "1")),
+            ("overrides/mods/owned.jar", &jar("owned", "1")),
+        ]);
+        let p = f.preview();
+        assert_eq!(p.skipped_mods, ["added.jar", "example-2.jar"]);
+        f.apply(p, false).unwrap();
+        let pack = f.db.get_installed_modpack(&f.base.id).unwrap();
+        let baseline: Vec<PackMod> = serde_json::from_str(&pack.mod_baseline_json).unwrap();
+        assert_eq!(
+            baseline
+                .iter()
+                .map(|m| m.file_name.as_str())
+                .collect::<Vec<_>>(),
+            ["owned.jar"]
+        );
+        assert_eq!(fs::read(f.root.join("mods/added.jar")).unwrap(), mine);
+        assert!(!f.root.join("mods/example-2.jar").exists());
+
+        // A later manual install of precisely the skipped build must survive its upstream removal.
+        fs::write(f.root.join("mods/example-2.jar"), &skipped).unwrap();
+        f.set_target(&[("overrides/mods/owned.jar", &jar("owned", "2"))]);
+        f.apply(f.preview(), false).unwrap();
+        assert_eq!(
+            fs::read(f.root.join("mods/example-2.jar")).unwrap(),
+            skipped
+        );
+    }
+
+    #[test]
+    fn case_only_renames_upgrade_and_restore_in_both_directions() {
+        let f = Fixture::new();
+        let original = fs::read(f.root.join("mods/example-1.jar")).unwrap();
+        let updated = jar("example", "2");
+        let check = |name: &str, bytes: &[u8]| {
+            // exists() alone cannot distinguish spelling on a case-insensitive file system.
+            let names: Vec<_> = fs::read_dir(f.root.join("mods"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.eq_ignore_ascii_case("example-1.jar"))
+                .collect();
+            assert_eq!(names, [name]);
+            assert_eq!(fs::read(f.root.join("mods").join(name)).unwrap(), bytes);
+        };
+        f.set_target(&[("overrides/mods/Example-1.jar", &updated)]);
+        let first = f.apply(f.preview(), false).unwrap();
+        check("Example-1.jar", &updated);
+        f.set_target(&[("overrides/mods/example-1.jar", &updated)]);
+        let second = f.apply(f.preview(), false).unwrap();
+        check("example-1.jar", &updated);
+        f.restore(&second.snapshot_id).unwrap();
+        check("Example-1.jar", &updated);
+        f.restore(&first.snapshot_id).unwrap();
+        check("example-1.jar", &original);
+    }
+
+    #[test]
+    fn nested_jar_is_an_override_and_can_be_restored() {
+        let f = Fixture::new();
+        let rel = "mods/sub/helper.jar";
+        f.set_target(&[("overrides/mods/sub/helper.jar", b"first")]);
+        let p = f.preview();
+        assert!(p.updated_overrides.iter().any(|path| path == rel));
+        assert!(p.added_mods.is_empty());
+        let first = f.apply(p, false).unwrap();
+        assert_eq!(f.read(rel), "first");
+        f.set_target(&[("overrides/mods/sub/helper.jar", b"second")]);
+        let second = f.apply(f.preview(), false).unwrap();
+        assert_eq!(f.read(rel), "second");
+        f.restore(&second.snapshot_id).unwrap();
+        assert_eq!(f.read(rel), "first");
+        f.restore(&first.snapshot_id).unwrap();
+        assert!(!f.root.join(rel).exists());
+    }
+
+    #[test]
+    fn cleanup_failures_do_not_mask_commit_error() {
+        let f = Fixture::new();
+        f.db.delete_preset(f.base.preset_id.as_ref().unwrap())
+            .unwrap();
+        f.db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER fail_commit BEFORE UPDATE ON installed_modpacks
+                    BEGIN SELECT RAISE(ABORT,'commit failed'); END;
+                 CREATE TRIGGER fail_snapshot BEFORE DELETE ON preset_snapshots
+                    BEGIN SELECT RAISE(ABORT,'snapshot cleanup failed'); END;
+                 CREATE TRIGGER fail_preset BEFORE DELETE ON presets
+                    BEGIN SELECT RAISE(ABORT,'preset cleanup failed'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let error = f.apply(f.preview(), false).err().unwrap();
+        assert!(error.to_string().contains("commit failed"), "{error}");
+        assert_eq!(f.read("config/safe.txt"), "base");
     }
 
     #[test]
