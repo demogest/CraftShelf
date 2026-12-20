@@ -107,8 +107,10 @@ fn parse_chunk_manifest(raw: &str, backend_label: &str) -> Result<Option<usize>,
         return Ok(None);
     };
     let count = count_str
-        .parse::<usize>()
-        .ok()
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| count_str.parse::<usize>().ok())
+        .flatten()
         .filter(|&n| n > 0 && n <= KEYRING_MAX_CHUNKS)
         .ok_or_else(|| DecryptError::Corrupted(format!("{backend_label} 分片凭证清单损坏")))?;
     Ok(Some(count))
@@ -889,6 +891,10 @@ mod tests {
         assert_eq!(decode_keyring_payload(&reassembled).unwrap(), large_secret);
         assert!(matches!(
             parse_chunk_manifest("chunked:v1:0", "macOS Keychain"),
+            Err(DecryptError::Corrupted(_))
+        ));
+        assert!(matches!(
+            parse_chunk_manifest("chunked:v1:+2", "macOS Keychain"),
             Err(DecryptError::Corrupted(_))
         ));
         assert!(matches!(

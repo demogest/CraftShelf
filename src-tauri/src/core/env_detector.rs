@@ -248,20 +248,24 @@ pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<Jav
     // Fast path: read `<JAVA_HOME>/release` without spawning a subprocess
     if let Some(home) = home_dir {
         let release_path = home.join("release");
-        if let Ok(content) = fs::read_to_string(&release_path) {
-            if let Some((major, full, vendor, arch)) = parse_java_release_file(&content) {
-                return Some(JavaRuntime {
-                    path: java_exe.to_string_lossy().to_string(),
-                    major_version: major,
-                    full_version: full,
-                    vendor,
-                    arch,
-                    is_jdk,
-                    source: source.to_string(),
-                    valid: true,
-                    managed_id: None,
-                    install_dir: Some(display_path(home)),
-                });
+        if let Ok(meta) = fs::metadata(&release_path) {
+            if meta.is_file() && meta.len() <= 64 * 1024 {
+                if let Ok(content) = fs::read_to_string(&release_path) {
+                    if let Some((major, full, vendor, arch)) = parse_java_release_file(&content) {
+                        return Some(JavaRuntime {
+                            path: java_exe.to_string_lossy().to_string(),
+                            major_version: major,
+                            full_version: full,
+                            vendor,
+                            arch,
+                            is_jdk,
+                            source: source.to_string(),
+                            valid: true,
+                            managed_id: None,
+                            install_dir: Some(display_path(home)),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1181,6 +1185,20 @@ mod detection_regressions {
         assert!(probe_java_executable(&fake_java, "Modrinth 内置").is_none());
         assert!(probe_java_executable(&fake_java, "系统 PATH").is_none());
         assert!(!marker.exists(), "unknown binary must never be executed");
+
+        // A non-SDKMAN path labeled as a third-party source also refuses execution without `release`.
+        let plain_bin = tmp.path().join("other").join("bin");
+        fs::create_dir_all(&plain_bin)?;
+        let plain_java = plain_bin.join(JAVA_BIN);
+        fs::write(&plain_java, b"not a valid java binary")?;
+        assert!(probe_java_executable(&plain_java, "Modrinth 内置").is_none());
+        assert!(probe_java_executable(&plain_java, "用户 JVM").is_none());
+        // Oversized `release` file is ignored rather than read into memory.
+        fs::write(
+            plain_bin.parent().unwrap().join("release"),
+            format!("JAVA_VERSION=\"21.0.5\"\n#{}", "x".repeat(70 * 1024)),
+        )?;
+        assert!(probe_java_executable(&plain_java, "Modrinth 内置").is_none());
 
         // SDKMAN and Modrinth paths are metadata-only for probing, yet NOT excluded as `.minecraft` bundled runtimes.
         assert!(is_metadata_only_path(&fake_java));

@@ -38,11 +38,12 @@ fn is_windows_unc_path(raw: &str) -> bool {
     let is_sep = |c: u8| c == b'\\' || c == b'/';
     if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) {
         // Allow local extended-length drive paths like `\\?\C:\...`, reject UNC (`\\server\share`, `\\?\UNC\...`, `\\.\...`).
-        if b.len() >= 6
+        if b.len() >= 7
             && b[2] == b'?'
             && is_sep(b[3])
             && b[4].is_ascii_alphabetic()
             && b[5] == b':'
+            && is_sep(b[6])
         {
             return false;
         }
@@ -107,11 +108,26 @@ fn resolve_mrpack_arg(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
             raw
         }
     };
-    if !is_mrpack_extension(&candidate) || !candidate.is_file() {
+    if !is_mrpack_extension(&candidate) {
+        return None;
+    }
+    #[cfg(windows)]
+    if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(target) = std::fs::read_link(&candidate) {
+            if is_windows_unc_path(&target.to_string_lossy()) {
+                return None;
+            }
+        }
+    }
+    if !candidate.is_file() {
         return None;
     }
     let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-    Some(PathBuf::from(display_path(&resolved)))
+    let final_path = display_path(&resolved);
+    if cfg!(windows) && is_windows_unc_path(&final_path) {
+        return None;
+    }
+    Some(PathBuf::from(final_path))
 }
 
 pub fn extract_deep_link_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
@@ -523,7 +539,17 @@ mod registry {
         let Ok(vals) = HandlerValues::read(root, &pid_path) else {
             return false;
         };
-        should_restore_progid(trimmed, backup_cmd, vals.command.as_deref(), exe)
+        if !should_restore_progid(trimmed, backup_cmd, vals.command.as_deref(), exe) {
+            return false;
+        }
+        if vals.command.is_none() {
+            let hklm = RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+            let Ok(hklm_vals) = HandlerValues::read(&hklm, &pid_path) else {
+                return false;
+            };
+            return should_restore_progid(trimmed, backup_cmd, hklm_vals.command.as_deref(), exe);
+        }
+        true
     }
 
     fn inspect_mrpack(root: &RegKey, exe: &str) -> AppResult<(MrpackBackup, &'static str, Option<String>)> {
@@ -959,9 +985,11 @@ MimeType={mime_line}\n",
 
     pub(super) fn resolve_linux_executable(appimage_env: Option<&str>, current_exe: &Path) -> String {
         if let Some(candidate) = appimage_env.map(str::trim).filter(|s| !s.is_empty()) {
-            let path = Path::new(candidate);
-            if is_valid_executable_file(path) {
-                return display_path(path);
+            if !candidate.contains(['\n', '\r', '\0']) {
+                let path = Path::new(candidate);
+                if is_valid_executable_file(path) {
+                    return display_path(path);
+                }
             }
         }
         display_path(current_exe)
@@ -1030,6 +1058,9 @@ MimeType={mime_line}\n",
         let current_exe = std::env::current_exe()?;
         let appimage_env = std::env::var("APPIMAGE").ok();
         let exe = resolve_linux_executable(appimage_env.as_deref(), &current_exe);
+        if exe.contains(['\n', '\r', '\0']) {
+            return Err(AppError::InvalidInput("程序路径包含非法控制字符".into()));
+        }
         let backup_key = format!("linux_mime_backup_{target}");
 
         let existing_content = fs::read_to_string(&desktop_path).unwrap_or_default();
@@ -1259,7 +1290,9 @@ mod tests {
         assert!(is_windows_unc_path(r"\\?\UNC\server\share\pack.mrpack"));
         assert!(is_windows_unc_path(r"\\.\pipe\something"));
         assert!(is_windows_unc_path(r"/\\server\share\pack.mrpack"));
+        assert!(is_windows_unc_path(r"\\?\C:relative.mrpack"));
         assert!(!is_windows_unc_path(r"\\?\C:\packs\cool.mrpack"));
+        assert!(!is_windows_unc_path(r"\\?\C:/packs/cool.mrpack"));
         assert!(!is_windows_unc_path(r"C:\packs\cool.mrpack"));
         assert!(!is_windows_unc_path("/tmp/中.mrpack"));
         #[cfg(windows)]
@@ -1306,7 +1339,12 @@ mod tests {
             linux_xdg::resolve_linux_executable(appimage.to_str(), &mount_exe),
             display_path(&appimage)
         );
-        // Directory, missing, or relative APPIMAGE values must be ignored.
+        // Directory, missing, relative, or control-char APPIMAGE values must be ignored.
+        let injected = format!("{}\nExec=/bin/sh", appimage.to_string_lossy());
+        assert_eq!(
+            linux_xdg::resolve_linux_executable(Some(&injected), &mount_exe),
+            display_path(&mount_exe)
+        );
         assert_eq!(
             linux_xdg::resolve_linux_executable(tmp.path().to_str(), &mount_exe),
             display_path(&mount_exe)

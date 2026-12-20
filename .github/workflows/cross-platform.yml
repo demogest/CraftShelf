@@ -134,11 +134,20 @@ jobs:
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${RUNNER_TEMP}/xdg-runtime}"
-          mkdir -p "${XDG_RUNTIME_DIR}"
+          mkdir -p "${XDG_RUNTIME_DIR}" "${HOME}/.local/share/keyrings"
           chmod 700 "${XDG_RUNTIME_DIR}"
+          if command -v setcap >/dev/null 2>&1; then
+            sudo setcap -r /usr/bin/gnome-keyring-daemon || true
+          fi
           dbus-run-session -- bash -euo pipefail -c '
-            eval "$(printf "\n" | gnome-keyring-daemon --unlock --replace --components=secrets)"
-            export GNOME_KEYRING_CONTROL
+            set +u
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets)"
+            eval "$(printf "\n" | gnome-keyring-daemon --start --components=secrets)"
+            export GNOME_KEYRING_CONTROL="${GNOME_KEYRING_CONTROL:-}"
+            set -u
+            printf "ci-smoke" | secret-tool store --label="CraftShelf CI Smoke" application craftshelf_ci smoke 1
+            test "$(secret-tool lookup application craftshelf_ci smoke 1)" = "ci-smoke"
+            secret-tool clear application craftshelf_ci smoke 1
             cargo test --manifest-path src-tauri/Cargo.toml --locked
           '
 
