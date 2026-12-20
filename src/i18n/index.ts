@@ -3,6 +3,10 @@ import { zhCN, type TranslationMessages } from "./zh-CN.ts";
 
 export type Locale = "zh-CN" | "en-US";
 export type LocalePreference = "system" | Locale;
+export interface LocaleSnapshot {
+  readonly locale: Locale;
+  readonly preference: LocalePreference;
+}
 export type TranslationParams = Record<string, string | number | boolean | null | undefined>;
 
 export const DEFAULT_LOCALE: Locale = "zh-CN";
@@ -60,7 +64,8 @@ export function normalizeLocalePreference(raw: unknown): LocalePreference {
 
 function matchSupportedLocale(tag: string | null | undefined): Locale | null {
   if (typeof tag !== "string") return null;
-  const normalized = tag.trim().toLowerCase().replace(/_/g, "-");
+  const base = tag.trim().split(/[.@]/, 1)[0];
+  const normalized = base.toLowerCase().replace(/_/g, "-");
   if (!normalized) return null;
   if (normalized === "zh" || normalized.startsWith("zh-")) return "zh-CN";
   if (normalized === "en" || normalized.startsWith("en-")) return "en-US";
@@ -68,18 +73,22 @@ function matchSupportedLocale(tag: string | null | undefined): Locale | null {
 }
 
 function readNavigatorLanguages(): readonly string[] {
-  const nav = typeof globalThis !== "undefined" ? globalThis.navigator : undefined;
-  if (!nav) return [];
-  const list: string[] = [];
-  if (Array.isArray(nav.languages)) {
-    for (const lang of nav.languages) {
-      if (typeof lang === "string" && lang.trim()) list.push(lang);
+  try {
+    const nav = typeof globalThis !== "undefined" ? globalThis.navigator : undefined;
+    if (!nav) return [];
+    const list: string[] = [];
+    if (Array.isArray(nav.languages)) {
+      for (const lang of nav.languages) {
+        if (typeof lang === "string" && lang.trim()) list.push(lang);
+      }
     }
+    if (typeof nav.language === "string" && nav.language.trim()) {
+      list.push(nav.language);
+    }
+    return list;
+  } catch {
+    return [];
   }
-  if (typeof nav.language === "string" && nav.language.trim()) {
-    list.push(nav.language);
-  }
-  return list;
 }
 
 /**
@@ -146,17 +155,18 @@ export function translate(
   key: TranslationKey | (string & {}),
   params?: TranslationParams,
 ): string {
+  const fallbackDict = MESSAGES[FALLBACK_LOCALE];
   const dict = Object.prototype.hasOwnProperty.call(MESSAGES, locale)
     ? MESSAGES[locale]
-    : MESSAGES[FALLBACK_LOCALE];
+    : fallbackDict;
 
   const primary = lookupMessage(dict, key);
   if (primary !== null) {
     return interpolate(primary, params);
   }
 
-  if (locale !== FALLBACK_LOCALE) {
-    const fallback = lookupMessage(MESSAGES[FALLBACK_LOCALE], key);
+  if (dict !== fallbackDict) {
+    const fallback = lookupMessage(fallbackDict, key);
     if (fallback !== null) {
       return interpolate(fallback, params);
     }
@@ -198,12 +208,51 @@ function syncDocumentLang(locale: Locale): void {
 
 let currentPreference: LocalePreference = readStoredPreference();
 let currentLocale: Locale = resolveLocale(currentPreference);
+let currentSnapshot: LocaleSnapshot = {
+  locale: currentLocale,
+  preference: currentPreference,
+};
 syncDocumentLang(currentLocale);
 
 function notifyListeners(): void {
-  for (const listener of listeners) {
-    listener();
+  let firstError: unknown;
+  let hasError = false;
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch (err) {
+      if (!hasError) {
+        firstError = err;
+        hasError = true;
+      }
+    }
   }
+  if (hasError) {
+    throw firstError;
+  }
+}
+
+function applyLocaleState(
+  nextPref: LocalePreference,
+  nextLocale: Locale,
+  persist: boolean,
+): Locale {
+  const changed = nextPref !== currentPreference || nextLocale !== currentLocale;
+
+  currentPreference = nextPref;
+  currentLocale = nextLocale;
+  if (changed) {
+    currentSnapshot = { locale: nextLocale, preference: nextPref };
+  }
+  if (persist) {
+    writeStoredPreference(nextPref);
+  }
+  syncDocumentLang(nextLocale);
+
+  if (changed) {
+    notifyListeners();
+  }
+  return nextLocale;
 }
 
 export function getLocalePreference(): LocalePreference {
@@ -214,20 +263,14 @@ export function getLocale(): Locale {
   return currentLocale;
 }
 
+export function getLocaleSnapshot(): LocaleSnapshot {
+  return currentSnapshot;
+}
+
 export function setLocalePreference(pref: LocalePreference): Locale {
   const nextPref = normalizeLocalePreference(pref);
   const nextLocale = resolveLocale(nextPref);
-  const changed = nextPref !== currentPreference || nextLocale !== currentLocale;
-
-  currentPreference = nextPref;
-  currentLocale = nextLocale;
-  writeStoredPreference(nextPref);
-  syncDocumentLang(nextLocale);
-
-  if (changed) {
-    notifyListeners();
-  }
-  return nextLocale;
+  return applyLocaleState(nextPref, nextLocale, true);
 }
 
 /**
@@ -237,16 +280,7 @@ export function setLocalePreference(pref: LocalePreference): Locale {
 export function initLocale(): Locale {
   const nextPref = readStoredPreference();
   const nextLocale = resolveLocale(nextPref);
-  const changed = nextPref !== currentPreference || nextLocale !== currentLocale;
-
-  currentPreference = nextPref;
-  currentLocale = nextLocale;
-  syncDocumentLang(nextLocale);
-
-  if (changed) {
-    notifyListeners();
-  }
-  return nextLocale;
+  return applyLocaleState(nextPref, nextLocale, false);
 }
 
 export function subscribeLocale(listener: Listener): () => void {

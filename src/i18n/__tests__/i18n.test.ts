@@ -8,6 +8,7 @@ import {
   enUS,
   getLocale,
   getLocalePreference,
+  getLocaleSnapshot,
   initLocale,
   normalizeLocalePreference,
   resolveLocale,
@@ -230,6 +231,24 @@ describe("resolveLocale & normalizeLocalePreference", () => {
     installDomMock(null, "en-GB");
     assert.equal(resolveLocale("system"), "en-US");
   });
+
+  it("handles POSIX locale suffixes and throwing navigator getters gracefully", () => {
+    assert.equal(resolveLocale("system", "en.UTF-8"), "en-US");
+    assert.equal(resolveLocale("system", "en_US.UTF-8"), "en-US");
+    assert.equal(resolveLocale("system", "en@shaw"), "en-US");
+    assert.equal(resolveLocale("system", "zh.UTF-8"), "zh-CN");
+    assert.equal(resolveLocale("system", "zh_CN.UTF-8"), "zh-CN");
+    assert.equal(resolveLocale("system", "fr-FR.UTF-8"), DEFAULT_LOCALE);
+    assert.equal(resolveLocale("system", ".UTF-8"), DEFAULT_LOCALE);
+
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      get() {
+        throw new Error("NavigatorBlocked");
+      },
+    });
+    assert.equal(resolveLocale("system"), DEFAULT_LOCALE);
+  });
 });
 
 describe("translate & fallback chain", () => {
@@ -261,6 +280,20 @@ describe("translate & fallback chain", () => {
       translate("en-US", "errors.generic", { error: "" }),
       "An unexpected error occurred: ",
     );
+  });
+
+  it("does not expand replacement tokens, nested placeholders, and supports null-prototype params", () => {
+    assert.equal(
+      translate("en-US", "presets.deleteConfirm.title", { name: "$& $1 $$" }),
+      'Delete preset "$& $1 $$"?',
+    );
+    assert.equal(
+      translate("en-US", "presets.header.pendingSync", { add: "{{remove}}", remove: 99 }),
+      "Pending +{{remove}} −99",
+    );
+    const nullProtoParams = Object.create(null) as Record<string, number>;
+    nullProtoParams.count = 7;
+    assert.equal(translate("en-US", "common.selectedCount", nullProtoParams), "7 selected");
   });
 
   it("preserves missing or nullish placeholders instead of printing undefined", () => {
@@ -313,9 +346,12 @@ describe("persistence, document.lang sync & subscriptions", () => {
       assert.equal(documentElement.lang, "zh-CN");
       assert.equal(t("nav.versions"), "游戏版本");
       assert.equal(notifications, afterInit + 1);
+      const zhSnapshot = getLocaleSnapshot();
+      assert.deepEqual(zhSnapshot, { locale: "zh-CN", preference: "zh-CN" });
 
-      // Re-setting the exact same preference should not emit redundant notifications.
+      // Re-setting the exact same preference should preserve snapshot identity and not notify.
       setLocalePreference("zh-CN");
+      assert.equal(getLocaleSnapshot(), zhSnapshot);
       assert.equal(notifications, afterInit + 1);
 
       assert.equal(setLocalePreference("en-US"), "en-US");
@@ -360,5 +396,37 @@ describe("persistence, document.lang sync & subscriptions", () => {
     assert.doesNotThrow(() => setLocalePreference("en-US"));
     assert.equal(getLocale(), "en-US");
     assert.equal(documentElement.lang, "en-US");
+  });
+
+  it("snapshots listeners during notify and notifies remaining listeners if one throws", () => {
+    installDomMock(null, "zh-CN");
+    initLocale();
+
+    let lateListenerCalled = false;
+    let unsubLate: (() => void) | undefined;
+    let secondListenerCalled = false;
+
+    const unsubFirst = subscribeLocale(() => {
+      if (!unsubLate) {
+        unsubLate = subscribeLocale(() => {
+          lateListenerCalled = true;
+        });
+      }
+      throw new Error("subscriber failure");
+    });
+    const unsubSecond = subscribeLocale(() => {
+      secondListenerCalled = true;
+    });
+
+    try {
+      assert.throws(() => setLocalePreference("en-US"), /subscriber failure/);
+      assert.equal(secondListenerCalled, true);
+      assert.equal(lateListenerCalled, false);
+      assert.equal(getLocale(), "en-US");
+    } finally {
+      unsubFirst();
+      unsubSecond();
+      unsubLate?.();
+    }
   });
 });

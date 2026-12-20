@@ -1,13 +1,13 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import {
   DEFAULT_LOCALE,
-  getLocale,
-  getLocalePreference,
+  getLocaleSnapshot,
   setLocalePreference,
   subscribeLocale,
   translate,
   type Locale,
   type LocalePreference,
+  type LocaleSnapshot,
   type TranslationKey,
   type TranslationParams,
 } from "./index.ts";
@@ -19,19 +19,22 @@ export interface UseTranslationResult {
   setLocalePreference: (pref: LocalePreference) => Locale;
 }
 
-const getServerLocale = (): Locale => DEFAULT_LOCALE;
-const getServerPreference = (): LocalePreference => "system";
+const SERVER_SNAPSHOT: LocaleSnapshot = {
+  locale: DEFAULT_LOCALE,
+  preference: "system",
+};
+
+const getServerSnapshot = (): LocaleSnapshot => SERVER_SNAPSHOT;
 
 /**
- * React hook backed by `useSyncExternalStore`.
- * Zero external dependencies and only re-renders when the active locale or preference changes.
+ * React hook backed by a single `useSyncExternalStore` subscription over a
+ * cached atomic snapshot. Zero external dependencies and no extra re-renders.
  */
 export function useTranslation(): UseTranslationResult {
-  const locale = useSyncExternalStore(subscribeLocale, getLocale, getServerLocale);
-  const preference = useSyncExternalStore(
+  const { locale, preference } = useSyncExternalStore(
     subscribeLocale,
-    getLocalePreference,
-    getServerPreference,
+    getLocaleSnapshot,
+    getServerSnapshot,
   );
 
   const t = useCallback(
@@ -39,10 +42,13 @@ export function useTranslation(): UseTranslationResult {
     [locale],
   );
 
-  return {
-    t,
-    locale,
-    preference,
-    setLocalePreference,
-  };
+  return useMemo(
+    () => ({
+      t,
+      locale,
+      preference,
+      setLocalePreference,
+    }),
+    [t, locale, preference],
+  );
 }
