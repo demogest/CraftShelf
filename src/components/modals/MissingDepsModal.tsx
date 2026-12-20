@@ -26,6 +26,7 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
   const pushToast = useAppStore((s) => s.pushToast);
   const setProgress = useAppStore((s) => s.setProgress);
   const refreshAll = useAppStore((s) => s.refreshAll);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const [loading, setLoading] = useState(true);
   const [plan, setPlan] = useState<DependencyPlan | null>(null);
@@ -76,6 +77,10 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
     plan?.items.filter((i) => checked.has(`${i.source}:${i.projectId}`)) ?? [];
 
   const handleInstall = async () => {
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再补全前置模组");
+      return;
+    }
     if (selectedItems.length === 0) return;
     setInstalling(true);
     setUnresolvedWarnings([]);
@@ -296,7 +301,7 @@ export function MissingDepsModal({ preset, onClose }: MissingDepsModalProps) {
           {selectedItems.length > 0 && (
             <button
               type="button"
-              disabled={installing}
+              disabled={installing || Boolean(migrationPendingRestart)}
               onClick={() => void handleInstall()}
               className="btn btn-primary"
             >

@@ -127,6 +127,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
   const [migrating, setMigrating] = useState(false);
   const [confirmRestartWithGames, setConfirmRestartWithGames] = useState(false);
   const migrationLocked = Boolean(migrationPendingRestart);
+  const awaitingForceRestart = confirmRestartWithGames && runningGames.length > 0;
 
   // Updates tab state
   const [updateChannel, setUpdateChannel] = useState<"stable" | "ci">(() =>
@@ -1235,13 +1236,13 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                               type="button"
                               onClick={() => void handleRestartApp()}
                               className={`btn btn-sm shrink-0 ${
-                                confirmRestartWithGames
+                                awaitingForceRestart
                                   ? "text-white font-semibold bg-amber-500 hover:bg-amber-400"
                                   : "btn-primary"
                               }`}
                             >
                               <RotateCcw />
-                              {confirmRestartWithGames ? "确认强制重启" : "立即重启生效"}
+                              {awaitingForceRestart ? "确认强制重启" : "立即重启生效"}
                             </button>
                           </div>
                           <p className="w-full text-[11px] text-[var(--text-secondary)] leading-relaxed">

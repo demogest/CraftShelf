@@ -319,6 +319,8 @@ export default function App() {
     [currentDetail],
   );
 
+  const awaitingForceRestart = confirmBannerRestart && runningGames.length > 0;
+
   const handleRestartAfterMigration = async () => {
     if (runningGames.length > 0 && !confirmBannerRestart) {
       setConfirmBannerRestart(true);
@@ -346,7 +348,7 @@ export default function App() {
               数据目录已迁至{" "}
               <span className="font-mono">{migrationPendingRestart.newDataDir}</span>
               ，为防止继续写入旧目录，当前会话已暂停写入操作。
-              {confirmBannerRestart && runningGames.length > 0 && (
+              {awaitingForceRestart && (
                 <span className="ml-1 text-amber-700 dark:text-amber-300 font-medium">
                   （仍有 {runningGames.length} 个游戏运行中，再次点击将强制重启）
                 </span>
@@ -357,13 +359,13 @@ export default function App() {
             type="button"
             onClick={() => void handleRestartAfterMigration()}
             className={`btn btn-sm shrink-0 ${
-              confirmBannerRestart
+              awaitingForceRestart
                 ? "text-white font-semibold bg-amber-500 hover:bg-amber-400"
                 : "btn-primary"
             }`}
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            {confirmBannerRestart ? "确认强制重启" : "立即重启生效"}
+            {awaitingForceRestart ? "确认强制重启" : "立即重启生效"}
           </button>
         </div>
       )}

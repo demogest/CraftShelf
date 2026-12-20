@@ -95,6 +95,8 @@ export function DiscoverView() {
   const [page, setPage] = useState(1);
 
   const [result, setResult] = useState<MarketSearchResult | null>(null);
+  const [resultPage, setResultPage] = useState(1);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [selectedProject, setSelectedProject] = useState<MarketProject | null>(null);
   const [queuedMap, setQueuedMap] = useState<Map<string, MarketProject>>(() => new Map());
@@ -130,13 +132,15 @@ export function DiscoverView() {
     });
   }, []);
 
+  const activeResult = resultPage === page ? result : null;
+
   const allPageQueued = useMemo(() => {
-    const items = result?.items ?? [];
+    const items = activeResult?.items ?? [];
     return items.length > 0 && items.every((p) => queuedMap.has(projectQueueKey(p)));
-  }, [result, queuedMap]);
+  }, [activeResult, queuedMap]);
 
   const toggleSelectPage = () => {
-    const items = result?.items ?? [];
+    const items = activeResult?.items ?? [];
     if (items.length === 0) return;
     setQueuedMap((prev) => {
       const next = new Map(prev);
@@ -162,6 +166,7 @@ export function DiscoverView() {
   useEffect(() => {
     const reqId = ++requestIdRef.current;
     setSearching(true);
+    setSearchError(null);
     api
       .searchMarket({
         query: committedQuery,
@@ -176,10 +181,13 @@ export function DiscoverView() {
       .then((res) => {
         if (reqId !== requestIdRef.current) return;
         setResult(res);
+        setResultPage(page);
       })
       .catch((e) => {
         if (reqId !== requestIdRef.current) return;
-        pushToast("error", `搜索失败: ${String(e)}`);
+        const msg = String(e);
+        setSearchError(msg);
+        pushToast("error", `搜索失败: ${msg}`);
       })
       .finally(() => {
         if (reqId === requestIdRef.current) {
@@ -235,10 +243,10 @@ export function DiscoverView() {
       computePagination({
         page,
         pageSize,
-        totalHits: result?.totalHits ?? 0,
-        itemCount: result?.items.length ?? 0,
+        totalHits: activeResult?.totalHits ?? 0,
+        itemCount: activeResult?.items.length ?? 0,
       }),
-    [page, result?.totalHits, result?.items.length],
+    [page, activeResult?.totalHits, activeResult?.items.length],
   );
   const totalPages = pagination.displayTotalPages;
   const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
@@ -478,11 +486,11 @@ export function DiscoverView() {
         )}
 
         {/* Subtle 1-line Chinese expansion note */}
-        {result?.expandedQuery && (
+        {activeResult?.expandedQuery && (
           <div className="flex items-center justify-between gap-3 text-[11px] text-[var(--text-muted)]">
             <span className="truncate min-w-0">
               同时检索：
-              <span className="font-mono text-[var(--text-secondary)]">{result.expandedQuery}</span>
+              <span className="font-mono text-[var(--text-secondary)]">{activeResult.expandedQuery}</span>
             </span>
             <button
               type="button"
@@ -500,7 +508,7 @@ export function DiscoverView() {
         )}
 
         {/* Warnings */}
-        {result?.warnings.map((w, i) => (
+        {activeResult?.warnings.map((w, i) => (
           <div
             key={i}
             role="alert"
@@ -549,7 +557,37 @@ export function DiscoverView() {
               ))}
             </div>
           </div>
-        ) : !result || result.items.length === 0 ? (
+        ) : searchError ? (
+          <div className="empty-state py-16" role="alert">
+            <div className="empty-state-icon bg-rose-500/12 border-rose-500/25 text-[var(--danger)]">
+              <AlertCircle />
+            </div>
+            <p className="empty-state-title">加载第 {page} 页失败</p>
+            <p className="max-w-md text-[11px] break-words leading-relaxed">
+              {searchError}
+            </p>
+            <div className="flex items-center gap-2 mt-1">
+              <button
+                type="button"
+                onClick={() => setSearchNonce((n) => n + 1)}
+                className="btn btn-primary"
+              >
+                <RefreshCw />
+                重试
+              </button>
+              {page > 1 && result && resultPage !== page && (
+                <button
+                  type="button"
+                  onClick={() => setPage(resultPage)}
+                  className="btn btn-secondary"
+                >
+                  <ChevronLeft />
+                  返回第 {resultPage} 页
+                </button>
+              )}
+            </div>
+          </div>
+        ) : !activeResult || activeResult.items.length === 0 ? (
           pagination.isOutOfRangeEmptyPage ? (
             <div className="empty-state py-16" role="status">
               <div className="empty-state-icon">
@@ -603,7 +641,7 @@ export function DiscoverView() {
         ) : (
           <>
             <div className="grid grid-cols-1 @[580px]:grid-cols-2 @[920px]:grid-cols-3 gap-2.5">
-              {result.items.map((proj) => {
+              {activeResult.items.map((proj) => {
                 const isMr = proj.source === "modrinth";
                 const qKey = projectQueueKey(proj);
                 const isQueued = queuedMap.has(qKey);
@@ -773,7 +811,7 @@ export function DiscoverView() {
                 <span className="tabular-nums">
                   共匹配约{" "}
                   <strong className="font-semibold text-[var(--text-primary)]">
-                    {formatCount(result.totalHits)}
+                    {formatCount(activeResult.totalHits)}
                   </strong>{" "}
                   项结果 · 第 {page} / {totalPages} 页
                 </span>

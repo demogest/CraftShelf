@@ -230,6 +230,7 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
                 <Tooltip content="重新查询 Modrinth 最新版本">
                   <button
                     type="button"
+                    disabled={applying}
                     onClick={() => setCheckNonce((n) => n + 1)}
                     className="btn btn-ghost btn-sm -mr-2 text-[var(--accent-text)]"
                   >

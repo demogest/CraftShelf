@@ -656,7 +656,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   addGameRoot: async (name, path) => {
     if (get().migrationPendingRestart) {
-      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
       throw new Error(MIGRATION_LOCK_MESSAGE);
     }
     const added = await api.addGameRoot(name, path);
@@ -866,7 +865,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         : {}),
     });
 
-    if (needsPersist) {
+    if (needsPersist && !state.migrationPendingRestart) {
       try {
         const updated = await api.setOnboardingCompleted(true);
         set({ config: updated });

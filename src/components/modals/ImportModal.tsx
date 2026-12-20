@@ -90,6 +90,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const selectPreset = useAppStore((s) => s.selectPreset);
   const pushToast = useAppStore((s) => s.pushToast);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const activeRoot =
     gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
@@ -285,6 +286,10 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
   const handleCompleteManualPick = async () => {
     if (!result?.versionDir) return;
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再补齐模组");
+      return;
+    }
     const files = await api.pickJarFiles();
     if (files.length === 0) return;
     setCompletingManual(true);
@@ -395,7 +400,9 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                         ? "整合包部署失败"
                         : resultOutcome.outcome === "partial_success"
                           ? "整合包部分部署完成"
-                          : "整合包待手动补齐"
+                          : resultOutcome.outcome === "cancelled"
+                            ? "已取消整合包部署"
+                            : "整合包待手动补齐"
                     : "导入整合包"}
                 </span>
                 <span className="badge badge-accent text-[10px] shrink-0">
@@ -527,19 +534,29 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                       )}
                     </span>
                     {result.versionDir && (
-                      <button
-                        type="button"
-                        disabled={completingManual}
-                        onClick={() => void handleCompleteManualPick()}
-                        className="btn btn-sm btn-soft"
+                      <Tooltip
+                        content={
+                          migrationPendingRestart
+                            ? "数据目录已迁移，请先重启应用后再执行写入操作"
+                            : null
+                        }
                       >
-                        {completingManual ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <FolderUp className="w-3.5 h-3.5" />
-                        )}
-                        选择已下载 .jar 补齐
-                      </button>
+                        <span className="inline-flex">
+                          <button
+                            type="button"
+                            disabled={completingManual || Boolean(migrationPendingRestart)}
+                            onClick={() => void handleCompleteManualPick()}
+                            className="btn btn-sm btn-soft"
+                          >
+                            {completingManual ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <FolderUp className="w-3.5 h-3.5" />
+                            )}
+                            选择已下载 .jar 补齐
+                          </button>
+                        </span>
+                      </Tooltip>
                     )}
                   </div>
                   <div className="well max-h-40 overflow-y-auto divide-y divide-[var(--border-subtle)]">
@@ -588,6 +605,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
               {/* Explicit confirmation before launching with unresolved issues */}
               {needsLaunchConfirmation &&
+                resultOutcome.outcome !== "failed" &&
                 result.mode === "deploy_version" &&
                 result.versionId &&
                 result.rootPath && (
@@ -634,25 +652,27 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                     <Gamepad2 className="w-3.5 h-3.5" />
                     {needsLaunchConfirmation ? "前往处理游戏版本" : "查看游戏版本"}
                   </button>
-                  <Tooltip
-                    content={
-                      needsLaunchConfirmation && !confirmLaunchWithIssues
-                        ? "请先勾选上方风险确认框后再启动"
-                        : null
-                    }
-                  >
-                    <span className="inline-flex">
-                      <button
-                        type="button"
-                        disabled={needsLaunchConfirmation && !confirmLaunchWithIssues}
-                        onClick={() => void handleLaunchNow()}
-                        className={needsLaunchConfirmation ? "btn btn-secondary" : "btn btn-primary"}
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                        {needsLaunchConfirmation ? "仍要启动" : "立即启动游玩"}
-                      </button>
-                    </span>
-                  </Tooltip>
+                  {resultOutcome.outcome !== "failed" && (
+                    <Tooltip
+                      content={
+                        needsLaunchConfirmation && !confirmLaunchWithIssues
+                          ? "请先勾选上方风险确认框后再启动"
+                          : null
+                      }
+                    >
+                      <span className="inline-flex">
+                        <button
+                          type="button"
+                          disabled={needsLaunchConfirmation && !confirmLaunchWithIssues}
+                          onClick={() => void handleLaunchNow()}
+                          className={needsLaunchConfirmation ? "btn btn-secondary" : "btn btn-primary"}
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          {needsLaunchConfirmation ? "仍要启动" : "立即启动游玩"}
+                        </button>
+                      </span>
+                    </Tooltip>
+                  )}
                 </>
               ) : result.preset ? (
                 <button

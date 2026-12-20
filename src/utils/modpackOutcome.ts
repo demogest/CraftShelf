@@ -38,13 +38,13 @@ function getTargetLabel(result: InstallModpackResult): string {
 }
 
 function hasAnyInstalledContent(result: InstallModpackResult): boolean {
+  // Rust always populates versionId (deploy_version) or preset (preset_only),
+  // so only actual installed/extracted counts reflect real progress.
   return (
     result.bundledModsInstalled > 0 ||
     result.reusedFromLibrary > 0 ||
     result.downloadedMods > 0 ||
-    result.overridesExtracted > 0 ||
-    Boolean(result.versionId) ||
-    Boolean(result.preset)
+    result.overridesExtracted > 0
   );
 }
 
@@ -98,13 +98,20 @@ export function classifyModpackInstallResult(
   const manualRequiredCount = result.manualRequiredMods?.length ?? 0;
   const targetLabel = getTargetLabel(result);
 
-  if (failedCount > 0 && manualRequiredCount === 0 && !hasAnyInstalledContent(result)) {
+  if (failedCount > 0 && !hasAnyInstalledContent(result)) {
+    const details =
+      manualRequiredCount > 0
+        ? `全部 ${failedCount} 个自动下载文件失败，且另有 ${manualRequiredCount} 个受限模组待手动补齐，未能完成安装。`
+        : `全部 ${failedCount} 个文件处理失败，未能完成安装。`;
     return {
       outcome: "failed",
       title: "整合包部署失败",
-      description: `全部 ${failedCount} 个文件处理失败，未能完成安装。`,
+      description: details,
       toastType: "error",
-      toastMessage: `${targetLabel}安装失败：${failedCount} 个文件未能处理`,
+      toastMessage:
+        manualRequiredCount > 0
+          ? `${targetLabel}安装失败：${failedCount} 个文件失败，另有 ${manualRequiredCount} 个待手动补齐`
+          : `${targetLabel}安装失败：${failedCount} 个文件未能处理`,
       requiresUserReview: true,
       shouldOfferDirectLaunch: false,
       failedCount,

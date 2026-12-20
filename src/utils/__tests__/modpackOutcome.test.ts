@@ -171,6 +171,56 @@ describe("classifyModpackInstallResult", () => {
     assert.equal(summary.shouldOfferDirectLaunch, false);
   });
 
+  it("classifies real Rust deploy_version and preset_only payloads as failed when zero files were installed", () => {
+    const deployFailure = classifyModpackInstallResult(
+      makeResult({
+        mode: "deploy_version",
+        versionId: "BrokenPack-1.21.1",
+        preset: makePreset({ name: "BrokenPack", totalMods: 0, enabledMods: 0, totalSize: 0 }),
+        bundledModsInstalled: 0,
+        reusedFromLibrary: 0,
+        downloadedMods: 0,
+        overridesExtracted: 0,
+        failedFiles: ["a.jar", "b.jar"],
+      }),
+    );
+    assert.equal(deployFailure.outcome, "failed");
+    assert.equal(deployFailure.toastType, "error");
+    assert.equal(deployFailure.shouldOfferDirectLaunch, false);
+    assert.equal(deployFailure.failedCount, 2);
+
+    const presetFailure = classifyModpackInstallResult(
+      makeResult({
+        mode: "preset_only",
+        versionId: null,
+        rootPath: null,
+        versionDir: null,
+        modsDir: null,
+        preset: makePreset({ name: "EmptyPreset", totalMods: 0, enabledMods: 0, totalSize: 0 }),
+        bundledModsInstalled: 0,
+        reusedFromLibrary: 0,
+        downloadedMods: 0,
+        overridesExtracted: 0,
+        failedFiles: ["only.jar"],
+        manualRequiredMods: [
+          {
+            name: "Restricted",
+            fileName: "restricted.jar",
+            projectId: 10,
+            fileId: 20,
+            downloadPageUrl: "https://www.curseforge.com/minecraft/mc-mods/restricted",
+            reason: "restricted",
+          },
+        ],
+      }),
+    );
+    assert.equal(presetFailure.outcome, "failed");
+    assert.equal(presetFailure.toastType, "error");
+    assert.equal(presetFailure.manualRequiredCount, 1);
+    assert.match(presetFailure.description, /1 个自动下载文件失败/);
+    assert.match(presetFailure.description, /1 个受限模组/);
+  });
+
   it("classifies cancelled error as cancelled", () => {
     const summary = classifyModpackInstallResult(null, "已取消整合包部署");
     assert.equal(summary.outcome, "cancelled");
