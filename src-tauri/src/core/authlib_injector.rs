@@ -1,6 +1,7 @@
 use crate::core::app_config;
-use crate::core::marketplace::detect_windows_system_proxy;
-use crate::core::yggdrasil_auth::{normalize_api_url, read_response_bytes_limited};
+use crate::core::yggdrasil_auth::{
+    apply_system_proxy, is_any_loopback_host, normalize_api_url, read_response_bytes_limited,
+};
 use crate::error::{AppError, AppResult};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -92,6 +93,13 @@ pub fn authlib_meta_path(data_dir: &Path) -> PathBuf {
     authlib_runtime_dir(data_dir).join(AUTHLIB_INJECTOR_META_NAME)
 }
 
+/// Official Authlib-Injector origin prefix (used when rewriting download URLs for BMCLAPI).
+const AUTHLIB_OFFICIAL_BASE_PREFIX: &str = "https://authlib-injector.yushi.moe/";
+
+/// BMCLAPI mirror base prefix corresponding to [`AUTHLIB_OFFICIAL_BASE_PREFIX`].
+const AUTHLIB_BMCLAPI_MIRROR_PREFIX: &str =
+    "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/";
+
 /// Return ordered `(source_id, latest_json_url)` candidates according to mirror preference.
 pub fn select_metadata_sources(prefer_mirror: bool) -> [(&'static str, &'static str); 2] {
     if prefer_mirror {
@@ -154,10 +162,13 @@ pub fn verify_sha256_bytes(bytes: &[u8], expected_sha256: &str) -> AppResult<Str
 }
 
 fn is_unsafe_download_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+    if is_any_loopback_host(host) {
         return true;
     }
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     let Ok(ip) = clean.parse::<IpAddr>() else {
         return false;
     };
@@ -309,32 +320,61 @@ pub fn read_local_metadata(data_dir: &Path) -> AppResult<Option<InstalledAuthlib
     Ok(Some(parsed))
 }
 
-/// Verify that both `<data_dir>/runtime/authlib-injector.jar` and its metadata exist and match SHA-256.
+/// Compute ordered JAR download URLs for an artifact metadata record.
+///
+/// BMCLAPI's `latest.json` often returns the upstream `authlib-injector.yushi.moe` `download_url`;
+/// when metadata comes from `bmclapi`, prefer the mirrored JAR URL first and fall back to the
+/// original URL if the mirror is stale or unavailable.
+pub fn candidate_jar_urls(artifact: &AuthlibArtifactMetadata) -> Vec<String> {
+    let mut urls = Vec::with_capacity(2);
+    if artifact.source == "bmclapi" {
+        if let Some(rest) = artifact
+            .download_url
+            .strip_prefix(AUTHLIB_OFFICIAL_BASE_PREFIX)
+        {
+            if !rest.is_empty() {
+                urls.push(format!("{AUTHLIB_BMCLAPI_MIRROR_PREFIX}{rest}"));
+            }
+        }
+    }
+    if !urls.iter().any(|u| u == &artifact.download_url) {
+        urls.push(artifact.download_url.clone());
+    }
+    urls
+}
+
+/// Verify that both `<data_dir>/runtime/authlib-injector.jar` and its metadata exist and match
+/// ZIP magic + SHA-256. Refreshes `meta.jar_path` to the current path on disk for portable installs.
 /// Returns `Ok(None)` if missing, corrupted, or mismatched so callers can cleanly re-download.
 pub fn verify_installed_jar(data_dir: &Path) -> AppResult<Option<InstalledAuthlibMeta>> {
     let jar_path = authlib_jar_path(data_dir);
     if !jar_path.is_file() {
         return Ok(None);
     }
-    let Some(meta) = (match read_local_metadata(data_dir) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    }) else {
-        return Ok(None);
+    let mut meta = match read_local_metadata(data_dir) {
+        Ok(Some(m)) => m,
+        Ok(None) | Err(_) => return Ok(None),
     };
     let expected = match validate_sha256_hex(&meta.sha256) {
         Ok(h) => h,
         Err(_) => return Ok(None),
     };
+    let mut magic = [0u8; 4];
+    let mut file = File::open(&jar_path)?;
+    if file.read_exact(&mut magic).is_err() || &magic != ZIP_MAGIC {
+        return Ok(None);
+    }
+    drop(file);
     let actual = compute_file_sha256_hex(&jar_path)?;
     if actual != expected {
         return Ok(None);
     }
+    meta.jar_path = jar_path.to_string_lossy().into_owned();
     Ok(Some(meta))
 }
 
 fn build_download_client() -> AppResult<Client> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .user_agent(app_config::HTTP_USER_AGENT_LAUNCHER)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
@@ -351,12 +391,7 @@ fn build_download_client() -> AppResult<Client> {
                 _ => attempt.error("已拒绝重定向至不安全主机"),
             }
         }));
-    if let Some(proxy_url) = detect_windows_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder
+    apply_system_proxy(builder)
         .build()
         .map_err(|e| AppError::Other(format!("初始化 authlib-injector 下载客户端失败: {e}")))
 }
@@ -452,34 +487,36 @@ pub async fn ensure_authlib_injector(
             }
         };
 
-        let bytes = match download_jar_bytes(&client, &artifact.download_url).await {
-            Ok(b) => b,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
-            }
-        };
-
-        let verified_sha256 =
-            match verify_and_write_jar_atomic(&jar_path, &bytes, &artifact.checksums.sha256) {
-                Ok(h) => h,
+        for jar_url in candidate_jar_urls(&artifact) {
+            let bytes = match download_jar_bytes(&client, &jar_url).await {
+                Ok(b) => b,
                 Err(err) => {
                     last_err = Some(err);
                     continue;
                 }
             };
 
-        let installed = InstalledAuthlibMeta {
-            version: artifact.version,
-            build_number: artifact.build_number,
-            sha256: verified_sha256,
-            jar_path: jar_path.to_string_lossy().into_owned(),
-            source: artifact.source,
-            release_time: artifact.release_time,
-            installed_at: Utc::now().to_rfc3339(),
-        };
-        write_local_metadata_atomic(&meta_path, &installed)?;
-        return Ok(installed);
+            let verified_sha256 =
+                match verify_and_write_jar_atomic(&jar_path, &bytes, &artifact.checksums.sha256) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+
+            let installed = InstalledAuthlibMeta {
+                version: artifact.version,
+                build_number: artifact.build_number,
+                sha256: verified_sha256,
+                jar_path: jar_path.to_string_lossy().into_owned(),
+                source: artifact.source,
+                release_time: artifact.release_time,
+                installed_at: Utc::now().to_rfc3339(),
+            };
+            write_local_metadata_atomic(&meta_path, &installed)?;
+            return Ok(installed);
+        }
     }
 
     Err(last_err.unwrap_or_else(|| AppError::Other("下载并校验 authlib-injector.jar 失败".into())))
@@ -527,8 +564,15 @@ pub fn build_authlib_jvm_args(
             "authlib-injector.jar 路径不能为空".into(),
         ));
     }
-    // Strip Windows verbatim prefix if present, since older JVMs reject `\\?\` inside `-javaagent:`.
-    let clean_path = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
+    // Strip Windows verbatim prefix if present (including `\\?\UNC\`), since older JVMs reject it inside `-javaagent:`.
+    let clean_path_owned = if let Some(rest) = raw_path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw_path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw_path.to_string()
+    };
+    let clean_path = clean_path_owned.as_str();
     if clean_path
         .chars()
         .any(|c| c.is_control() || c == '\0' || c == '=')
@@ -619,6 +663,15 @@ mod tests {
         let bad_loopback = raw.replace("authlib-injector.yushi.moe", "127.0.0.1");
         assert!(parse_latest_metadata(&bad_loopback, "official").is_err());
 
+        let bad_mapped_loopback = raw.replace("authlib-injector.yushi.moe", "[::ffff:127.0.0.1]");
+        assert!(parse_latest_metadata(&bad_mapped_loopback, "official").is_err());
+
+        let bad_sub_localhost = raw.replace("authlib-injector.yushi.moe", "evil.localhost");
+        assert!(parse_latest_metadata(&bad_sub_localhost, "official").is_err());
+
+        let bad_metadata_ip = raw.replace("authlib-injector.yushi.moe", "169.254.169.254.");
+        assert!(parse_latest_metadata(&bad_metadata_ip, "official").is_err());
+
         let bad_build = raw.replace("\"build_number\": 52", "\"build_number\": 0");
         assert!(parse_latest_metadata(&bad_build, "official").is_err());
 
@@ -672,6 +725,53 @@ mod tests {
         fs::write(&jar_path, &good_bytes).unwrap();
         fs::write(authlib_meta_path(dir.path()), b"{not valid json").unwrap();
         assert_eq!(verify_installed_jar(dir.path()).unwrap(), None);
+
+        // Portable move: stale meta.jar_path is refreshed to current data_dir path on disk
+        let stale_meta = InstalledAuthlibMeta {
+            jar_path: r"Z:\moved-from\runtime\authlib-injector.jar".into(),
+            ..meta.clone()
+        };
+        write_local_metadata_atomic(&authlib_meta_path(dir.path()), &stale_meta).unwrap();
+        let verified = verify_installed_jar(dir.path()).unwrap().unwrap();
+        assert_eq!(verified.jar_path, jar_path.to_string_lossy());
+
+        // Non-ZIP file with matching SHA-256 fails verify_installed_jar
+        fs::write(&jar_path, fake_html).unwrap();
+        let forged_meta = InstalledAuthlibMeta {
+            sha256: html_sha,
+            ..meta
+        };
+        write_local_metadata_atomic(&authlib_meta_path(dir.path()), &forged_meta).unwrap();
+        assert_eq!(verify_installed_jar(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn test_candidate_jar_urls_rewrites_bmclapi_origin_with_fallback() {
+        let valid_hash = compute_sha256_hex(&sample_jar_bytes());
+        let bmcl_meta = AuthlibArtifactMetadata {
+            build_number: 52,
+            version: "1.2.5".into(),
+            release_time: None,
+            download_url: "https://authlib-injector.yushi.moe/artifact/52/authlib-injector-1.2.5.jar".into(),
+            checksums: AuthlibChecksums { sha256: valid_hash.clone() },
+            source: "bmclapi".into(),
+        };
+        assert_eq!(
+            candidate_jar_urls(&bmcl_meta),
+            vec![
+                "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/52/authlib-injector-1.2.5.jar",
+                "https://authlib-injector.yushi.moe/artifact/52/authlib-injector-1.2.5.jar",
+            ]
+        );
+
+        let official_meta = AuthlibArtifactMetadata {
+            source: "official".into(),
+            ..bmcl_meta
+        };
+        assert_eq!(
+            candidate_jar_urls(&official_meta),
+            vec!["https://authlib-injector.yushi.moe/artifact/52/authlib-injector-1.2.5.jar"]
+        );
     }
 
     #[test]

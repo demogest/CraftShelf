@@ -1,6 +1,6 @@
 use crate::core::app_config;
 use crate::core::auth_crypto::{self, DecryptError};
-use crate::core::marketplace::detect_windows_system_proxy;
+use crate::core::marketplace::{bypass_proxy, proxy_for, proxy_settings};
 use crate::core::ms_auth::{format_dashed_uuid, strip_uuid_dashes};
 use crate::error::{AppError, AppResult};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -339,21 +339,37 @@ pub fn is_allowed_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
-/// Returns `true` if `host` is any loopback host/IP (used to block remote-to-loopback redirects).
-fn is_any_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+/// Returns `true` if `host` is any loopback host/IP (used to block remote-to-loopback redirects
+/// and bypass system proxies for local debug servers).
+pub(crate) fn is_any_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return ip.is_loopback();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
     }
     false
 }
 
 /// Reject dangerous IP classes (unspecified, link-local / cloud metadata, multicast) for SSRF defense.
 fn is_blocked_ip(host: &str) -> bool {
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     let Ok(ip) = clean.parse::<IpAddr>() else {
         return false;
     };
@@ -482,7 +498,10 @@ pub fn normalize_api_url(raw: &str) -> AppResult<String> {
         if let Some(path_start) = after_scheme.find('/') {
             let raw_path = &after_scheme[path_start..];
             let path_only = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
-            if path_only.split('/').any(|seg| seg == "..") {
+            if path_only.split('/').any(|seg| {
+                let lower = seg.to_ascii_lowercase();
+                matches!(lower.as_str(), ".." | ".%2e" | "%2e." | "%2e%2e")
+            }) {
                 return Err(AppError::InvalidInput(
                     "认证服务器地址不能包含路径穿越段 (..)".into(),
                 ));
@@ -557,12 +576,12 @@ pub fn resolve_ali_location(current_url: &Url, header_value: &str) -> AppResult<
 
 /// Encode raw metadata JSON bytes into standard Base64 for `-Dauthlibinjector.yggdrasil.prefetched`.
 pub fn encode_prefetched_metadata(raw_json: &str) -> AppResult<String> {
+    if raw_json.len() > MAX_METADATA_BYTES {
+        return Err(AppError::InvalidInput("认证服务器元数据过大".into()));
+    }
     let trimmed = raw_json.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("认证服务器元数据为空".into()));
-    }
-    if trimmed.len() > MAX_METADATA_BYTES {
-        return Err(AppError::InvalidInput("认证服务器元数据过大".into()));
     }
     let val: Value = serde_json::from_str(trimmed)
         .map_err(|e| AppError::InvalidInput(format!("认证服务器元数据不是有效 JSON: {e}")))?;
@@ -624,13 +643,19 @@ pub fn parse_server_metadata(
                 .get("homepage")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .filter(|s| {
+                    let lower = s.to_ascii_lowercase();
+                    lower.starts_with("https://") || lower.starts_with("http://")
+                })
                 .map(ToOwned::to_owned),
             register: l
                 .get("register")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .filter(|s| {
+                    let lower = s.to_ascii_lowercase();
+                    lower.starts_with("https://") || lower.starts_with("http://")
+                })
                 .map(ToOwned::to_owned),
         });
 
@@ -700,7 +725,7 @@ pub fn parse_auth_response(
     let access_token = doc
         .get("accessToken")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| AppError::Other("Yggdrasil 认证响应缺少 accessToken".into()))?
         .to_string();
 
@@ -800,20 +825,34 @@ fn format_yggdrasil_error(status: StatusCode, body: &str, secrets: &[&str]) -> A
     AppError::Other(format!("认证服务器返回异常状态 HTTP {status}"))
 }
 
+/// Configure Windows system proxy respecting `ProxyOverride` bypass rules and always bypassing
+/// loopback hosts. Only returns HTTP/HTTPS proxy URLs since this build does not enable `reqwest/socks`.
+pub(crate) fn apply_system_proxy(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    if let Some((server, rules)) =
+        proxy_settings().filter(|(_, rules)| !rules.split(';').any(|r| r.trim() == "*"))
+    {
+        builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            if url.host_str().is_some_and(is_any_loopback_host) || bypass_proxy(&rules, url) {
+                return None;
+            }
+            proxy_for(&server, url.scheme()).filter(|p| {
+                let lower = p.to_ascii_lowercase();
+                lower.starts_with("http://") || lower.starts_with("https://")
+            })
+        }));
+    }
+    builder
+}
+
 fn build_http_client() -> AppResult<Client> {
     // Disable automatic redirects so both ALI headers and HTTP Location redirects
     // go through `resolve_ali_location` SSRF validation and auth POSTs never leak bodies.
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .user_agent(app_config::HTTP_USER_AGENT_LAUNCHER)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy_url) = detect_windows_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder
+    apply_system_proxy(builder)
         .build()
         .map_err(|e| AppError::Other(format!("初始化 Yggdrasil HTTP 客户端失败: {e}")))
 }
@@ -897,16 +936,18 @@ pub async fn discover_and_fetch_metadata(
         let status = resp.status();
 
         // Check ALI header first (highest priority per Authlib-Injector specification).
-        if let Some(ali_val) = resp
-            .headers()
-            .get(ALI_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-        {
-            let target = resolve_ali_location(&current_url, ali_val)?;
-            if target.as_str() != current_url.as_str() {
-                current_url = target;
-                continue;
+        if let Some(raw_ali) = resp.headers().get(ALI_HEADER_NAME) {
+            let ali_val = raw_ali.to_str().map_err(|_| {
+                AppError::InvalidInput(
+                    "ALI 响应头 X-Authlib-Injector-API-Location 包含无效编码".into(),
+                )
+            })?;
+            if !ali_val.trim().is_empty() {
+                let target = resolve_ali_location(&current_url, ali_val)?;
+                if target.as_str() != current_url.as_str() {
+                    current_url = target;
+                    continue;
+                }
             }
         }
 
@@ -1198,9 +1239,15 @@ mod tests {
         assert!(normalize_api_url("https://example.com/api?foo=bar").is_err());
         assert!(normalize_api_url("https://example.com/api#frag").is_err());
         assert!(normalize_api_url("https://example.com/a/../b").is_err());
+        assert!(normalize_api_url("https://example.com/a/%2e%2e/b").is_err());
+        assert!(normalize_api_url("https://example.com/a/%2E%2E/b").is_err());
+        assert!(normalize_api_url("https://example.com/a/.%2e/b").is_err());
+        assert!(normalize_api_url("https://example.com/a/%2e./b").is_err());
         assert!(normalize_api_url("https://example.com/api\r\nX: y").is_err());
         assert!(normalize_api_url("https://example.com\\api").is_err());
         assert!(normalize_api_url("https://169.254.169.254/latest/").is_err());
+        assert!(normalize_api_url("https://169.254.169.254./latest/").is_err());
+        assert!(normalize_api_url("https://[::ffff:169.254.169.254]/latest/").is_err());
         assert!(normalize_api_url("https://0.0.0.0/api").is_err());
         assert!(normalize_api_url("https://[::]/api").is_err());
         assert!(normalize_api_url("https://[fe80::1]/api").is_err());
@@ -1232,10 +1279,15 @@ mod tests {
         assert!(resolve_ali_location(&base, "http://auth.example.com/ygg").is_err());
         assert!(resolve_ali_location(&base, "http://127.0.0.1:8080/ygg").is_err());
 
-        // Remote -> loopback HTTPS redirect rejected (SSRF guard)
+        // Remote -> loopback HTTPS redirect rejected (SSRF guard, including IPv4-mapped IPv6 & *.localhost)
         assert!(resolve_ali_location(&base, "https://127.0.0.1/ygg").is_err());
+        assert!(resolve_ali_location(&base, "https://127.0.0.2/ygg").is_err());
         assert!(resolve_ali_location(&base, "https://localhost/ygg").is_err());
+        assert!(resolve_ali_location(&base, "https://localhost./ygg").is_err());
+        assert!(resolve_ali_location(&base, "https://sub.localhost/ygg").is_err());
         assert!(resolve_ali_location(&base, "https://[::1]/ygg").is_err());
+        assert!(resolve_ali_location(&base, "https://[::ffff:127.0.0.1]/ygg").is_err());
+        assert!(resolve_ali_location(&base, "https://[::ffff:7f00:1]/ygg").is_err());
 
         // Cloud metadata & invalid header values rejected
         assert!(resolve_ali_location(&base, "https://169.254.169.254/latest").is_err());
@@ -1287,10 +1339,12 @@ mod tests {
         let decoded = BASE64_STANDARD.decode(&meta.prefetched_meta_b64).unwrap();
         assert_eq!(std::str::from_utf8(&decoded).unwrap(), raw);
 
-        // Non-object / invalid JSON must be rejected
+        // Non-object / invalid JSON / oversized whitespace must be rejected
         assert!(encode_prefetched_metadata("<html>error</html>").is_err());
         assert!(encode_prefetched_metadata("[1,2,3]").is_err());
         assert!(encode_prefetched_metadata("   ").is_err());
+        let padded_oversized = format!("{}{{}}", " ".repeat(MAX_METADATA_BYTES));
+        assert!(encode_prefetched_metadata(&padded_oversized).is_err());
     }
 
     #[test]
@@ -1508,5 +1562,131 @@ mod tests {
         });
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_format_yggdrasil_error_redacts_secrets_and_parse_rejects_whitespace_token() {
+        let body = r#"{"error":"ForbiddenOperationException","errorMessage":"Invalid creds for my-pass-999"}"#;
+        let err = format_yggdrasil_error(StatusCode::FORBIDDEN, body, &["my-pass-999"]);
+        let msg = err.to_string();
+        assert!(!msg.contains("my-pass-999"));
+        assert!(msg.contains("<redacted>"));
+        assert!(msg.contains("认证被拒绝"));
+
+        assert!(parse_auth_response(r#"{"accessToken":"   "}"#, "cid").is_err());
+
+        let non_json = format_yggdrasil_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "raw secret my-pass-999",
+            &["my-pass-999"],
+        );
+        assert!(!non_json.to_string().contains("my-pass-999"));
+    }
+
+    #[test]
+    fn test_discover_ali_cycle_hop_limit_and_http_redirect_guards() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_mock(
+            expected_reqs: usize,
+            handler: impl Fn(&str) -> (&'static str, String, &'static str) + Send + 'static,
+        ) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let handle = std::thread::spawn(move || {
+                for _ in 0..expected_reqs {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, extra, body) = handler(first);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (base, handle)
+        }
+
+        // Cycle detection: /a/ -> /b/ -> /a/
+        let (cycle_base, h1) = spawn_mock(2, |first| {
+            if first.starts_with("GET /a/") {
+                ("200 OK", "X-Authlib-Injector-API-Location: /b/\r\n".into(), "{}")
+            } else {
+                ("200 OK", "X-Authlib-Injector-API-Location: /a/\r\n".into(), "{}")
+            }
+        });
+        tauri::async_runtime::block_on(async {
+            let err = discover_and_fetch_metadata(&format!("{cycle_base}/a"), true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("循环"));
+        });
+        h1.join().unwrap();
+
+        // Hop limit exceeded: /h0/ -> /h1/ -> ... -> /h6/
+        let (hop_base, h2) = spawn_mock(6, |first| {
+            let path = first.split_whitespace().nth(1).unwrap_or("/");
+            let n: usize = path.trim_matches('/').trim_start_matches('h').parse().unwrap_or(0);
+            (
+                "200 OK",
+                format!("X-Authlib-Injector-API-Location: /h{}/\r\n", n + 1),
+                "{}",
+            )
+        });
+        tauri::async_runtime::block_on(async {
+            let err = discover_and_fetch_metadata(&format!("{hop_base}/h0"), true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("上限"));
+        });
+        h2.join().unwrap();
+
+        // HTTP 302 redirect followed cleanly to target metadata
+        let (redir_base, h3) = spawn_mock(2, |first| {
+            if first.starts_with("GET /old/") {
+                ("302 Found", "Location: /api/\r\n".into(), "")
+            } else {
+                (
+                    "200 OK",
+                    "Content-Type: application/json\r\n".into(),
+                    r#"{"meta":{"serverName":"Redirected"},"skinDomains":["127.0.0.1"]}"#,
+                )
+            }
+        });
+        tauri::async_runtime::block_on(async {
+            let meta = discover_and_fetch_metadata(&format!("{redir_base}/old"), true)
+                .await
+                .unwrap();
+            assert_eq!(meta.api_root, format!("{redir_base}/api/"));
+            assert_eq!(meta.server_name, "Redirected");
+        });
+        h3.join().unwrap();
+
+        // Non-UTF-8 ALI header must fail instead of silently falling through
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let h4 = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let mut raw = b"HTTP/1.1 200 OK\r\nX-Authlib-Injector-API-Location: ".to_vec();
+            raw.extend_from_slice(&[0xff, 0xfe]);
+            raw.extend_from_slice(b"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.write_all(&raw);
+            let _ = stream.flush();
+        });
+        tauri::async_runtime::block_on(async {
+            let err = discover_and_fetch_metadata(&bad_base, true).await.unwrap_err();
+            assert!(err.to_string().contains("无效编码"));
+        });
+        h4.join().unwrap();
     }
 }
