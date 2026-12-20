@@ -108,7 +108,11 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
     try {
       const res = await api.applyPresetUpdatesV2(preset.id, picked, autoSnapshot);
       if (mountedRef.current) setResult(res);
-      await refreshAll(preset.id);
+      try {
+        await refreshAll(preset.id);
+      } catch (e) {
+        pushToast("error", `已升级 ${res.updatedCount} 项，但预设列表刷新失败：${String(e)}`);
+      }
     } catch (e) {
       pushToast("error", `升级失败: ${String(e)}`);
     } finally {

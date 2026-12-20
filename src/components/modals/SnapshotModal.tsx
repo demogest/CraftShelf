@@ -28,7 +28,8 @@ export function SnapshotModal({ preset, initialId, onClose, onRestored }: Props)
   const [revision, setRevision] = useState(0);
   const pushToast = useAppStore((s) => s.pushToast);
   const refresh = useAppStore((s) => s.refreshAll);
-  const locked = useAppStore((s) => s.migrationPendingRestart);
+  const locked = useAppStore((s) => !!s.migrationPendingRestart);
+  const inputsDisabled = busy || locked || !!confirm;
   useEscapeKey(() => confirm ? setConfirm(undefined) : onClose(), busy);
 
   useEffect(() => {
@@ -78,13 +79,17 @@ export function SnapshotModal({ preset, initialId, onClose, onRestored }: Props)
         pushToast("success", synced ? "已恢复快照并同步到游戏目录" : "已恢复预设快照");
         onRestored();
       }
-      setRevision((n) => n + 1);
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
       setConfirm(undefined);
-      if (action === "restore") void refresh(preset.id);
+      // The preset may already be restored even when syncing the game directory fails.
+      setRevision((n) => n + 1);
+      if (action === "restore") {
+        setDiff(undefined);
+        void refresh(preset.id).catch((e) => pushToast("error", `预设列表刷新失败：${String(e)}`));
+      }
     }
   };
 
@@ -100,10 +105,11 @@ export function SnapshotModal({ preset, initialId, onClose, onRestored }: Props)
           <button className="modal-close" disabled={busy} onClick={onClose} aria-label="关闭"><X /></button>
         </div>
         <div className="modal-body space-y-3">
-          <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (!locked && !busy && !confirm) void run("create"); }}>
+          {locked && <p className="well p-2 text-xs" role="status">数据目录已迁移，快照暂为只读。请重启应用后再创建、恢复或删除快照。</p>}
+          <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (!inputsDisabled) void run("create"); }}>
             <input className="input flex-1 min-w-0" maxLength={80} aria-label="快照名称" placeholder="快照名称（可选）"
-              value={label} onChange={(e) => setLabel(e.target.value)} />
-            <button className="btn btn-secondary" disabled={busy || !!locked || !!confirm}><Plus />创建快照</button>
+              disabled={inputsDisabled} value={label} onChange={(e) => setLabel(e.target.value)} />
+            <button className="btn btn-secondary" disabled={inputsDisabled}><Plus />创建快照</button>
           </form>
           {error && <p className="text-[var(--danger)] break-all" role="alert">{error}</p>}
           {!list && !error && <Loader2 className="animate-spin" />}
@@ -135,9 +141,9 @@ export function SnapshotModal({ preset, initialId, onClose, onRestored }: Props)
             <summary className="cursor-pointer">清理过期快照</summary>
             <div className="flex gap-2 items-center mt-2">
               <input type="date" className="input" aria-label="清理此日期之前的快照" value={cutoff}
-                disabled={busy || !!confirm} onChange={(e) => setCutoff(e.target.value)} />
+                disabled={inputsDisabled} onChange={(e) => setCutoff(e.target.value)} />
               <button className="btn btn-secondary shrink-0" onClick={() => setConfirm("expire")}
-                disabled={busy || !!locked || !!confirm || !expired || before.getTime() > Date.now()}>
+                disabled={inputsDisabled || !expired || before.getTime() > Date.now()}>
                 清理此前的 {expired} 项
               </button>
             </div>
@@ -150,13 +156,13 @@ export function SnapshotModal({ preset, initialId, onClose, onRestored }: Props)
         <div className="modal-footer">
           {confirm ? <>
             <button className="btn btn-ghost" disabled={busy} onClick={() => setConfirm(undefined)}>取消</button>
-            <button className="btn btn-primary" disabled={busy || !!locked} onClick={() => void run(confirm)}>
+            <button className="btn btn-primary" disabled={busy || locked} onClick={() => void run(confirm)}>
               {busy && <Loader2 className="animate-spin" />}{confirm === "restore" ? "确认恢复" : "确认删除"}
             </button>
           </> : <>
-            <button className="btn btn-ghost mr-auto" disabled={!selected || busy || !!locked} onClick={() => setConfirm("delete")}><Trash2 />删除</button>
+            <button className="btn btn-ghost mr-auto" disabled={!selected || busy || locked} onClick={() => setConfirm("delete")}><Trash2 />删除</button>
             <button className="btn btn-secondary" disabled={busy} onClick={onClose}>返回</button>
-            <button className="btn btn-primary" disabled={!selected || !diff || busy || !!locked} onClick={() => setConfirm("restore")}><RotateCcw />恢复快照</button>
+            <button className="btn btn-primary" disabled={!selected || !diff || busy || locked} onClick={() => setConfirm("restore")}><RotateCcw />恢复快照</button>
           </>}
         </div>
       </div>

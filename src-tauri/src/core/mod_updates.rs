@@ -228,10 +228,16 @@ fn validate_update(update: Update) -> AppResult<Option<Update>> {
 }
 
 impl Lookup<'_> {
-    fn remember(&self, local: &Local<'_>, source: &str, pid: &str, version: &str) -> AppResult<()> {
-        let _guard = self.storage.begin_write()?;
-        self.db
-            .upsert_mod_source(&local.item.mod_hash, source, pid, version)
+    fn remember(&self, local: &Local<'_>, source: &str, pid: &str, version: &str) {
+        // GC can remove the original mod while the platform request is in flight.
+        let hash = &local.item.mod_hash;
+        if let Err(e) = self
+            .storage
+            .begin_write()
+            .and_then(|_guard| self.db.upsert_mod_source(hash, source, pid, version))
+        {
+            eprintln!("记录模组来源失败 ({source}/{pid}, {hash})：{e}");
+        }
     }
 
     async fn mr_batch(&self, batch: &[&Local<'_>]) -> Batch {
@@ -293,7 +299,7 @@ impl Lookup<'_> {
         {
             return Err(AppError::Other("Modrinth 项目或文件不匹配".into()));
         }
-        self.remember(l, "modrinth", pid, required(old, "id")?)?;
+        self.remember(l, "modrinth", pid, required(old, "id")?);
         let versions;
         let doc = if mr_compatible(latest, l.loader, self.mc, self.channel) {
             latest
@@ -398,7 +404,7 @@ impl Lookup<'_> {
         let fid = old["id"]
             .as_u64()
             .ok_or_else(|| AppError::Other("缺少文件 ID".into()))?;
-        self.remember(l, "curseforge", &pid.to_string(), &fid.to_string())?;
+        self.remember(l, "curseforge", &pid.to_string(), &fid.to_string());
         let loader = marketplace::curseforge_loader_type(l.loader)
             .ok_or_else(|| AppError::Other("不支持的加载器".into()))?;
         let mut index = 0;
@@ -689,6 +695,7 @@ fn install(
     let mut info = parsed.info;
     let loader = loader_for(p, old)?;
     if !(info.supports_loader(loader)
+        || (loader == "quilt" && info.supports_loader("fabric"))
         || (loader == "forge" && info.supports_loader("forge-legacy")))
     {
         return Err(AppError::Other("新文件缺少兼容的模组元数据".into()));
@@ -793,6 +800,9 @@ pub async fn apply_preset_updates_v2(
             Err(e) => result.failed_items.push(format!("{} · {e}", old.file_name)),
         }
     }
+    if staged.is_empty() {
+        return Ok(result);
+    }
     // No storage locks across network awaits. Snapshot the precise state we will modify.
     let _guard = storage.begin_write()?;
     let current = db.get_preset_summary(pid)?;
@@ -825,21 +835,66 @@ pub async fn apply_preset_updates_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_preset(db: &Database, loader: &str) -> PresetSummary {
+        db.create_preset(&crate::models::CreatePresetInput {
+            name: "test".into(),
+            description: String::new(),
+            mc_version: "1.21".into(),
+            loader: loader.into(),
+            accent_color: String::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn empty_staging_preserves_failures_without_creating_a_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStorage::new(tmp.path()).unwrap();
+        let db = Database::open(&cas.db_path()).unwrap();
+        let p = test_preset(&db, "fabric");
+        // A non-empty selection whose only mod disappeared before revalidation.
+        let stale = Selection {
+            mod_hash: CasStorage::hash_bytes(b"removed"),
+            source: "modrinth".into(),
+            project_id: "example".into(),
+            version_id: "new".into(),
+            channel: Channel::Release,
+        };
+        let result = tauri::async_runtime::block_on(apply_preset_updates_v2(
+            &db,
+            &cas,
+            &p.id,
+            &[stale],
+            true,
+            None,
+            "omit",
+        ))
+        .unwrap();
+        assert_eq!(result.failed_items.len(), 1);
+        assert_eq!(result.updated_count, 0);
+        assert!(result.snapshot_id.is_none());
+        assert!(snapshots::list_preset_snapshots(&db, &p.id)
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn verified_release_installs_and_rolls_back_without_trusting_another_project() {
+        fabric_jar_round_trip("fabric");
+    }
+
+    #[test]
+    fn quilt_preset_accepts_an_update_with_only_fabric_metadata() {
+        fabric_jar_round_trip("quilt");
+    }
+
+    fn fabric_jar_round_trip(loader: &str) {
         use std::io::Write;
         let tmp = tempfile::tempdir().unwrap();
         let cas = CasStorage::new(tmp.path()).unwrap();
         let db = Database::open(&cas.db_path()).unwrap();
-        let p = db
-            .create_preset(&crate::models::CreatePresetInput {
-                name: "test".into(),
-                description: String::new(),
-                mc_version: "1.21".into(),
-                loader: "fabric".into(),
-                accent_color: String::new(),
-            })
-            .unwrap();
+        let p = test_preset(&db, loader);
         let jar = |version: &str| {
             let path = tmp.path().join(format!("example-{version}.jar"));
             let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
@@ -861,7 +916,7 @@ mod tests {
         let old = db.get_preset_mods(&p.id).unwrap().remove(0);
         let local = Local {
             item: &old,
-            loader: "fabric",
+            loader,
             hashes: cached_hashes(&db, &cas, &old.mod_hash, old.mod_info.file_size).unwrap(),
         };
         let path = jar("2.0.0");
@@ -869,7 +924,7 @@ mod tests {
         let installed = json!({"id":"old","project_id":"example","version_number":"1.0.0","date_published":"2025-01-01T00:00:00Z",
             "files":[{"hashes":{"sha512":local.hashes.sha512}}]});
         let mut latest = json!({"id":"new","project_id":"other","version_number":"2.0.0","date_published":"2026-01-01T00:00:00Z",
-            "loaders":["fabric"],"game_versions":["1.21"],"version_type":"release",
+            "loaders":[loader],"game_versions":["1.21"],"version_type":"release",
             "files":[{"filename":"example-2.0.0.jar","size":hashes.size,"hashes":{"sha512":hashes.sha512},"url":"https://cdn.modrinth.com/example.jar"}]});
         let lookup = Lookup {
             db: &db,
@@ -892,6 +947,14 @@ mod tests {
         assert_eq!(db.get_mod_hashes(&hashes.sha256).unwrap(), Some(hashes));
         snapshots::restore_preset_snapshot(&db, &cas, &p.id, &id, None, "omit").unwrap();
         assert_eq!(db.get_preset_mods(&p.id).unwrap()[0].mod_hash, old.mod_hash);
+
+        // A late lookup after GC must not turn a provenance FK failure into a platform error.
+        db.delete_preset(&p.id).unwrap();
+        assert!(db
+            .delete_orphan_mods_atomic()
+            .unwrap()
+            .contains(&old.mod_hash));
+        assert!(resolve(&latest).unwrap().is_some());
     }
 
     #[test]
