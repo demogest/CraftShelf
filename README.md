@@ -65,7 +65,7 @@
 - **Java 运行时探测与一键托管安装**：自动探测本机全部 Java（`JAVA_HOME`、`PATH`、Windows 注册表、主流发行商目录及 PCL2 内置 Java），提供系统内存建议与 MC–Java 版本兼容性诊断；支持从 **Adoptium / 清华 TUNA 镜像**在线下载、安装、取消与卸载内置托管 Java。
 
 ### 5. 账号管理与游戏直接启动
-- **内置启动与实时控制台**：支持为版本配置独立或全局 Java、JVM 内存与启动参数，直接从 CraftShelf 启动游戏并跟踪运行进程，支持实时查看日志的**游戏控制台抽屉**与一键终止进程（主动停止不会被误判为崩溃；Windows 长命令行 `@argfile` 在 JVM 初始化后尽早安全擦除清理）。
+- **内置启动与实时控制台**：支持为版本配置独立或全局 Java、JVM 内存与启动参数，直接从 CraftShelf 启动游戏并跟踪运行进程，支持实时查看日志的**游戏控制台抽屉**与一键终止进程（主动停止不会被误判为崩溃；Windows 长命令行 `@argfile` 在进程退出或延迟兜底后经所属句柄尽力覆写并删除，启动时历史残留仅在 `symlink_metadata()` 校验为普通文件后安全移除）。
 - **离线账号与微软正版登录（可选编译启用）**：内置多离线账号管理与皮肤头像缓存（`mcskin://` 协议）；通过编译期配置可开启微软官方 OAuth Device Code 登录，刷新令牌与访问令牌均经 Windows DPAPI 加密存储。
 
 ### 6. 通用整合包双向导入导出与分享
@@ -300,7 +300,7 @@ pwsh -File scripts/bump-version.ps1 minor -Push
 - 前端类型检查与构建（`npm run build`）及条件前端测试（当 `package.json` 定义 `test` 脚本时自动执行 `npm test`）；
 - Rust 格式检查（`cargo fmt --check`，当前为非阻塞提醒）、Clippy 静态检查（`cargo clippy --locked --all-targets`）与单元测试（`cargo test --locked`）；
 - 编译 Windows NSIS 安装包与白名单纯净 Portable ZIP（启用 SignPath 时校验 Authenticode 签名且 `Status -eq 'Valid'`），生成中文分组 Release Notes、Ed25519 签名的 `update-manifest.json` 与 `SHA256SUMS.txt`；
-- 串行化发布：Tag 发布正式 GitHub Release，主分支提交按条件滚动更新 `ci-latest` 预发布版（并发组禁止中途取消，避免半更新资产）。
+- 按标签隔离并发组发布正式 GitHub Release；主分支提交按条件滚动更新 `ci-latest` 预发布版（先传二进制后更新清单，并通过非取消并发组降低中途损坏与错配窗口；GitHub Release API 本身非跨文件事务原子）。
 
 ---
 

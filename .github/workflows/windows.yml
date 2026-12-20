@@ -427,7 +427,7 @@ jobs:
     environment: release
 
     concurrency:
-      group: windows-publish-${{ github.repository }}
+      group: release-publish-${{ github.ref }}
       cancel-in-progress: false
 
     permissions:
@@ -506,7 +506,7 @@ jobs:
         working-directory: assets
         run: sha256sum --check SHA256SUMS.txt
 
-      - name: Publish or atomically update ci-latest pre-release
+      - name: Publish or update ci-latest pre-release (binaries before manifest)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -529,7 +529,7 @@ jobs:
             # 1. Upload new installer & portable archive FIRST so manifest never points to missing files
             gh release upload "$TAG" assets/*.exe assets/*.zip --clobber
 
-            # 2. Atomically replace signed update-manifest.json and SHA256SUMS.txt last
+            # 2. Replace signed update-manifest.json and SHA256SUMS.txt last (reduces torn-read window; GitHub Release API is not cross-file atomic)
             gh release upload "$TAG" assets/update-manifest.json assets/SHA256SUMS.txt --clobber
 
             # 3. Update release title & notes

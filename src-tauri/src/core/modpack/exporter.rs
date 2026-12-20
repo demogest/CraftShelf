@@ -1006,6 +1006,9 @@ mod tests {
 
     #[test]
     fn test_mrpack_export_env_mapping_avoids_hardcoded_required() {
+        use crate::core::modpack::remote::{
+            merge_modrinth_env_side, parse_valid_modrinth_env_side,
+        };
         // Client-only mod
         let client_only = build_mrpack_export_file(
             "sodium.jar",
@@ -1041,5 +1044,37 @@ mod tests {
         assert_eq!(normalize_modrinth_env_side(Some("REQUIRED")), "required");
         assert_eq!(normalize_modrinth_env_side(Some("Unsupported")), "unsupported");
         assert_eq!(normalize_modrinth_env_side(Some("optional")), "optional");
+
+        assert_eq!(parse_valid_modrinth_env_side(None), None);
+        assert_eq!(parse_valid_modrinth_env_side(Some("unknown")), None);
+        assert_eq!(
+            parse_valid_modrinth_env_side(Some("Required")).as_deref(),
+            Some("required")
+        );
+
+        // Field-by-field merge never overwrites a valid version-level side with "optional" when project field is missing/invalid
+        assert_eq!(merge_modrinth_env_side(Some("required"), None), "required");
+        assert_eq!(
+            merge_modrinth_env_side(Some("unsupported"), Some("unknown")),
+            "unsupported"
+        );
+        assert_eq!(merge_modrinth_env_side(Some("required"), Some("")), "required");
+        assert_eq!(
+            merge_modrinth_env_side(Some("optional"), Some("required")),
+            "required"
+        );
+        assert_eq!(
+            merge_modrinth_env_side(Some("required"), Some("unsupported")),
+            "unsupported"
+        );
+        assert_eq!(
+            merge_modrinth_env_side(None, Some("unsupported")),
+            "unsupported"
+        );
+        assert_eq!(merge_modrinth_env_side(None, None), "optional");
+        assert_eq!(
+            merge_modrinth_env_side(Some("invalid"), Some("bad")),
+            "optional"
+        );
     }
 }

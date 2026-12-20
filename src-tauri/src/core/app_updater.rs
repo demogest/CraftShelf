@@ -617,7 +617,7 @@ pub async fn test_mirror_connection(
         }
     };
     let effective_channel = match channel {
-        Some(ch) => validate_update_channel(ch).unwrap_or(UPDATE_CHANNEL_STABLE),
+        Some(ch) => validate_update_channel(ch)?,
         None => UPDATE_CHANNEL_STABLE,
     };
 
@@ -1902,5 +1902,15 @@ mod tests {
         );
         assert_eq!(fs::read(&bak_exe).unwrap(), b"OLD_V1");
         assert!(!new_exe.exists());
+    }
+
+    #[test]
+    fn test_mirror_connection_rejects_invalid_channel() {
+        let res = tauri::async_runtime::block_on(test_mirror_connection(
+            "official",
+            None,
+            Some("nightly"),
+        ));
+        assert!(matches!(res, Err(AppError::InvalidInput(_))));
     }
 }

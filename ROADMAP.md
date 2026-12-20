@@ -21,10 +21,10 @@
   - Forge / NeoForge 安装器下载源域名白名单校验、ZIP 结构与 `mainClass`/`libraries`/清单完整性校验，以及 `verified_cached` 可选严格哈希校验模式。
 - **启动器与整合包可靠性**：
   - `RunningGameRegistry` 记录用户主动停止意图，手动 `stop()` 退出不再误判为崩溃。
-  - Windows 长命令行 `@argfile` 在 JVM 初始化后尽早安全擦除清理，并在每次启动时兜底回收残留 argfile。
+  - Windows 长命令行 `@argfile` 在进程退出或延迟兜底后经所属句柄尽力覆写并删除；每次启动时仅对经 `symlink_metadata()` 校验为普通文件的过期残留执行 `remove_file` 回收（不对未知历史文件按路径重新打开覆写）。
   - 修正 `.mrpack` 在线导出硬编码 `client = "required", server = "required"` 的问题，按 Modrinth 项目 `client_side` / `server_side` 映射并默认回退 `"optional"`。
 - **CI、测试与文档**：
-  - `publish-ci` 串行化并发控制（`cancel-in-progress: false`），杜绝半更新资产；增强 SignPath 签名状态校验；预留前端 `npm test` 门禁。
+  - `publish` 按标签隔离并发组，`publish-ci` 串行化并发控制（`cancel-in-progress: false`）并先传二进制再更新清单，降低半更新与错配窗口（GitHub Release API 非跨文件事务原子）；增强 SignPath 签名状态校验；预留前端 `npm test` 门禁。
   - 刷新 `README.md` / `README_EN.md` 至 `v0.5.0` 真实能力并落地 `ROADMAP.md`。
 
 ### Phase 1 — `v0.6.0`：启动体验、诊断可观测性与质量基建

@@ -65,7 +65,7 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 - **Java Discovery & Managed Auto-Install**: Scans all local Java runtimes (`JAVA_HOME`, `PATH`, Windows Registry, vendor directories, and PCL2-bundled Java), recommends JVM memory settings, diagnoses MC–Java compatibility, and supports one-click download, cancellation, and removal of managed Java runtimes from **Adoptium / Tsinghua TUNA mirror**.
 
 ### 5. Account Management & Direct Game Launching
-- **Built-In Launcher & Live Console**: Configure global or per-version Java paths, JVM memory, and arguments; launch Minecraft directly from CraftShelf, track active game processes, inspect live stdout/stderr in the **Game Console Drawer**, and stop running instances cleanly (user-initiated stops are never misreported as crashes, and Windows `@argfile` launch files are securely wiped shortly after JVM startup).
+- **Built-In Launcher & Live Console**: Configure global or per-version Java paths, JVM memory, and arguments; launch Minecraft directly from CraftShelf, track active game processes, inspect live stdout/stderr in the **Game Console Drawer**, and stop running instances cleanly (user-initiated stops are never misreported as crashes, and Windows `@argfile` launch files are best-effort overwritten via the owned handle and removed on process exit or after a fallback delay, while stale leftover files are only unlinked after `symlink_metadata()` regular-file checks).
 - **Offline & Optional Microsoft Authentication**: Manage multiple offline profiles with avatar caching (`mcskin://` protocol), or enable official Microsoft OAuth Device Code sign-in via compile-time configuration (all refresh/access tokens are encrypted via Windows DPAPI).
 
 ### 6. Universal Bidirectional Modpack Import & Export
@@ -300,7 +300,7 @@ Pushing a `v*` tag or pushing to `master` / `main` triggers [`.github/workflows/
 - Frontend type-checking & production build (`npm run build`), plus conditional frontend tests (`npm test` when a `test` script exists in `package.json`);
 - Rust formatting check (`cargo fmt --check`, currently non-blocking), `cargo clippy --locked --all-targets`, and `cargo test --locked`;
 - NSIS installer and whitelist-only Portable ZIP packaging (verifying Authenticode signature and `Status -eq 'Valid'` when SignPath is enabled), release notes generation, Ed25519-signed `update-manifest.json`, and `SHA256SUMS.txt`;
-- Serialized publishing: tag pushes publish a GitHub Release, while qualifying branch pushes atomically update the `ci-latest` pre-release (protected by non-cancelling concurrency to avoid half-updated assets).
+- Tag-isolated publishing: tag pushes publish GitHub Releases with per-tag concurrency groups, while qualifying branch pushes update the `ci-latest` pre-release serially (uploading binaries before the manifest with non-cancelling concurrency to reduce partial-update windows; GitHub Release asset API calls are not cross-file atomic).
 
 ---
 
