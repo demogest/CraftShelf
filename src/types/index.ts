@@ -611,7 +611,7 @@ export interface AddonOpResult {
 export interface MarketSearchRequest {
   query: string;
   source: "all" | "modrinth" | "curseforge";
-  projectType: "mod" | "shader" | "resourcepack";
+  projectType: "mod" | "modpack" | "shader" | "resourcepack" | "datapack";
   mcVersion: string | null;
   loader: string | null;
   sortBy: "relevance" | "downloads" | "updated" | "follows";
@@ -635,6 +635,27 @@ export interface MarketProject {
   gameVersions: string[];
   projectType: string;
   pageUrl: string;
+}
+
+// The batch request has no save picker or modpack import step.
+export function canBatchInstall(projectType: string): boolean {
+  return projectType === "mod" || projectType === "shader" || projectType === "resourcepack";
+}
+
+export function matchesMarketFileMode(projectType: string, fileName: string): boolean {
+  if (projectType === "mod") return fileName.toLowerCase().endsWith(".jar");
+  if (projectType === "datapack") return fileName.toLowerCase().endsWith(".zip");
+  return true;
+}
+
+export function marketProjectModes(project: Pick<MarketProject, "source" | "projectType" | "loaders">) {
+  const { projectType, source, loaders } = project;
+  const checkLoaders = source === "modrinth" && (projectType === "mod" || projectType === "datapack");
+  return {
+    supportsModMode: projectType === "mod" ||
+      (checkLoaders && loaders.some((l) => ["fabric", "forge", "neoforge", "quilt"].includes(l))),
+    supportsDatapackMode: projectType === "datapack" || (checkLoaders && loaders.includes("datapack")),
+  };
 }
 
 export interface MarketSearchResult {
@@ -739,6 +760,17 @@ export interface WorldSaveInfo {
   folderName: string;
   path: string;
   hasLevelDat: boolean;
+}
+
+// undefined blocks installation. Only null should be sent for the global directory.
+export function datapackSaveTarget(
+  saves: Pick<WorldSaveInfo, "folderName">[] | null,
+  selection?: string | null,
+): string | null | undefined {
+  if (!saves) return undefined;
+  if (selection === null) return null;
+  if (selection !== undefined) return saves.some((s) => s.folderName === selection) ? selection : undefined;
+  return saves.length > 1 ? undefined : saves[0]?.folderName ?? null;
 }
 
 export interface DownloadMarketModpackRequest {

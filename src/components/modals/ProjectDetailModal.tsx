@@ -19,6 +19,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { DependencyPlan, MarketProject, MarketVersionFile, WorldSaveInfo } from "../../types";
+import { datapackSaveTarget, matchesMarketFileMode } from "../../types";
 import { formatBytes, formatCount, formatDateTime, getAvatarGradient } from "../../utils/format";
 import { buildInstallTargetOptions, type InstallTargetOption } from "../../utils/installTargets";
 import { Tooltip } from "../ui/Tooltip";
@@ -63,6 +64,7 @@ export function ProjectDetailModal({
   const isModpack = projectType === "modpack";
   const progress = useAppStore((s) => isModpack && s.progress?.task === "market-download" ? s.progress : null);
   const isDatapack = projectType === "datapack";
+  const filterModeFiles = isDatapack || !!supportsDatapackMode;
   const needsVersion = isDatapack || projectType === "shader" || projectType === "resourcepack";
   const [targetValue, setTargetValue] = useState(initialTarget.value);
   const targets = useMemo(() => {
@@ -76,26 +78,28 @@ export function ProjectDetailModal({
   const defaultLoader = allowTargetSwitch ? target.loader : initialLoader;
   const missingVersionDirForPack = needsVersion && !target.versionDir;
   const saveDir = isDatapack ? target.versionDir : null;
-  const [saves, setSaves] = useState<WorldSaveInfo[] | null>(null);
-  const [saveName, setSaveName] = useState("");
+  const [saveList, setSaveList] = useState<{ dir: string; target: string; worlds: WorldSaveInfo[] } | null>(null);
+  const [saveChoice, setSaveChoice] = useState<string | null>();
+  const saves = saveList?.dir === saveDir && saveList.target === target.value ? saveList.worlds : null;
+  const saveName = datapackSaveTarget(saves, saveChoice);
+  const missingSave = isDatapack && saveName === undefined;
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveRetry, setSaveRetry] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    setSaves(null);
-    setSaveName("");
+    setSaveList(null);
+    setSaveChoice(undefined);
     setSaveError(null);
     if (!saveDir) return;
     api.listVersionSaves(saveDir).then((worlds) => {
       if (cancelled) return;
-      setSaves(worlds);
-      setSaveName(worlds[0]?.folderName ?? "");
+      setSaveList({ dir: saveDir, target: target.value, worlds });
     }).catch((e) => {
       if (!cancelled) setSaveError(String(e));
     });
     return () => { cancelled = true; };
-  }, [saveDir, saveRetry]);
+  }, [saveDir, target.value, saveRetry]);
 
   const [versions, setVersions] = useState<MarketVersionFile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -139,7 +143,11 @@ export function ProjectDetailModal({
       .then((list) => {
         if (cancelled) return;
         const pin = pinnedVersion ?? list.find((v) => v.versionId === pinnedId);
-        setVersions(pin ? [pin, ...list.filter((v) => v.versionId !== pin.versionId)] : list);
+        // Keep an explicit link pin visible with a warning, even in the other mode.
+        const matching = filterModeFiles
+          ? list.filter((v) => matchesMarketFileMode(projectType, v.fileName))
+          : list;
+        setVersions(pin ? [pin, ...matching.filter((v) => v.versionId !== pin.versionId)] : matching);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -157,6 +165,7 @@ export function ProjectDetailModal({
     project.id,
     projectType,
     isDatapack,
+    filterModeFiles,
     pinnedVersion,
     pinnedId,
     showAllVersions,
@@ -169,9 +178,7 @@ export function ProjectDetailModal({
   const pinMissing = !!pinnedId && !versions.some((v) => v.versionId === pinnedId);
   const chosen = versions.find((v) => v.versionId === selectedVersionId) ??
     (pinMissing ? null : versions[0] ?? null);
-  const wrongFormat = !!chosen && (isDatapack
-    ? !chosen.fileName.toLowerCase().endsWith(".zip")
-    : projectType === "mod" && !!supportsDatapackMode && !chosen.fileName.toLowerCase().endsWith(".jar"));
+  const wrongFormat = !!chosen && filterModeFiles && !matchesMarketFileMode(projectType, chosen.fileName);
 
   const trimmedDefaultMc = defaultMcVersion.trim();
   const pinMismatch = chosen && chosen.versionId === pinnedId && !isModpack && (
@@ -296,7 +303,7 @@ export function ProjectDetailModal({
       pushToast("error", "该版本未提供直链，请点击「原站页面」在浏览器下载后拖入窗口");
       return;
     }
-    if (missingVersionDirForPack || wrongFormat || (isDatapack && !saves)) return;
+    if (missingVersionDirForPack || wrongFormat || missingSave) return;
     setInstalling(true);
     try {
       if (isModpack) {
@@ -323,7 +330,7 @@ export function ProjectDetailModal({
         targetKind: target.kind,
         targetPresetId: target.presetId,
         targetVersionDir: target.versionDir,
-        targetSaveName: isDatapack ? saveName || null : undefined,
+        targetSaveName: isDatapack ? saveName : undefined,
         targetModsDir: target.modsDir,
         autoSyncPreset: autoSync,
         installDependencies: projectType === "mod" && installDeps,
@@ -500,14 +507,16 @@ export function ProjectDetailModal({
                 <div className="w-full space-y-1.5">
                   <label className="flex items-center gap-2">
                     <span className="shrink-0">目标存档</span>
-                    <select className="input input-sm min-w-0 truncate" value={saveName} disabled={!saves}
-                      onChange={(e) => setSaveName(e.target.value)}>
+                    <select className="input input-sm min-w-0 truncate"
+                      value={saveName === undefined ? "" : saveName ?? "/"} disabled={!saves}
+                      onChange={(e) => setSaveChoice(e.target.value === "/" ? null : e.target.value)}>
                       {!saves ? <option value="">{saveError ? "无法读取存档" : "正在读取存档…"}</option> : (
                         <>
+                          {saves.length > 1 && <option disabled value="">请选择存档或全局目录</option>}
                           {saves.map(({ folderName }) => (
                             <option key={folderName} value={folderName}>saves/{folderName}/datapacks/</option>
                           ))}
-                          <option value="">全局数据包目录 (datapacks/)</option>
+                          <option value="/">全局数据包目录 (datapacks/)</option>
                         </>
                       )}
                     </select>
@@ -520,7 +529,12 @@ export function ProjectDetailModal({
                       </button>
                     </div>
                   )}
-                  {saves && !saveName && (
+                  {saves?.length === 1 && saveName && (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      已默认选择此版本唯一的存档「{saveName}」。
+                    </p>
+                  )}
+                  {saveName === null && saves && (
                     <p className="text-[11px] text-[var(--text-muted)]">
                       {!saves.length && "此版本尚无存档。"}全局目录中的数据包需要全局加载模组，或手动移入存档后才会生效。
                     </p>
@@ -967,7 +981,7 @@ export function ProjectDetailModal({
                 <button
                   type="button"
                   disabled={loading || installing || !chosen || missingVersionDirForPack || resolvingDeps ||
-                    wrongFormat || (isDatapack && !saves) || (!isModpack && Boolean(migrationPendingRestart))}
+                    wrongFormat || missingSave || (!isModpack && Boolean(migrationPendingRestart))}
                   onClick={() => void handleInstall()}
                   className="btn btn-primary"
                 >

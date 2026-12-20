@@ -14,6 +14,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { MarketProject, MarketVersionFile } from "../../types";
+import { canBatchInstall, marketProjectModes, matchesMarketFileMode } from "../../types";
 import { formatBytes } from "../../utils/format";
 import type { InstallTargetOption } from "../DiscoverView";
 import { Tooltip } from "../ui/Tooltip";
@@ -114,14 +115,18 @@ export function BatchInstallModal({
         const current = pending[cursor++];
         const { key, project } = current;
         const isPack = project.projectType === "shader" || project.projectType === "resourcepack";
-        if (isPack && !target.versionDir) {
+        if (!canBatchInstall(project.projectType) || (isPack && !target.versionDir)) {
           setRows((prev) =>
             prev.map((r) =>
               r.key === key
                 ? {
                     ...r,
                     phase: "unavailable",
-                    error: "安装光影/材质需将安装目标切换为具体游戏版本",
+                    error: project.projectType === "modpack"
+                      ? "请在详情页下载并导入整合包"
+                      : project.projectType === "datapack"
+                        ? "请在详情页选择目标存档或全局目录"
+                        : "安装光影/材质需将安装目标切换为具体游戏版本",
                   }
                 : r,
             ),
@@ -139,7 +144,10 @@ export function BatchInstallModal({
           });
           if (runNonceRef.current !== nonce) return;
 
-          const downloadable = list.filter((v) => Boolean(v.downloadUrl));
+          const { supportsDatapackMode } = marketProjectModes(project);
+          const downloadable = list.filter(
+            (v) => v.downloadUrl && (!supportsDatapackMode || matchesMarketFileMode(project.projectType, v.fileName)),
+          );
           const preferred =
             downloadable.find((v) => v.releaseType === "release") ?? downloadable[0] ?? null;
 
@@ -154,7 +162,7 @@ export function BatchInstallModal({
                   selectedVersionId: null,
                   error:
                     list.length > 0
-                      ? "该资源未提供直链下载"
+                      ? "没有可直接下载的匹配文件"
                       : "未找到匹配当前 MC 版本/加载器的文件",
                 };
               }
@@ -205,6 +213,7 @@ export function BatchInstallModal({
   const installableRows = useMemo(
     () =>
       readyRows.filter((r) => {
+        if (!canBatchInstall(r.project.projectType)) return false;
         const chosen =
           r.versions.find((v) => v.versionId === r.selectedVersionId) ?? r.versions[0] ?? null;
         return Boolean(chosen?.downloadUrl);
