@@ -1,6 +1,6 @@
 [package]
 name = "craftshelf"
-version = "1.0.1"
+version = "1.0.2"
 description = "CraftShelf - High-performance local Minecraft Mod Manager"
 authors = ["CraftShelf"]
 license = "MIT"
@@ -34,7 +34,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = "0.3"
 percent-encoding = "2"
 base64 = "0.23"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false }
 semver = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
