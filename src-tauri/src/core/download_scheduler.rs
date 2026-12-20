@@ -269,6 +269,7 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
     matches!(
         lower.as_str(),
         "sig" | "sid" | "sas" | "code" | "auth" | "key" | "token" | "pass" | "pwd"
+            | "sign" | "jwt" | "hmac"
     ) || [
         "token",
         "secret",
@@ -276,8 +277,10 @@ fn is_sensitive_query_key(raw_key: &str) -> bool {
         "apikey",
         "api_key",
         "api-key",
+        "accesskey",
         "access_key",
         "access-key",
+        "authkey",
         "password",
         "passwd",
         "credential",
@@ -358,6 +361,13 @@ pub fn redact_url(raw: &str) -> String {
             .unwrap_or(fallback.len());
         let redacted_query = redact_query_string(&fallback[rest_start..frag_pos]);
         fallback.replace_range(rest_start..frag_pos, &redacted_query);
+    }
+    if let Some(f_pos) = fallback.find('#') {
+        let frag_start = f_pos + 1;
+        if fallback[frag_start..].contains('=') {
+            let redacted_frag = redact_query_string(&fallback[frag_start..]);
+            fallback.replace_range(frag_start.., &redacted_frag);
+        }
     }
     fallback
 }
@@ -613,7 +623,13 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> DownloadError {
     if lower.contains("proxy") || lower.contains("tunnel") {
         return DownloadError::proxy_error(msg);
     }
-    if lower.contains("拒绝从") || lower.contains("拒绝不安全") || lower.contains("不允许包含凭据")
+    if err.is_redirect()
+        || lower.contains("拒绝从")
+        || lower.contains("拒绝不安全")
+        || lower.contains("不允许包含凭据")
+        || lower.contains("重定向次数过多")
+        || lower.contains("不支持的下载协议")
+        || lower.contains("下载地址缺少有效主机名")
     {
         return DownloadError::from_http_status(400, msg);
     }
@@ -866,7 +882,8 @@ struct RateLimiterState {
 /// Thread-safe fractional token-bucket rate limiter shared across concurrent downloads.
 pub struct RateLimiter {
     state: Mutex<RateLimiterState>,
-    epoch: AtomicU64,
+    policy_epoch: AtomicU64,
+    refund_epoch: AtomicU64,
 }
 
 impl RateLimiter {
@@ -880,7 +897,8 @@ impl RateLimiter {
                 tokens: capacity,
                 last_refill: Instant::now(),
             }),
-            epoch: AtomicU64::new(0),
+            policy_epoch: AtomicU64::new(0),
+            refund_epoch: AtomicU64::new(0),
         }
     }
 
@@ -908,7 +926,7 @@ impl RateLimiter {
             0.0
         };
         state.last_refill = Instant::now();
-        self.epoch.fetch_add(1, Ordering::Release);
+        self.policy_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Returns the active limit in bytes/sec (`None` if unlimited).
@@ -971,7 +989,7 @@ impl RateLimiter {
             state.tokens = (state.tokens + bytes).min(state.capacity);
         }
         // Wake other waiters so they recalculate their shorter wait promptly.
-        self.epoch.fetch_add(1, Ordering::Release);
+        self.refund_epoch.fetch_add(1, Ordering::Release);
     }
 
     fn current_debt_wait(&self) -> Duration {
@@ -1007,7 +1025,8 @@ impl RateLimiter {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DownloadError::cancelled("下载已取消"));
         }
-        let mut observed_epoch = self.epoch.load(Ordering::Acquire);
+        let mut observed_policy_epoch = self.policy_epoch.load(Ordering::Acquire);
+        let mut observed_refund_epoch = self.refund_epoch.load(Ordering::Acquire);
         let (wait, reserved) = self.reserve_internal(bytes, Instant::now());
         if wait.is_zero() {
             return Ok(());
@@ -1023,15 +1042,27 @@ impl RateLimiter {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(DownloadError::cancelled("下载已取消"));
             }
-            let current_epoch = self.epoch.load(Ordering::Acquire);
-            if current_epoch != observed_epoch {
-                observed_epoch = current_epoch;
+            let current_policy_epoch = self.policy_epoch.load(Ordering::Acquire);
+            let current_refund_epoch = self.refund_epoch.load(Ordering::Acquire);
+            if current_policy_epoch != observed_policy_epoch {
+                observed_policy_epoch = current_policy_epoch;
+                observed_refund_epoch = current_refund_epoch;
                 let updated_wait = self.current_debt_wait();
                 if updated_wait.is_zero() {
                     refund_guard.active = false;
                     return Ok(());
                 }
                 deadline = Instant::now() + updated_wait;
+            } else if current_refund_epoch != observed_refund_epoch {
+                // A sibling cancellation refund may shorten this waiter's deadline,
+                // but must never push it behind newer waiters' debt.
+                observed_refund_epoch = current_refund_epoch;
+                let updated_wait = self.current_debt_wait();
+                if updated_wait.is_zero() {
+                    refund_guard.active = false;
+                    return Ok(());
+                }
+                deadline = deadline.min(Instant::now() + updated_wait);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1501,9 +1532,10 @@ impl DownloadScheduler {
             return Err(err);
         }
 
+        let _permit = self.acquire_permit().await;
+        // Read policy after acquiring a slot so queued tasks pick up live updates.
         let policy = self.policy();
         let max_attempts = policy.max_retries.saturating_add(1);
-        let _permit = self.acquire_permit().await;
 
         let mut last_err = DownloadError::network_timeout("未知下载错误");
         for attempt in 0..max_attempts {
@@ -1634,6 +1666,7 @@ fn read_part_meta(meta_path: &Path) -> Option<PartMeta> {
 
 fn write_part_meta(meta_path: &Path, meta: &PartMeta) {
     let Ok(bytes) = serde_json::to_vec(meta) else {
+        let _ = fs::remove_file(meta_path);
         return;
     };
     let tmp_name = format!(
@@ -1642,13 +1675,29 @@ fn write_part_meta(meta_path: &Path, meta: &PartMeta) {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = meta_path.with_file_name(tmp_name);
-    if fs::write(&tmp_path, bytes).is_ok() {
+    let write_res = File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(&bytes)?;
+        f.sync_data()
+    });
+    if write_res.is_ok() {
         if fs::rename(&tmp_path, meta_path).is_err() {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(meta_path);
         }
     } else {
         let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(meta_path);
     }
+}
+
+fn has_non_identity_content_encoding(headers: &reqwest::header::HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        let Ok(raw) = value.to_str() else {
+            return true;
+        };
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+    })
 }
 
 /// Returns `Some(etag)` only for strong ETags; weak ETags (`W/...`) are ignored per RFC 9110 §13.1.5.
@@ -1738,12 +1787,15 @@ fn finalize_part_file(part_path: &Path, meta_path: &Path, dest_path: &Path) -> R
                         let _ = fs::remove_file(meta_path);
                         Ok(())
                     }
-                    Err(e) => {
-                        let _ = fs::rename(&backup_path, dest_path);
-                        Err(DownloadError::disk_io(format!(
+                    Err(e) => match fs::rename(&backup_path, dest_path) {
+                        Ok(()) => Err(DownloadError::disk_io(format!(
                             "提交下载文件失败（已回滚旧目标文件）: {e}"
-                        )))
-                    }
+                        ))),
+                        Err(rollback_err) => Err(DownloadError::disk_io(format!(
+                            "提交下载文件失败且回滚失败（备份保留于 {}）: {e}; rollback: {rollback_err}",
+                            backup_path.display()
+                        ))),
+                    },
                 }
             } else {
                 Err(DownloadError::disk_io(format!("提交下载文件失败: {rename_err}")))
@@ -1875,20 +1927,18 @@ pub async fn download_with_resume_with_options(
             return Err(DownloadError::cancelled("下载已取消"));
         }
         let status = resp.status();
-        let has_content_encoding = resp
-            .headers()
-            .get(CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                let trimmed = v.trim();
-                !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
-            });
-        // Ignore weak ETags (W/...) for range validation and metadata persistence.
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_strong_etag);
+        let has_content_encoding = has_non_identity_content_encoding(resp.headers());
+        // Ignore weak ETags (W/...) for range validation and metadata persistence,
+        // while tracking raw presence to catch strong->weak downgrades on 206.
+        let raw_etag_count = resp.headers().get_all(ETAG).iter().count();
+        let etag = if raw_etag_count == 1 {
+            resp.headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_strong_etag)
+        } else {
+            None
+        };
         let last_modified = resp
             .headers()
             .get(LAST_MODIFIED)
@@ -1910,6 +1960,9 @@ pub async fn download_with_resume_with_options(
                         if total == expected_size && expected_hash.matches(&sha256_hex, &sha512_hex)
                         {
                             finalize_part_file(&part_path, &meta_path, &request.dest_path)?;
+                            if let Some(cb) = on_progress {
+                                cb(total, Some(total));
+                            }
                             return Ok(DownloadOutcome {
                                 dest_path: request.dest_path.clone(),
                                 bytes_written: total,
@@ -1959,14 +2012,21 @@ pub async fn download_with_resume_with_options(
         let mut expected_range_total: Option<u64> = None;
 
         let mut file = if status == StatusCode::PARTIAL_CONTENT {
-            let content_range = resp
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    cleanup_partial_files(&part_path, &meta_path);
-                    DownloadError::hash_mismatch("服务器返回 206 但缺少 Content-Range 响应头")
-                })?;
+            let mut cr_iter = resp.headers().get_all(CONTENT_RANGE).iter();
+            let first_cr = cr_iter.next().ok_or_else(|| {
+                cleanup_partial_files(&part_path, &meta_path);
+                DownloadError::hash_mismatch("服务器返回 206 但缺少 Content-Range 响应头")
+            })?;
+            if cr_iter.next().is_some() {
+                cleanup_partial_files(&part_path, &meta_path);
+                return Err(DownloadError::hash_mismatch(
+                    "服务器返回 206 且包含多个 Content-Range 响应头",
+                ));
+            }
+            let content_range = first_cr.to_str().map_err(|_| {
+                cleanup_partial_files(&part_path, &meta_path);
+                DownloadError::hash_mismatch("服务器返回无效的非 UTF-8 Content-Range 响应头")
+            })?;
             let (start, end, range_total) = parse_content_range(content_range).ok_or_else(|| {
                 cleanup_partial_files(&part_path, &meta_path);
                 DownloadError::hash_mismatch(format!(
@@ -2019,12 +2079,20 @@ pub async fn download_with_resume_with_options(
                     )));
                 }
             }
-            if let (Some(old_etag), Some(new_etag)) = (&saved_etag, &etag) {
-                if old_etag != new_etag {
+            if let Some(old_etag) = saved_etag.as_deref() {
+                if raw_etag_count > 1 || (raw_etag_count == 1 && etag.is_none()) {
                     cleanup_partial_files(&part_path, &meta_path);
                     return Err(DownloadError::hash_mismatch(
-                        "206 响应 ETag 与断点记录不一致，拒绝拼接",
+                        "206 响应 ETag 降级为弱 ETag 或存在冲突头，拒绝拼接",
                     ));
+                }
+                if let Some(new_etag) = etag.as_deref() {
+                    if old_etag != new_etag {
+                        cleanup_partial_files(&part_path, &meta_path);
+                        return Err(DownloadError::hash_mismatch(
+                            "206 响应 ETag 与断点记录不一致，拒绝拼接",
+                        ));
+                    }
                 }
             }
             if total_bytes_expected.is_none() {
@@ -2049,6 +2117,8 @@ pub async fn download_with_resume_with_options(
             if sent_range {
                 fell_back_to_full = true;
             }
+            // Drop any stale metadata before truncating `.part` for a fresh full download.
+            let _ = fs::remove_file(&meta_path);
             if total_bytes_expected.is_none() {
                 total_bytes_expected = resp.content_length();
             }
@@ -2109,7 +2179,16 @@ pub async fn download_with_resume_with_options(
                 return Err(DownloadError::cancelled("下载已取消"));
             }
 
-            let chunk = chunk_res.map_err(|e| classify_reqwest_error(&e))?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    if !enable_resume {
+                        cleanup_partial_files(&part_path, &meta_path);
+                    }
+                    return Err(classify_reqwest_error(&e));
+                }
+            };
             if let Some(limiter) = rate_limiter {
                 if let Err(err) = limiter.acquire(chunk.len(), Some(cancel)).await {
                     let _ = file.flush();
@@ -3593,6 +3672,8 @@ mod tests {
         .unwrap_err();
         h.join().expect("server");
         assert!(!err.message.contains("leak123"), "secret leaked: {}", err.message);
+        assert_eq!(err.kind, DownloadErrorKind::Http4xx);
+        assert!(!err.retryable);
 
         // Redaction in FailedDownloadRecord while retry still uses original URL.
         let secret_payload = b"signed-url-ok".to_vec();
@@ -3716,6 +3797,409 @@ mod tests {
         assert_eq!(
             policy.effective_speed_limit_bps(),
             sched.rate_limiter().limit_bps()
+        );
+    }
+
+    #[test]
+    fn duplicate_encoding_range_headers_weak_etag_downgrade_and_star_total() {
+        let dir = tempdir().expect("tempdir");
+        let client = DownloadPolicy {
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        }
+        .build_client_with_options("CraftShelf-Test", true)
+        .expect("client");
+        let cancel = AtomicBool::new(false);
+
+        // Case 1: duplicate Content-Encoding headers (identity + gzip) must be rejected.
+        let (url_dup_ce, _r1, h1) = spawn_http_server(1, |_idx, _headers| {
+            (
+                200,
+                "OK",
+                vec![
+                    ("Content-Encoding", "identity".to_owned()),
+                    ("Content-Encoding", "gzip".to_owned()),
+                ],
+                b"0123456789".to_vec(),
+            )
+        });
+        let dest1 = dir.path().join("dup-ce.jar");
+        let req1 = DownloadRequest {
+            id: "dup-ce".to_owned(),
+            url: url_dup_ce,
+            dest_path: dest1.clone(),
+            expected_size: Some(10),
+            expected_hash: None,
+            label: "重复CE".to_owned(),
+        };
+        let err1 = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client, &req1, true, None, &cancel, None, true,
+        ))
+        .unwrap_err();
+        h1.join().expect("h1");
+        assert_eq!(err1.kind, DownloadErrorKind::HashMismatch);
+        assert!(!dest1.exists());
+
+        // Case 2: duplicate Content-Range headers on 206 must be rejected.
+        let (url_dup_cr, _r2, h2) = spawn_http_server(1, |_idx, _headers| {
+            (
+                206,
+                "Partial Content",
+                vec![
+                    ("Content-Range", "bytes 5-9/10".to_owned()),
+                    ("Content-Range", "bytes 0-4/10".to_owned()),
+                ],
+                b"56789".to_vec(),
+            )
+        });
+        let dest2 = dir.path().join("dup-cr.jar");
+        fs::write(part_path_for(&dest2), b"01234").expect("seed part");
+        write_part_meta(
+            &meta_path_for(&dest2),
+            &PartMeta {
+                url: url_dup_cr.clone(),
+                etag: None,
+                last_modified: None,
+                total_size: Some(10),
+            },
+        );
+        let req2 = DownloadRequest {
+            id: "dup-cr".to_owned(),
+            url: url_dup_cr,
+            dest_path: dest2.clone(),
+            expected_size: Some(10),
+            expected_hash: None,
+            label: "重复CR".to_owned(),
+        };
+        let err2 = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client, &req2, true, None, &cancel, None, true,
+        ))
+        .unwrap_err();
+        h2.join().expect("h2");
+        assert_eq!(err2.kind, DownloadErrorKind::HashMismatch);
+        assert!(!part_path_for(&dest2).exists());
+
+        // Case 3: strong saved ETag downgraded to weak ETag on 206 must be rejected.
+        let (url_down, _r3, h3) = spawn_http_server(1, |_idx, _headers| {
+            (
+                206,
+                "Partial Content",
+                vec![
+                    ("Content-Range", "bytes 5-9/10".to_owned()),
+                    ("ETag", "W/\"v1\"".to_owned()),
+                ],
+                b"56789".to_vec(),
+            )
+        });
+        let dest3 = dir.path().join("etag-downgrade.jar");
+        fs::write(part_path_for(&dest3), b"01234").expect("seed part");
+        write_part_meta(
+            &meta_path_for(&dest3),
+            &PartMeta {
+                url: url_down.clone(),
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+                total_size: Some(10),
+            },
+        );
+        let req3 = DownloadRequest {
+            id: "etag-downgrade".to_owned(),
+            url: url_down,
+            dest_path: dest3.clone(),
+            expected_size: Some(10),
+            expected_hash: None,
+            label: "ETag降级".to_owned(),
+        };
+        let err3 = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client, &req3, true, None, &cancel, None, true,
+        ))
+        .unwrap_err();
+        h3.join().expect("h3");
+        assert_eq!(err3.kind, DownloadErrorKind::HashMismatch);
+        assert!(!part_path_for(&dest3).exists());
+
+        // Case 4: `Content-Range: bytes 5-9/*` without expected_size is rejected,
+        // while matching expected_size succeeds.
+        let (url_star, _r4, h4) = spawn_http_server(2, |_idx, _headers| {
+            (
+                206,
+                "Partial Content",
+                vec![("Content-Range", "bytes 5-9/*".to_owned())],
+                b"56789".to_vec(),
+            )
+        });
+        let dest4a = dir.path().join("star-no-exp.jar");
+        fs::write(part_path_for(&dest4a), b"01234").expect("seed");
+        write_part_meta(
+            &meta_path_for(&dest4a),
+            &PartMeta {
+                url: url_star.clone(),
+                etag: None,
+                last_modified: None,
+                total_size: None,
+            },
+        );
+        let err4a = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client,
+            &DownloadRequest {
+                id: "star-no-exp".to_owned(),
+                url: url_star.clone(),
+                dest_path: dest4a.clone(),
+                expected_size: None,
+                expected_hash: None,
+                label: "星号无预期大小".to_owned(),
+            },
+            true,
+            None,
+            &cancel,
+            None,
+            true,
+        ))
+        .unwrap_err();
+        assert_eq!(err4a.kind, DownloadErrorKind::HashMismatch);
+        assert!(!part_path_for(&dest4a).exists());
+
+        let dest4b = dir.path().join("star-with-exp.jar");
+        fs::write(part_path_for(&dest4b), b"01234").expect("seed");
+        write_part_meta(
+            &meta_path_for(&dest4b),
+            &PartMeta {
+                url: url_star.clone(),
+                etag: None,
+                last_modified: None,
+                total_size: Some(10),
+            },
+        );
+        let out4b = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client,
+            &DownloadRequest {
+                id: "star-with-exp".to_owned(),
+                url: url_star,
+                dest_path: dest4b.clone(),
+                expected_size: Some(10),
+                expected_hash: Some(ExpectedHash::Sha256(sha256_hex(b"0123456789"))),
+                label: "星号有预期大小".to_owned(),
+            },
+            true,
+            None,
+            &cancel,
+            None,
+            true,
+        ))
+        .expect("star range with expected_size");
+        h4.join().expect("h4");
+        assert_eq!(out4b.bytes_written, 10);
+        assert_eq!(fs::read(&dest4b).expect("read"), b"0123456789");
+    }
+
+    #[test]
+    fn rate_limiter_refunds_on_drop_and_avoids_sibling_debt_inflation() {
+        // Case 1: dropping an in-flight `acquire` future refunds reserved bytes immediately.
+        let limiter = RateLimiter::new(Some(10)); // 10 KiB/s, burst 16 KiB
+        let _ = limiter.reserve(16 * 1024); // drain burst
+        tauri::async_runtime::block_on(async {
+            let mut fut = Box::pin(limiter.acquire(32 * 1024, None));
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+            // Without refund on drop, 1 KiB would wait ~3.3s.
+            let start = Instant::now();
+            limiter.acquire(1024, None).await.expect("after drop");
+            assert!(
+                start.elapsed() < Duration::from_millis(600),
+                "expected drop refund to avoid stall, took {:?}",
+                start.elapsed()
+            );
+        });
+
+        // Case 2: a sibling refund must not lengthen an earlier waiter's deadline.
+        let fair = Arc::new(RateLimiter::new(Some(10))); // 10 KiB/s, burst 16 KiB
+        let _ = fair.reserve(16 * 1024);
+        let fair_a = Arc::clone(&fair);
+        let fair_c = Arc::clone(&fair);
+        let wait_a = tauri::async_runtime::block_on(async {
+            // Task A wants 3 KiB (~300ms wait).
+            let a = tauri::async_runtime::spawn(async move {
+                let start = Instant::now();
+                fair_a.acquire(3 * 1024, None).await.expect("a");
+                start.elapsed()
+            });
+            sleep_async(Duration::from_millis(30)).await;
+            // Task B grabs 80 KiB debt (~8s).
+            let _ = fair.reserve(80 * 1024);
+            // Task C cancels and refunds 1 KiB, bumping refund_epoch.
+            fair_c.refund(1024.0);
+            a.await.expect("join a")
+        });
+        assert!(
+            wait_a < Duration::from_millis(1200),
+            "sibling refund inflated task A wait to {wait_a:?}"
+        );
+    }
+
+    #[test]
+    fn redact_url_handles_malformed_fragments_and_cloud_keys_and_non_resume_cleanup() {
+        let malformed = "https://alice:pw999@cdn.example.com/[bad?OSSAccessKeyId=AK123&sign=SIG456&v=1#access_token=TOK789";
+        let redacted = redact_url(malformed);
+        for secret in ["alice", "pw999", "AK123", "SIG456", "TOK789"] {
+            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+        }
+        assert!(redacted.contains("v=1"));
+
+        // Redirect loop error is non-retryable Http4xx.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loop");
+        let addr = listener.local_addr().expect("addr");
+        let loop_url = format!("http://{addr}/loop");
+        let loop_url_srv = loop_url.clone();
+        let stop_loop = Arc::new(AtomicBool::new(false));
+        let stop_loop_srv = Arc::clone(&stop_loop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let loop_thread = thread::spawn(move || {
+            for _ in 0..=MAX_REDIRECTS {
+                loop {
+                    if stop_loop_srv.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0u8; 512];
+                            let _ = stream.read(&mut buf);
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {loop_url_srv}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+        });
+        let client = DownloadPolicy {
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        }
+        .build_client_with_options("CraftShelf-Test", true)
+        .expect("client");
+        let dir = tempdir().expect("tempdir");
+        let err = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client,
+            &DownloadRequest {
+                id: "redir-loop".to_owned(),
+                url: loop_url,
+                dest_path: dir.path().join("loop.jar"),
+                expected_size: None,
+                expected_hash: None,
+                label: "重定向循环".to_owned(),
+            },
+            true,
+            None,
+            &AtomicBool::new(false),
+            None,
+            true,
+        ))
+        .unwrap_err();
+        stop_loop.store(true, Ordering::Relaxed);
+        loop_thread.join().expect("loop thread");
+        assert_eq!(err.kind, DownloadErrorKind::Http4xx);
+        assert!(!err.retryable);
+
+        // When enable_resume=false, mid-stream truncation cleans up `.part`.
+        let trunc_listener = TcpListener::bind("127.0.0.1:0").expect("bind trunc");
+        let trunc_addr = trunc_listener.local_addr().expect("addr");
+        let trunc_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = trunc_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let trunc_dest = dir.path().join("trunc-no-resume.jar");
+        let trunc_err = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client,
+            &DownloadRequest {
+                id: "trunc".to_owned(),
+                url: format!("http://{trunc_addr}/trunc.jar"),
+                dest_path: trunc_dest.clone(),
+                expected_size: Some(100),
+                expected_hash: None,
+                label: "截断清理".to_owned(),
+            },
+            false,
+            None,
+            &AtomicBool::new(false),
+            None,
+            true,
+        ))
+        .unwrap_err();
+        trunc_thread.join().expect("trunc thread");
+        assert_eq!(trunc_err.kind, DownloadErrorKind::NetworkTimeout);
+        assert!(!part_path_for(&trunc_dest).exists());
+        assert!(!meta_path_for(&trunc_dest).exists());
+    }
+
+    #[test]
+    fn download_416_verified_commit_reports_progress() {
+        let payload = b"already-complete-416".to_vec();
+        let (url, _rec, h) = spawn_http_server(1, |_idx, _headers| {
+            (416, "Range Not Satisfiable", vec![], Vec::new())
+        });
+        let dir = tempdir().expect("tempdir");
+        let dest = dir.path().join("complete-416.jar");
+        fs::write(part_path_for(&dest), &payload).expect("seed");
+        write_part_meta(
+            &meta_path_for(&dest),
+            &PartMeta {
+                url: url.clone(),
+                etag: None,
+                last_modified: None,
+                total_size: Some(payload.len() as u64),
+            },
+        );
+        let client = DownloadPolicy {
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        }
+        .build_client_with_options("CraftShelf-Test", true)
+        .expect("client");
+        let reported = Arc::new(Mutex::new(Vec::<(u64, Option<u64>)>::new()));
+        let reported_cb = Arc::clone(&reported);
+        let cb = move |done: u64, total: Option<u64>| {
+            reported_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((done, total));
+        };
+        let out = tauri::async_runtime::block_on(download_with_resume_with_options(
+            &client,
+            &DownloadRequest {
+                id: "416-progress".to_owned(),
+                url,
+                dest_path: dest.clone(),
+                expected_size: Some(payload.len() as u64),
+                expected_hash: Some(ExpectedHash::Sha256(sha256_hex(&payload))),
+                label: "416进度".to_owned(),
+            },
+            true,
+            None,
+            &AtomicBool::new(false),
+            Some(&cb),
+            true,
+        ))
+        .expect("416 commit");
+        h.join().expect("h");
+        assert_eq!(out.bytes_written, payload.len() as u64);
+        assert_eq!(
+            *reported.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(payload.len() as u64, Some(payload.len() as u64))]
         );
     }
 }

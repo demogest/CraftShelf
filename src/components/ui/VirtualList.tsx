@@ -94,8 +94,10 @@ function getCanvasContentOffsetBottom(
   const scrollStyle = window.getComputedStyle(scrollEl);
   const canvasStyle = window.getComputedStyle(canvasEl);
   const padBottom = Number.parseFloat(scrollStyle.paddingBottom) || 0;
+  const canvasPadTop = Number.parseFloat(canvasStyle.paddingTop) || 0;
+  const canvasPadBottom = Number.parseFloat(canvasStyle.paddingBottom) || 0;
   const canvasBorderBottom = Number.parseFloat(canvasStyle.borderBottomWidth) || 0;
-  return Math.max(0, padBottom + canvasBorderBottom);
+  return Math.max(0, padBottom + canvasPadTop + canvasPadBottom + canvasBorderBottom);
 }
 
 function VirtualListInner<T>(
