@@ -352,6 +352,74 @@ pub fn is_remote_version_newer(current: &str, remote: &str) -> AppResult<bool> {
     Ok(rem > cur)
 }
 
+/// Normalize a Git commit SHA (7..=40 lowercase ASCII hex chars).
+pub fn normalize_commit_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || trimmed.len() > 40 {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Extract a CI commit SHA from a version string such as `0.5.1-ci.38.g7818988`.
+pub fn extract_commit_sha_from_version(raw_version: &str) -> Option<String> {
+    let parsed = parse_semver_version(raw_version).ok()?;
+    let mut parts = parsed.pre.as_str().split('.');
+    if !parts.next().is_some_and(|p| p.eq_ignore_ascii_case("ci")) {
+        return None;
+    }
+    for part in parts {
+        if let Some(rest) = part.strip_prefix(['g', 'G']) {
+            if let Some(sha) = normalize_commit_sha(rest) {
+                return Some(sha);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the effective normalized commit SHA from explicit metadata or CI SemVer prerelease suffix.
+pub fn effective_commit_sha(explicit_commit: Option<&str>, version: &str) -> Option<String> {
+    explicit_commit
+        .and_then(normalize_commit_sha)
+        .or_else(|| extract_commit_sha_from_version(version))
+}
+
+/// Return true if two valid commit SHAs refer to the same Git commit (supporting short/full SHA prefix match).
+pub fn commits_match(a: &str, b: &str) -> bool {
+    let (Some(na), Some(nb)) = (normalize_commit_sha(a), normalize_commit_sha(b)) else {
+        return false;
+    };
+    na.starts_with(&nb) || nb.starts_with(&na)
+}
+
+/// Determine whether a remote build is genuinely newer than the currently running build.
+///
+/// Validates both versions as SemVer 2.0.0, and suppresses spurious updates when both builds
+/// resolve to the exact same Git commit SHA (e.g. stable `0.5.0` vs CI `0.5.1-ci.38.g7818988` at `7818988`).
+pub fn is_remote_build_newer(
+    current_version: &str,
+    current_commit: Option<&str>,
+    remote_version: &str,
+    remote_commit: Option<&str>,
+) -> AppResult<bool> {
+    if !is_remote_version_newer(current_version, remote_version)? {
+        return Ok(false);
+    }
+    if let (Some(cur_sha), Some(rem_sha)) = (
+        effective_commit_sha(current_commit, current_version),
+        effective_commit_sha(remote_commit, remote_version),
+    ) {
+        if commits_match(&cur_sha, &rem_sha) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +440,72 @@ mod tests {
         assert!(!is_remote_version_newer("0.3.0", "0.2.9").unwrap());
         assert!(is_remote_version_newer("0.1.0", "invalid-ver").is_err());
         assert!(is_remote_version_newer("bad", "0.2.0").is_err());
+    }
+
+    #[test]
+    fn test_commit_aware_build_comparison() {
+        assert_eq!(
+            extract_commit_sha_from_version("0.5.1-ci.38.g7818988").as_deref(),
+            Some("7818988")
+        );
+        assert_eq!(extract_commit_sha_from_version("0.5.0"), None);
+        assert!(commits_match(
+            "7818988",
+            "781898893407e2042bc70290e3bc3eaeeff693fd"
+        ));
+        assert!(!commits_match("7818988", "da550b2"));
+        assert!(!commits_match("78189", "7818988")); // too short
+
+        // Same commit across stable and CI build -> NOT newer
+        assert!(
+            !is_remote_build_newer(
+                "0.5.0",
+                Some("7818988"),
+                "0.5.1-ci.38.g7818988",
+                Some("7818988")
+            )
+            .unwrap()
+        );
+        // Same commit with full SHA vs short SHA extracted from version -> NOT newer
+        assert!(
+            !is_remote_build_newer(
+                "0.5.0",
+                Some("781898893407e2042bc70290e3bc3eaeeff693fd"),
+                "0.5.1-ci.38.g7818988",
+                None
+            )
+            .unwrap()
+        );
+        // Same commit across two CI builds (re-run / bumped seq) -> NOT newer
+        assert!(
+            !is_remote_build_newer(
+                "0.5.1-ci.1.g7818988",
+                None,
+                "0.5.1-ci.2.g7818988",
+                Some("7818988")
+            )
+            .unwrap()
+        );
+        // Different commits where remote CI is ahead -> IS newer
+        assert!(
+            is_remote_build_newer(
+                "0.5.0",
+                Some("7818988"),
+                "0.5.1-ci.1.gda550b2",
+                Some("da550b2")
+            )
+            .unwrap()
+        );
+        // CI preview upgrading to official stable release at a newer release-bump commit -> IS newer
+        assert!(
+            is_remote_build_newer(
+                "0.5.1-ci.1.gda550b2",
+                Some("da550b2"),
+                "0.5.1",
+                Some("9999999")
+            )
+            .unwrap()
+        );
     }
 
     #[test]

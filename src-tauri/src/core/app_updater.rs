@@ -1,18 +1,19 @@
-use crate::core::app_config::{current_app_version, current_build_channel};
+use crate::core::app_config::{current_app_version, current_build_channel, current_build_commit};
 use crate::core::fs_safety::sanitize_single_filename;
 use crate::core::marketplace::detect_windows_system_proxy;
 use crate::core::storage::current_exe_dir;
 use crate::core::updater_config::{
     asset_rel_path, build_candidate_urls, canonical_asset_url, canonical_manifest_url_for_channel,
-    format_custom_source_label, is_remote_version_newer, manifest_rel_path_for_channel,
-    normalize_and_validate_custom_mirror, parse_semver_version, updater_public_key, updater_repo,
-    validate_mirror_mode, validate_update_channel, DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT,
-    EVENT_APP_UPDATE_PROGRESS, HTTP_USER_AGENT, MANIFEST_CONNECT_TIMEOUT, MANIFEST_REQUEST_TIMEOUT,
-    MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM,
-    PROGRESS_THROTTLE_MS, SETTING_UPDATE_CHANNEL, SETTING_UPDATE_CUSTOM_FALLBACK,
-    SETTING_UPDATE_CUSTOM_MIRROR_URL, SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
-    SOURCE_LABEL_CUSTOM, SOURCE_LABEL_OFFICIAL, STAGE_APPLYING, STAGE_DOWNLOADING,
-    STAGE_EXTRACTING, STAGE_VERIFYING, UPDATE_CHANNEL_CI, UPDATE_CHANNEL_STABLE,
+    commits_match, effective_commit_sha, format_custom_source_label, is_remote_build_newer,
+    manifest_rel_path_for_channel, normalize_and_validate_custom_mirror, parse_semver_version,
+    updater_public_key, updater_repo, validate_mirror_mode, validate_update_channel,
+    DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT, EVENT_APP_UPDATE_PROGRESS, HTTP_USER_AGENT,
+    MANIFEST_CONNECT_TIMEOUT, MANIFEST_REQUEST_TIMEOUT, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES,
+    MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM, PROGRESS_THROTTLE_MS, SETTING_UPDATE_CHANNEL,
+    SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
+    SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE, SOURCE_LABEL_CUSTOM,
+    SOURCE_LABEL_OFFICIAL, STAGE_APPLYING, STAGE_DOWNLOADING, STAGE_EXTRACTING, STAGE_VERIFYING,
+    UPDATE_CHANNEL_CI, UPDATE_CHANNEL_STABLE,
 };
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -450,12 +451,33 @@ async fn fetch_verified_manifest_from_candidates(
     )))
 }
 
+fn stable_manifest_covers_commit(stable: &SignedUpdateManifest, commit: &str) -> bool {
+    if let Some(stable_commit) = effective_commit_sha(stable.commit.as_deref(), &stable.version) {
+        if commits_match(&stable_commit, commit) {
+            return true;
+        }
+    }
+    stable.changelog_sections.iter().any(|section| {
+        section
+            .items
+            .iter()
+            .any(|item| commits_match(&item.hash, commit))
+    })
+}
+
 fn pick_newer_manifest(
     ci_res: AppResult<(SignedUpdateManifest, String)>,
     stable_res: AppResult<(SignedUpdateManifest, String)>,
 ) -> AppResult<(SignedUpdateManifest, String)> {
     match (ci_res, stable_res) {
         (Ok(ci_pair), Ok(stable_pair)) => {
+            if let Some(ci_commit) =
+                effective_commit_sha(ci_pair.0.commit.as_deref(), &ci_pair.0.version)
+            {
+                if stable_manifest_covers_commit(&stable_pair.0, &ci_commit) {
+                    return Ok(stable_pair);
+                }
+            }
             let ci_ver = parse_semver_version(&ci_pair.0.version);
             let st_ver = parse_semver_version(&stable_pair.0.version);
             match (ci_ver, st_ver) {
@@ -529,14 +551,20 @@ async fn fetch_effective_manifest(
     }
 }
 
-fn manifest_to_update_info(
+fn manifest_to_update_info_with_running(
     manifest: &SignedUpdateManifest,
     source_label: String,
     install_kind: InstallKind,
     ignored_version: Option<&str>,
+    running_ver: &str,
+    running_commit: Option<&str>,
 ) -> AppResult<AppUpdateInfo> {
-    let running_ver = current_app_version();
-    let has_update = is_remote_version_newer(running_ver, &manifest.version)?;
+    let has_update = is_remote_build_newer(
+        running_ver,
+        running_commit,
+        &manifest.version,
+        manifest.commit.as_deref(),
+    )?;
     let asset = match install_kind {
         InstallKind::Nsis => &manifest.assets.nsis,
         InstallKind::Portable => &manifest.assets.portable,
@@ -573,6 +601,22 @@ fn manifest_to_update_info(
         is_dev_build: cfg!(debug_assertions),
         signature_verified: true,
     })
+}
+
+fn manifest_to_update_info(
+    manifest: &SignedUpdateManifest,
+    source_label: String,
+    install_kind: InstallKind,
+    ignored_version: Option<&str>,
+) -> AppResult<AppUpdateInfo> {
+    manifest_to_update_info_with_running(
+        manifest,
+        source_label,
+        install_kind,
+        ignored_version,
+        current_app_version(),
+        current_build_commit(),
+    )
 }
 
 /// Check for application updates according to the user's configured channel & mirror policy.
@@ -1255,7 +1299,13 @@ pub async fn download_and_apply_update(
     .await?;
 
     let running_ver = current_app_version();
-    if !is_remote_version_newer(running_ver, &manifest.version)? {
+    let running_commit = current_build_commit();
+    if !is_remote_build_newer(
+        running_ver,
+        running_commit,
+        &manifest.version,
+        manifest.commit.as_deref(),
+    )? {
         return Err(AppError::InvalidInput(format!(
             "当前已是最新版本 v{running_ver}，无需更新"
         )));
@@ -1718,6 +1768,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen3.0.version, "0.3.1");
+
+        // CI built from the EXACT same commit as stable (even with bumped patch prerelease) -> picks stable
+        let mut stable_same_commit = make_m("0.5.0", "v0.5.0", "stable");
+        stable_same_commit.commit = Some("7818988".to_string());
+        let mut ci_same_commit = make_m("0.5.1-ci.38.g7818988", "ci-latest", "ci");
+        ci_same_commit.commit = Some("7818988".to_string());
+        let chosen4 = pick_newer_manifest(
+            Ok((ci_same_commit.clone(), "ci-src".into())),
+            Ok((stable_same_commit, "st-src".into())),
+        )
+        .unwrap();
+        assert_eq!(chosen4.0.version, "0.5.0");
+        assert_eq!(chosen4.0.channel, "stable");
+
+        // Legacy stable manifest without `commit`, whose changelog already includes CI's commit -> picks stable
+        let mut legacy_stable = make_m("0.5.0", "v0.5.0", "stable");
+        legacy_stable.commit = None;
+        legacy_stable.changelog_sections = vec![ChangelogSection {
+            kind: "chore".to_string(),
+            title: "维护与构建".to_string(),
+            items: vec![crate::models::ChangelogItem {
+                scope: Some("release".to_string()),
+                summary: "bump version to v0.5.0".to_string(),
+                hash: "7818988".to_string(),
+            }],
+        }];
+        let chosen5 = pick_newer_manifest(
+            Ok((ci_same_commit.clone(), "ci-src".into())),
+            Ok((legacy_stable, "st-src".into())),
+        )
+        .unwrap();
+        assert_eq!(chosen5.0.version, "0.5.0");
+        assert_eq!(chosen5.0.channel, "stable");
+
+        // Running stable v0.5.0 at commit 7818988 against CI v0.5.1-ci.38.g7818988 -> has_update is false
+        let update_same_commit = manifest_to_update_info_with_running(
+            &ci_same_commit,
+            "ci-src".into(),
+            InstallKind::Portable,
+            None,
+            "0.5.0",
+            Some("7818988"),
+        )
+        .unwrap();
+        assert!(!update_same_commit.has_update);
+
+        // Running stable v0.5.0 at commit 7818988 against CI at a NEW commit da550b2 -> has_update is true
+        let mut ci_new_commit = make_m("0.5.1-ci.1.gda550b2", "ci-latest", "ci");
+        ci_new_commit.commit = Some("da550b2".to_string());
+        let update_new_commit = manifest_to_update_info_with_running(
+            &ci_new_commit,
+            "ci-src".into(),
+            InstallKind::Portable,
+            None,
+            "0.5.0",
+            Some("7818988"),
+        )
+        .unwrap();
+        assert!(update_new_commit.has_update);
     }
 
     #[test]

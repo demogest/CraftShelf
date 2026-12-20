@@ -166,7 +166,9 @@ jobs:
             fi
             SHOULD_BUNDLE="false"
           fi
+          BUILD_COMMIT="$(git rev-parse --short=7 HEAD)"
           echo "should_bundle=${SHOULD_BUNDLE}" >> "${GITHUB_OUTPUT}"
+          echo "build_commit=${BUILD_COMMIT}" >> "${GITHUB_OUTPUT}"
 
       - name: Build Tauri installer bundles
         if: steps.pkg_mode.outputs.should_bundle == 'true'
@@ -174,6 +176,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+          CRAFTSHELF_BUILD_COMMIT: ${{ steps.pkg_mode.outputs.build_commit }}
         run: |
           set -euo pipefail
           if [[ -z "${CRAFTSHELF_UPDATER_PUBLIC_KEY}" ]]; then

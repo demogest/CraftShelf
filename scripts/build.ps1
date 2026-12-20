@@ -16,6 +16,16 @@ Initialize-CraftShelfBuildEnv
 
 Push-Location $repoRoot
 try {
+    if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_BUILD_COMMIT) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        $gitStatus = & git status --porcelain 2>$null
+        if ($LASTEXITCODE -eq 0 -and [string]::IsNullOrWhiteSpace(($gitStatus -join ""))) {
+            $headSha = (& git rev-parse --short=7 HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($headSha)) {
+                $env:CRAFTSHELF_BUILD_COMMIT = $headSha.Trim()
+            }
+        }
+    }
+
     $tauriArgs = @("run", "tauri", "--", "build")
     if ($Bundle) {
         $tauriArgs += @("--bundles", $Bundles)

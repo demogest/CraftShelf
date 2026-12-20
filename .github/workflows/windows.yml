@@ -121,12 +121,14 @@ jobs:
           $isPackage = $isStable -or $isCi -or ($env:DISPATCH_PACKAGE -eq "true")
           $channel = if ($isCi) { "ci" } else { "stable" }
           $effectiveVersion = if ($isCi -and -not [string]::IsNullOrWhiteSpace($env:CI_VERSION)) { $env:CI_VERSION } else { $env:BASE_VERSION }
+          $buildCommit = (git rev-parse --short=7 HEAD).Trim()
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_stable_release=" + ($isStable.ToString().ToLowerInvariant()))
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_ci_release=" + ($isCi.ToString().ToLowerInvariant()))
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_package=" + ($isPackage.ToString().ToLowerInvariant()))
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("release_channel=" + $channel)
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("effective_version=" + $effectiveVersion)
-          Write-Host "Packaging mode: is_package=$isPackage | channel=$channel | version=$effectiveVersion"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("build_commit=" + $buildCommit)
+          Write-Host "Packaging mode: is_package=$isPackage | channel=$channel | version=$effectiveVersion | commit=$buildCommit"
 
       - name: Install frontend dependencies
         run: npm ci
@@ -182,7 +184,7 @@ jobs:
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
           CRAFTSHELF_BUILD_VERSION: ${{ steps.pkg_mode.outputs.effective_version }}
           CRAFTSHELF_BUILD_CHANNEL: ${{ steps.pkg_mode.outputs.release_channel }}
-          CRAFTSHELF_BUILD_COMMIT: ${{ steps.ci_channel.outputs.short_sha }}
+          CRAFTSHELF_BUILD_COMMIT: ${{ steps.pkg_mode.outputs.build_commit }}
         run: |
           $id = $env:CRAFTSHELF_MS_CLIENT_ID
           if ([string]::IsNullOrWhiteSpace($id)) {
@@ -303,7 +305,7 @@ jobs:
           RELEASE_CHANNEL: ${{ steps.pkg_mode.outputs.release_channel }}
           IS_STABLE_RELEASE: ${{ steps.pkg_mode.outputs.is_stable_release }}
           IS_CI_RELEASE: ${{ steps.pkg_mode.outputs.is_ci_release }}
-          SHORT_SHA: ${{ steps.ci_channel.outputs.short_sha }}
+          BUILD_COMMIT: ${{ steps.pkg_mode.outputs.build_commit }}
           CRAFTSHELF_UPDATER_PRIVATE_KEY: ${{ secrets.CRAFTSHELF_UPDATER_PRIVATE_KEY || '' }}
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || github.repository }}
@@ -374,8 +376,8 @@ jobs:
             "--changelog-json", $changelogJson,
             "--out", $manifestPath
           )
-          if ($env:IS_CI_RELEASE -eq "true" -and -not [string]::IsNullOrWhiteSpace($env:SHORT_SHA)) {
-            $manifestArgs += @("--commit", $env:SHORT_SHA)
+          if (-not [string]::IsNullOrWhiteSpace($env:BUILD_COMMIT)) {
+            $manifestArgs += @("--commit", $env:BUILD_COMMIT)
           }
           if ($env:IS_STABLE_RELEASE -ne "true" -and $env:IS_CI_RELEASE -ne "true" -and [string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_PRIVATE_KEY)) {
             $manifestArgs += "--allow-unsigned"
