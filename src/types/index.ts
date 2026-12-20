@@ -428,6 +428,15 @@ export interface ProgressEvent {
   current: number;
   total: number;
   label: string;
+  stage?: string;
+  detail?: string;
+}
+
+export interface ProgressLogEntry {
+  id: number;
+  time: string;
+  message: string;
+  stage?: string;
 }
 
 export interface JavaRuntime {

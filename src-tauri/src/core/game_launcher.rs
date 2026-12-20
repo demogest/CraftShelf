@@ -2,7 +2,8 @@ use crate::core::env_detector;
 use crate::core::marketplace::detect_windows_system_proxy;
 use crate::core::ms_auth;
 use crate::core::version_installer::{
-    self as installer, download, urls_for, verified, verified_cached, StagingDir, TempFile,
+    self as installer, download, download_cancellable, urls_for, verified, verified_cached,
+    StagingDir, TempFile,
 };
 use crate::core::version_scanner;
 use crate::core::version_scanner::{safe_join_under, validate_version_id, version_dir};
@@ -23,8 +24,8 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -715,7 +716,243 @@ pub(crate) fn detect_missing_forge_processor(
     Ok(None)
 }
 
-pub(crate) async fn run_forge_installer_headless(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallerPhase {
+    Starting,
+    ClientJar,
+    Libraries,
+    Processors,
+}
+
+pub(crate) struct ForgeInstallerProgressTracker {
+    loader_kind: String,
+    expected_libs: usize,
+    expected_processors: usize,
+    seen_libs: usize,
+    seen_processors: usize,
+    phase: InstallerPhase,
+    current_pct: usize,
+    current_label: String,
+}
+
+impl ForgeInstallerProgressTracker {
+    pub(crate) fn new(
+        loader_kind: &str,
+        loader_ver: &str,
+        expected_libs: usize,
+        expected_processors: usize,
+    ) -> Self {
+        Self {
+            loader_kind: loader_kind.to_string(),
+            expected_libs: expected_libs.max(1),
+            expected_processors: expected_processors.max(1),
+            seen_libs: 0,
+            seen_processors: 0,
+            phase: InstallerPhase::Starting,
+            current_pct: 10,
+            current_label: format!("正在启动 {loader_kind} {loader_ver} 补丁安装器..."),
+        }
+    }
+
+    pub(crate) fn count_installer_work(ip: &Value, profile: &Value) -> (usize, usize) {
+        let mut lib_names = HashSet::new();
+        for doc in [ip, profile] {
+            if let Some(arr) = doc.get("libraries").and_then(Value::as_array) {
+                for lib in arr {
+                    if let Some(name) = lib.get("name").and_then(Value::as_str) {
+                        lib_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let processors = ip
+            .get("processors")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|p| {
+                        !p.get("sides")
+                            .and_then(Value::as_array)
+                            .is_some_and(|sides| !sides.iter().any(|s| s == "client"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        (lib_names.len().max(1), processors.max(1))
+    }
+
+    /// Returns `(pct, label, detail, is_major_transition)` for a line emitted by the Forge/NeoForge installer.
+    pub(crate) fn on_line(&mut self, raw: &str) -> Option<(usize, String, Option<String>, bool)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '=' | '-' | '*' | '_' | ' '))
+        {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "file exists: checksum validated." {
+            return None;
+        }
+
+        let detail = Some(truncate_chars(trimmed, 140));
+        let mut major = false;
+
+        if lower.contains("downloading minecraft client")
+            || lower.contains("considering minecraft client jar")
+        {
+            self.phase = InstallerPhase::ClientJar;
+            self.current_pct = self.current_pct.max(12);
+            self.current_label = "正在准备 Minecraft 客户端核心文件...".to_string();
+            major = true;
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "considering library ") {
+            self.phase = InstallerPhase::Libraries;
+            self.seen_libs += 1;
+            let denom = self.expected_libs.max(self.seen_libs).max(1);
+            let lib_pct = 14 + ((self.seen_libs.saturating_mul(40)) / denom).min(40);
+            self.current_pct = self.current_pct.max(lib_pct);
+            let short = short_maven_artifact(rest);
+            self.current_label = format!(
+                "正在校验/准备补丁依赖库 ({}/{})：{short}",
+                self.seen_libs, denom
+            );
+        } else if let Some(rest) =
+            strip_prefix_ignore_ascii_case(trimmed, "downloading library from ")
+        {
+            self.phase = InstallerPhase::Libraries;
+            let denom = self.expected_libs.max(self.seen_libs).max(1);
+            let shown = self.seen_libs.max(1);
+            let lib_pct = 14 + ((shown.saturating_mul(40)) / denom).min(40);
+            self.current_pct = self.current_pct.max(lib_pct);
+            let fname = rest
+                .trim()
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("library");
+            self.current_label = format!(
+                "正在联网下载补丁依赖库 ({shown}/{denom})：{fname}"
+            );
+            major = true;
+        } else if lower.contains("building processors") || lower.contains("running processors") {
+            self.phase = InstallerPhase::Processors;
+            self.current_pct = self.current_pct.max(55);
+            self.current_label = format!(
+                "正在准备执行 {} 补丁处理器（共 {} 项）...",
+                self.loader_kind, self.expected_processors
+            );
+            major = true;
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "mainclass:")
+            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "main class:"))
+        {
+            self.phase = InstallerPhase::Processors;
+            self.seen_processors += 1;
+            let denom = self.expected_processors.max(self.seen_processors).max(1);
+            let proc_pct =
+                56 + (((self.seen_processors - 1).saturating_mul(36)) / denom).min(36);
+            self.current_pct = self.current_pct.max(proc_pct);
+            let friendly = friendly_processor_name(rest.trim());
+            self.current_label = format!(
+                "正在执行补丁处理器 ({}/{})：{friendly}",
+                self.seen_processors, denom
+            );
+            major = true;
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "task:") {
+            self.phase = InstallerPhase::Processors;
+            let friendly = friendly_task_name(rest.trim());
+            let denom = self.expected_processors.max(self.seen_processors).max(1);
+            let shown = self.seen_processors.max(1);
+            let proc_pct = 56 + ((shown.saturating_mul(36)) / denom).min(37);
+            self.current_pct = self.current_pct.max(proc_pct);
+            self.current_label = format!("正在执行补丁处理器 ({shown}/{denom})：{friendly}");
+            major = true;
+        } else if lower.starts_with("patching ")
+            || lower.starts_with("splitting ")
+            || lower.starts_with("remapping ")
+            || lower.starts_with("extracting ")
+        {
+            if self.phase == InstallerPhase::Processors {
+                self.current_pct = (self.current_pct + 1).min(94);
+            }
+        }
+
+        Some((self.current_pct, self.current_label.clone(), detail, major))
+    }
+
+    pub(crate) fn heartbeat(&self, total_elapsed_secs: u64) -> (usize, String) {
+        let elapsed_str = format_elapsed_short(total_elapsed_secs);
+        (
+            self.current_pct,
+            format!("{}（后台处理中 · 已运行 {elapsed_str}）", self.current_label),
+        )
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+fn short_maven_artifact(coord: &str) -> String {
+    let parts: Vec<&str> = coord.trim().split(':').collect();
+    match parts.as_slice() {
+        [_, artifact, version, ..] => format!("{artifact}-{version}"),
+        _ => truncate_chars(coord.trim(), 48),
+    }
+}
+
+fn friendly_processor_name(main_class: &str) -> String {
+    let simple = main_class.rsplit('.').next().unwrap_or(main_class);
+    match simple {
+        "ConsoleTool" => "客户端资源与映射处理 (ConsoleTool)".to_string(),
+        "BinaryPatcher" | "Patcher" => "应用二进制补丁 (BinaryPatcher)".to_string(),
+        "JarSplitter" => "拆分客户端核心 JAR (JarSplitter)".to_string(),
+        "SpecialSource" | "AutoRenamingTool" | "Main" => format!("重映射客户端类 ({simple})"),
+        "FatJarExec" | "InstallerTools" => format!("构建补丁产物 ({simple})"),
+        other => other.to_string(),
+    }
+}
+
+fn friendly_task_name(task: &str) -> String {
+    let upper = task.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "DOWNLOAD_MOJMAPS" => "下载 Mojang 官方映射表".to_string(),
+        "MERGE_MAPPING" | "MERGE_MAPPINGS" => "合并混淆映射表".to_string(),
+        "BINPATCH" | "APPLY_PATCHES" => "应用客户端二进制补丁".to_string(),
+        "EXTRACT_CLIENT" | "BUNDLER_EXTRACT" | "EXTRACT_SERVER" => "提取客户端核心资源".to_string(),
+        "SPLIT_CLIENT" => "拆分客户端 JAR".to_string(),
+        "MCP_DATA" | "DECOMPILE" => "处理反混淆数据".to_string(),
+        _ => task.trim().to_string(),
+    }
+}
+
+fn format_elapsed_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_forge_installer_headless<F>(
     client: &Client,
     java_exe: &str,
     root: &Path,
@@ -724,12 +961,27 @@ pub(crate) async fn run_forge_installer_headless(
     mc_ver: &str,
     mirror: &str,
     _keep_version_id: Option<&str>,
-) -> AppResult<()> {
+    existing_installer: Option<&Path>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    on_progress: F,
+) -> AppResult<()>
+where
+    F: Fn(usize, String, Option<String>) + Send + Sync + 'static,
+{
     validate_version_id(loader_ver)?;
     validate_version_id(mc_ver)?;
     if !matches!(loader_kind, "forge" | "neoforge") {
         return Err(AppError::InvalidInput("不支持的加载器".into()));
     }
+    let check_cancelled = || -> AppResult<()> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(AppError::Other("用户已取消整合包安装".into()));
+        }
+        Ok(())
+    };
+    check_cancelled()?;
+
+    let on_progress = Arc::new(on_progress);
     let libs = safe_join_under(root, "libraries")?;
     // The official installer may overwrite an existing version of the same name.
     // Give it an isolated game root and import only regular library files.
@@ -737,16 +989,42 @@ pub(crate) async fn run_forge_installer_headless(
     let work = std::path::absolute(&stage.0)?;
     fs::write(work.join("launcher_profiles.json"), r#"{"profiles":{}}"#)?;
     let jar = work.join("installer.jar");
-    download(
-        client,
-        &installer::installer_urls(loader_kind, mc_ver, loader_ver, mirror),
-        &jar,
-        &json!({"installer":true}),
-        "",
-        "",
-        &|_| {},
-    )
-    .await?;
+
+    if let Some(src_installer) = existing_installer.filter(|p| p.is_file()) {
+        on_progress(
+            5,
+            format!("已复用本地 {loader_kind} {loader_ver} 安装包，正在准备补丁环境..."),
+            None,
+        );
+        fs::copy(src_installer, &jar)?;
+    } else {
+        on_progress(
+            2,
+            format!("正在下载 {loader_kind} {loader_ver} 补丁安装包..."),
+            None,
+        );
+        let prog_dl = on_progress.clone();
+        download_cancellable(
+            client,
+            &installer::installer_urls(loader_kind, mc_ver, loader_ver, mirror),
+            &jar,
+            &json!({"installer":true}),
+            "forge-installer",
+            &format!("正在下载 {loader_kind} {loader_ver} 补丁安装包"),
+            cancel_flag.map(Arc::as_ref),
+            &move |evt| {
+                let dl_pct = if evt.total > 0 {
+                    (evt.current.saturating_mul(8) / evt.total).min(8)
+                } else {
+                    4
+                };
+                prog_dl(2 + dl_pct, evt.label, evt.detail);
+            },
+        )
+        .await?;
+    }
+    check_cancelled()?;
+
     let (ip, profile) = installer::installer_metadata(&jar)?;
     if !ip.get("processors").is_some_and(Value::is_array)
         || installer::loader_version(&ip, &profile, loader_kind, mc_ver)? != loader_ver
@@ -759,11 +1037,34 @@ pub(crate) async fn run_forge_installer_headless(
     validate_metadata_paths(root, &ip)?;
     installer::bundled_artifacts(&ZipArchive::new(File::open(&jar)?)?, &libs, &ip)?;
     let outputs = installer::processor_outputs(&ip)?;
+    let (expected_libs, expected_processors) =
+        ForgeInstallerProgressTracker::count_installer_work(&ip, &profile);
+
     let java = java_exe.to_owned();
+    let loader_kind_owned = loader_kind.to_owned();
+    let loader_ver_owned = loader_ver.to_owned();
+    let cancel_bg = cancel_flag.cloned();
+    let prog_bg = on_progress.clone();
+
     tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {
         let _stage = stage;
-        let log = work.join("install.log");
-        let file = File::create_new(&log)?;
+        let log_path = work.join("install.log");
+        let mut log_file = File::create_new(&log_path)?;
+
+        let mut tracker = ForgeInstallerProgressTracker::new(
+            &loader_kind_owned,
+            &loader_ver_owned,
+            expected_libs,
+            expected_processors,
+        );
+        prog_bg(
+            10,
+            format!("正在启动 {loader_kind_owned} {loader_ver_owned} 补丁安装器..."),
+            Some(format!(
+                "待处理依赖约 {expected_libs} 项，补丁处理器 {expected_processors} 项"
+            )),
+        );
+
         let mut cmd = Command::new(java);
         cmd.current_dir(&work)
             .arg("-jar")
@@ -771,44 +1072,161 @@ pub(crate) async fn run_forge_installer_headless(
             .arg("--installClient")
             .arg(&work)
             .stdin(Stdio::null())
-            .stdout(file.try_clone()?)
-            .stderr(file);
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn()?;
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let stdout_handle = child.stdout.take().map(|out| {
+            let tx_c = tx.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx_c.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            let tx_c = tx.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx_c.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        drop(tx);
+
         let start = Instant::now();
+        let mut last_emit = Instant::now();
+        let mut last_line_emit = Instant::now() - Duration::from_secs(1);
+
+        let drain_lines = |rx: &mpsc::Receiver<String>,
+                               log_file: &mut File,
+                               tracker: &mut ForgeInstallerProgressTracker,
+                               last_emit: &mut Instant,
+                               last_line_emit: &mut Instant| {
+            let mut deferred: Option<(usize, String, Option<String>)> = None;
+            while let Ok(line) = rx.try_recv() {
+                let _ = writeln!(log_file, "{line}");
+                if let Some((pct, label, detail, major)) = tracker.on_line(&line) {
+                    if major || last_line_emit.elapsed() >= Duration::from_millis(120) {
+                        prog_bg(pct, label, detail);
+                        *last_emit = Instant::now();
+                        *last_line_emit = Instant::now();
+                        deferred = None;
+                    } else {
+                        deferred = Some((pct, label, detail));
+                    }
+                }
+            }
+            if let Some((pct, label, detail)) = deferred {
+                if last_line_emit.elapsed() >= Duration::from_millis(120) {
+                    prog_bg(pct, label, detail);
+                    *last_emit = Instant::now();
+                    *last_line_emit = Instant::now();
+                }
+            }
+        };
+
         let status = loop {
+            drain_lines(
+                &rx,
+                &mut log_file,
+                &mut tracker,
+                &mut last_emit,
+                &mut last_line_emit,
+            );
+
+            if cancel_bg.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(AppError::Other("用户已取消整合包安装".into()));
+            }
+
             if let Some(st) = child.try_wait()? {
                 break st;
             }
+
             if start.elapsed() > Duration::from_secs(600) {
-                child.kill()?;
-                child.wait()?;
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(AppError::Other("加载器安装超时（10 分钟）".into()));
             }
-            std::thread::sleep(Duration::from_millis(250));
+
+            if last_emit.elapsed() >= Duration::from_secs(2) {
+                let (pct, label) = tracker.heartbeat(start.elapsed().as_secs());
+                prog_bg(pct, label, None);
+                last_emit = Instant::now();
+            }
+
+            std::thread::sleep(Duration::from_millis(150));
         };
+
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        drain_lines(
+            &rx,
+            &mut log_file,
+            &mut tracker,
+            &mut last_emit,
+            &mut last_line_emit,
+        );
+        let _ = log_file.flush();
+        drop(log_file);
         drop(cmd);
+
         if !status.success() {
-            let bytes = fs::read(log)?;
+            let bytes = fs::read(&log_path)?;
             let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(1200)..]);
             return Err(AppError::Other(format!(
                 "加载器补丁安装失败（{status}）：{tail}"
             )));
         }
+
+        prog_bg(95, "正在校验补丁产物并写入游戏运行库...".to_string(), None);
         let source = safe_join_under(&work, "libraries")?;
         for rel in outputs {
             if !verified(&safe_join_under(&source, &rel)?, &Value::Null)? {
                 return Err(AppError::Other(format!("安装器未生成 {rel}")));
             }
         }
+
+        let mut files_to_copy = Vec::new();
         for entry in walkdir::WalkDir::new(&source).follow_links(false) {
             let entry = entry.map_err(|e| AppError::Other(e.to_string()))?;
-            if !entry.file_type().is_file() {
-                continue;
+            if entry.file_type().is_file() {
+                files_to_copy.push(entry.into_path());
             }
-            let rel = entry
-                .path()
+        }
+        let total_files = files_to_copy.len().max(1);
+        for (idx, src_path) in files_to_copy.into_iter().enumerate() {
+            if cancel_bg.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Err(AppError::Other("用户已取消整合包安装".into()));
+            }
+            let rel = src_path
                 .strip_prefix(&source)
                 .map_err(|e| AppError::Other(e.to_string()))?
                 .to_string_lossy()
@@ -821,7 +1239,20 @@ pub(crate) async fn run_forge_installer_headless(
             let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
             fs::rename(src, &tmp.0)?;
             fs::rename(&tmp.0, dest)?;
+            if idx % 10 == 0 || idx + 1 == total_files {
+                let copy_pct = 95 + (((idx + 1).saturating_mul(4)) / total_files).min(4);
+                prog_bg(
+                    copy_pct,
+                    format!("正在写入补丁运行库 ({}/{total_files})...", idx + 1),
+                    None,
+                );
+            }
         }
+        prog_bg(
+            100,
+            format!("{loader_kind_owned} {loader_ver_owned} 补丁运行库初始化完成"),
+            None,
+        );
         Ok(())
     })
     .await
@@ -1431,12 +1862,7 @@ pub async fn launch_game(
     let emit_prog = |current: usize, total: usize, label: String| {
         let _ = app.emit(
             "task-progress",
-            ProgressEvent {
-                task: "launch-game".to_string(),
-                current,
-                total,
-                label,
-            },
+            ProgressEvent::new("launch-game", current, total, label),
         );
     };
 
@@ -1567,10 +1993,11 @@ pub async fn launch_game(
             detected_mc
         };
         emit_prog(
-            2,
-            5,
+            20,
+            100,
             format!("首次初始化 {lk} {lv} (适配 MC {effective_mc}) 补丁库..."),
         );
+        let app_patch = app.clone();
         run_forge_installer_headless(
             &client,
             &java_exe,
@@ -1580,6 +2007,15 @@ pub async fn launch_game(
             &effective_mc,
             &mirror,
             Some(&ver_id),
+            None,
+            None,
+            move |pct, label, detail| {
+                let mapped = 20 + (pct.saturating_mul(35) / 100).min(35);
+                let _ = app_patch.emit(
+                    "task-progress",
+                    ProgressEvent::new("launch-game", mapped, 100, label).with_detail(detail),
+                );
+            },
         )
         .await?;
         if detect_missing_forge_processor(&doc, &root)?.is_some() {
@@ -1690,12 +2126,12 @@ pub async fn launch_game(
                     if cur == total || cur % 3 == 0 {
                         let _ = app_ref.emit(
                             "task-progress",
-                            ProgressEvent {
-                                task: "launch-game".to_string(),
-                                current: cur,
+                            ProgressEvent::new(
+                                "launch-game",
+                                cur,
                                 total,
-                                label: format!("正在补全运行库 ({cur} / {total})..."),
-                            },
+                                format!("正在补全运行库 ({cur} / {total})..."),
+                            ),
                         );
                     }
                     r
@@ -2120,5 +2556,88 @@ mod launcher_regressions {
         fs::write(dir.join("neoforge-21.1.72-client.jar"), b"patched")?;
         assert!(detect_missing_forge_processor(&doc, root.path())?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn forge_installer_progress_tracker_monotonic_and_parses_phases() {
+        let ip = json!({
+            "libraries": [
+                {"name": "org.ow2.asm:asm:9.7"},
+                {"name": "net.neoforged:installertools:2.1.2"}
+            ],
+            "processors": [
+                {"sides": ["client"], "jar": "a"},
+                {"sides": ["server"], "jar": "server_only"},
+                {"jar": "both_sides"}
+            ]
+        });
+        let profile = json!({
+            "libraries": [
+                {"name": "org.ow2.asm:asm:9.7"},
+                {"name": "cpw.mods:modlauncher:11.0.4"}
+            ]
+        });
+        let (libs, procs) = ForgeInstallerProgressTracker::count_installer_work(&ip, &profile);
+        assert_eq!(libs, 3);
+        assert_eq!(procs, 2);
+
+        let mut tracker = ForgeInstallerProgressTracker::new("neoforge", "21.1.137", libs, procs);
+        assert!(tracker.on_line("   ").is_none());
+        assert!(tracker.on_line("==========================================").is_none());
+        assert!(tracker.on_line("File exists: Checksum validated.").is_none());
+
+        let mut last_pct = 0usize;
+        let sample_lines = [
+            "Considering minecraft client jar",
+            "Considering library org.ow2.asm:asm:9.7",
+            "Downloading library from https://maven.neoforged.net/releases/org/ow2/asm/asm/9.7/asm-9.7.jar",
+            "Considering library net.neoforged:installertools:2.1.2",
+            "Considering library cpw.mods:modlauncher:11.0.4",
+            "Building Processors",
+            "  MainClass: net.neoforged.installertools.ConsoleTool",
+            "  Task: DOWNLOAD_MOJMAPS",
+            "  MainClass: net.minecraftforge.binarypatcher.BinaryPatcher",
+            "  Task: BINPATCH",
+            "Patching client.jar",
+        ];
+
+        let mut saw_mojmaps = false;
+        let mut saw_binpatch = false;
+        for line in sample_lines {
+            let (pct, label, detail, _major) = tracker
+                .on_line(line)
+                .unwrap_or_else(|| panic!("expected output for line: {line}"));
+            assert!(
+                pct >= last_pct && pct <= 95,
+                "progress must be monotonic and <=95: {pct} after {last_pct} on `{line}`"
+            );
+            assert!(detail.is_some());
+            if label.contains("Mojang") {
+                saw_mojmaps = true;
+            }
+            if label.contains("二进制补丁") {
+                saw_binpatch = true;
+            }
+            last_pct = pct;
+        }
+        assert!(saw_mojmaps);
+        assert!(saw_binpatch);
+        assert!(last_pct >= 70);
+
+        let (hb_pct, hb_label) = tracker.heartbeat(75);
+        assert_eq!(hb_pct, last_pct);
+        assert!(hb_label.contains("1m 15s"));
+
+        let evt_plain = ProgressEvent::new("install-modpack", 20, 100, "test");
+        let serialized = serde_json::to_value(&evt_plain).unwrap();
+        assert!(serialized.get("stage").is_none());
+        assert!(serialized.get("detail").is_none());
+
+        let evt_rich = evt_plain
+            .with_stage("env")
+            .with_detail(Some("Task: BINPATCH".to_string()));
+        let serialized_rich = serde_json::to_value(&evt_rich).unwrap();
+        assert_eq!(serialized_rich["stage"], "env");
+        assert_eq!(serialized_rich["detail"], "Task: BINPATCH");
     }
 }

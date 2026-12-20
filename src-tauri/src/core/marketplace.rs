@@ -1772,12 +1772,12 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
             )
         }
     };
-    progress(ProgressEvent {
-        task: "market-download".into(),
-        current: base_units,
-        total: total_units,
-        label: format_dl_label(0),
-    });
+    progress(ProgressEvent::new(
+        "market-download",
+        base_units,
+        total_units,
+        format_dl_label(0),
+    ));
     let mut last_emit = Instant::now();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(network_error)?;
@@ -1792,27 +1792,27 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
         file.write_all(&bytes)?;
         if last_emit.elapsed() >= Duration::from_millis(120) {
             let file_pct = ((size.saturating_mul(100)) / expected.size).min(99) as usize;
-            progress(ProgressEvent {
-                task: "market-download".into(),
-                current: base_units + file_pct,
-                total: total_units,
-                label: format_dl_label(size),
-            });
+            progress(ProgressEvent::new(
+                "market-download",
+                base_units + file_pct,
+                total_units,
+                format_dl_label(size),
+            ));
             last_emit = Instant::now();
         }
     }
     file.flush()?;
     drop(file);
-    progress(ProgressEvent {
-        task: "market-download".into(),
-        current: base_units + 100,
-        total: total_units,
-        label: if total <= 1 {
+    progress(ProgressEvent::new(
+        "market-download",
+        base_units + 100,
+        total_units,
+        if total <= 1 {
             format!("正在校验 {file_name}...")
         } else {
             format!("[{idx}/{total}] 正在校验 {file_name}...")
         },
-    });
+    ));
     let actual = hex::encode(sha512.finalize());
     if size == 0
         || size != expected.size

@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -251,11 +253,34 @@ pub(crate) async fn download<F: Fn(ProgressEvent)>(
     label: &str,
     on_progress: &F,
 ) -> AppResult<()> {
+    download_cancellable(client, urls, dest, meta, task, label, None, on_progress).await
+}
+
+pub(crate) async fn download_cancellable<F: Fn(ProgressEvent)>(
+    client: &Client,
+    urls: &[String],
+    dest: &Path,
+    meta: &Value,
+    task: &str,
+    label: &str,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: &F,
+) -> AppResult<()> {
     let mut errors = Vec::new();
     for url in urls.iter().filter(|u| !u.is_empty()) {
-        match download_file_stream(client, url, dest, meta, task, label, on_progress).await {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(AppError::Other("用户已取消整合包安装".into()));
+        }
+        match download_file_stream(client, url, dest, meta, task, label, cancel_flag, on_progress)
+            .await
+        {
             Ok(()) => return Ok(()),
-            Err(err) => errors.push(err.to_string()),
+            Err(err) => {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(err);
+                }
+                errors.push(err.to_string());
+            }
         }
     }
     Err(AppError::Other(format!(
@@ -265,6 +290,30 @@ pub(crate) async fn download<F: Fn(ProgressEvent)>(
     )))
 }
 
+fn format_download_progress_label(label: &str, downloaded: usize, total: usize) -> String {
+    if label.is_empty() {
+        return String::new();
+    }
+    if total >= 1_048_576 {
+        format!(
+            "{label} ({:.1} / {:.1} MB)",
+            downloaded as f64 / 1_048_576.0,
+            total as f64 / 1_048_576.0
+        )
+    } else if total > 0 {
+        format!(
+            "{label} ({} / {} KB)",
+            (downloaded / 1024).max(1),
+            (total / 1024).max(1)
+        )
+    } else if downloaded > 0 {
+        format!("{label} ({:.1} MB)", downloaded as f64 / 1_048_576.0)
+    } else {
+        label.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_file_stream<F>(
     client: &Client,
     url: &str,
@@ -272,11 +321,15 @@ async fn download_file_stream<F>(
     meta: &Value,
     task: &str,
     label: &str,
+    cancel_flag: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<()>
 where
     F: Fn(ProgressEvent),
 {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(AppError::Other("用户已取消整合包安装".into()));
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -298,26 +351,51 @@ where
     let mut stream = resp.bytes_stream();
     let mut last_emit = Instant::now();
 
+    if !task.is_empty() {
+        on_progress(ProgressEvent::new(
+            task,
+            0,
+            if total > 0 { (total / 1024).max(1) } else { 100 },
+            format_download_progress_label(label, 0, total),
+        ));
+    }
+
     while let Some(chunk) = stream.next().await {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(AppError::Other("用户已取消整合包安装".into()));
+        }
         let bytes = chunk.map_err(|e| AppError::Other(format!("读取下载流失败: {e}")))?;
         file.write_all(&bytes)?;
         downloaded += bytes.len();
-        if last_emit.elapsed() >= Duration::from_millis(120) {
-            on_progress(ProgressEvent {
-                task: task.to_string(),
-                current: downloaded / 1024,
-                total: if total > 0 {
-                    total / 1024
+        if !task.is_empty() && last_emit.elapsed() >= Duration::from_millis(120) {
+            on_progress(ProgressEvent::new(
+                task,
+                downloaded / 1024,
+                if total > 0 {
+                    (total / 1024).max(1)
                 } else {
                     (downloaded / 1024).max(1)
                 },
-                label: label.to_string(),
-            });
+                format_download_progress_label(label, downloaded, total),
+            ));
             last_emit = Instant::now();
         }
     }
     file.flush()?;
     drop(file);
+    if !task.is_empty() {
+        let final_units = if total > 0 {
+            (total / 1024).max(1)
+        } else {
+            (downloaded / 1024).max(1)
+        };
+        on_progress(ProgressEvent::new(
+            task,
+            final_units,
+            final_units,
+            format_download_progress_label(label, downloaded, total),
+        ));
+    }
     if !verified(&tmp.0, meta)? {
         return Err(AppError::Other(format!("下载内容校验失败：{url}")));
     }
@@ -1298,6 +1376,7 @@ fn extract_forge_installer_into_version(
     Ok(version)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn add_loader<F: Fn(ProgressEvent)>(
     client: &Client,
     root: &Path,
@@ -1307,8 +1386,9 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     version: &str,
     local: Option<&Path>,
     mirror: &str,
+    cancel_flag: Option<&AtomicBool>,
     on_progress: &F,
-) -> AppResult<String> {
+) -> AppResult<(String, Option<TempFile>)> {
     validate_version_id(mc)?;
     if local.is_none() {
         validate_version_id(version)?;
@@ -1322,29 +1402,34 @@ async fn add_loader<F: Fn(ProgressEvent)>(
             }
             super::game_launcher::validate_metadata_paths(root, &profile)?;
             merge_loader_profile_into_version(doc, mc, kind, version, &profile);
-            Ok(version.into())
+            Ok((version.into(), None))
         }
         "forge" | "neoforge" => {
-            let tmp = TempFile(safe_join_under(
-                root,
-                &format!("{}.installer.jar", Uuid::new_v4()),
-            )?);
-            let path = if let Some(path) = local {
-                path
+            let mut downloaded_tmp: Option<TempFile> = None;
+            let path_buf: PathBuf = if let Some(path) = local {
+                path.to_path_buf()
             } else {
-                download(
+                let tmp = TempFile(safe_join_under(
+                    root,
+                    &format!("{}.installer.jar", Uuid::new_v4()),
+                )?);
+                download_cancellable(
                     client,
                     &installer_urls(kind, mc, version, mirror),
                     &tmp.0,
                     &json!({"installer":true}),
                     "install-version",
                     &format!("正在下载 {kind} {version} 安装包"),
+                    cancel_flag,
                     on_progress,
                 )
                 .await?;
-                &tmp.0
+                let p = tmp.0.clone();
+                downloaded_tmp = Some(tmp);
+                p
             };
-            extract_forge_installer_into_version(path, root, doc, mc, kind)
+            let ver = extract_forge_installer_into_version(&path_buf, root, doc, mc, kind)?;
+            Ok((ver, downloaded_tmp))
         }
         _ => Err(AppError::InvalidInput(format!("不支持此安装方式：{kind}"))),
     }
@@ -1358,9 +1443,32 @@ pub async fn install_new_version<F>(
     on_progress: F,
 ) -> AppResult<InstallVersionResult>
 where
-    F: Fn(ProgressEvent),
+    F: Fn(ProgressEvent) + Send + Sync + 'static,
+{
+    install_new_version_cancellable(db, data_dir, req, mirror, None, on_progress).await
+}
+
+pub async fn install_new_version_cancellable<F>(
+    db: &Database,
+    data_dir: &Path,
+    req: &InstallVersionRequest,
+    mirror: &str,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> AppResult<InstallVersionResult>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static,
 {
     let start = Instant::now();
+    let on_progress = Arc::new(on_progress);
+    let check_cancelled = || -> AppResult<()> {
+        if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(AppError::Other("用户已取消整合包安装".into()));
+        }
+        Ok(())
+    };
+    check_cancelled()?;
+
     let vname = req.version_name.trim();
     validate_version_id(&req.mc_version)?;
     let root = PathBuf::from(req.root_path.trim());
@@ -1390,21 +1498,23 @@ where
     let client = build_client()?;
     let mut notes = Vec::new();
 
-    // 1. Fetch manifest and locate target MC version JSON
-    on_progress(ProgressEvent {
-        task: "install-version".to_string(),
-        current: 1,
-        total: 5,
-        label: format!("正在获取 Minecraft {} 元数据...", req.mc_version),
-    });
+    // 1. Fetch manifest and locate target MC version JSON (0..=5%)
+    on_progress(ProgressEvent::new(
+        "install-version",
+        2,
+        100,
+        format!("正在获取 Minecraft {} 元数据...", req.mc_version),
+    ));
 
     let all_mc = fetch_remote_mc_versions(mirror).await?;
+    check_cancelled()?;
     let mc_entry = all_mc
         .into_iter()
         .find(|v| v.id == req.mc_version)
         .ok_or_else(|| AppError::NotFound(format!("未找到 Minecraft 版本 {}", req.mc_version)))?;
 
     let mut ver_doc = fetch_json(&client, &urls_for(&mc_entry.url, mirror)).await?;
+    check_cancelled()?;
     if !ver_doc.is_object() {
         return Err(AppError::Other("无效的版本配置".into()));
     }
@@ -1415,20 +1525,36 @@ where
     let url = meta["url"]
         .as_str()
         .ok_or_else(|| AppError::Other("缺少客户端 JAR 下载地址".into()))?;
-    download(
+
+    // 2. Download Minecraft client core (5..=30%)
+    let prog_client = on_progress.clone();
+    download_cancellable(
         &client,
         &urls_for(url, mirror),
         &safe_join_under(ver_dir, &format!("{vname}.jar"))?,
         meta,
         "install-version",
         "正在下载 Minecraft 客户端核心",
-        &on_progress,
+        cancel_flag.as_deref(),
+        &move |evt| {
+            let scaled = 5 + ((evt.current.saturating_mul(25)) / evt.total.max(1)).min(25);
+            prog_client(ProgressEvent::new("install-version", scaled, 100, evt.label));
+        },
     )
     .await?;
+    check_cancelled()?;
 
+    // 3. Loader integration + optional Forge/NeoForge processor patching (30..=90%)
     if !kind.is_empty() && kind != "none" {
         let version = req.loader_version.as_deref().unwrap_or("").trim();
-        let installed = add_loader(
+        on_progress(ProgressEvent::new(
+            "install-version",
+            31,
+            100,
+            format!("正在准备 {kind} {version} 加载器..."),
+        ));
+        let prog_loader = on_progress.clone();
+        let (installed, installer_tmp) = add_loader(
             &client,
             &root,
             &mut ver_doc,
@@ -1437,21 +1563,33 @@ where
             version,
             None,
             mirror,
-            &on_progress,
+            cancel_flag.as_deref(),
+            &move |evt| {
+                let scaled = 31 + ((evt.current.saturating_mul(12)) / evt.total.max(1)).min(12);
+                prog_loader(ProgressEvent::new("install-version", scaled, 100, evt.label));
+            },
         )
         .await?;
+        check_cancelled()?;
+        on_progress(ProgressEvent::new(
+            "install-version",
+            45,
+            100,
+            format!("已解析 {kind} {installed} 配置文件"),
+        ));
         notes.push(format!("已集成 {kind} {installed}"));
         if let Some((lk, lv, _)) =
             super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
         {
             match super::game_launcher::pick_best_java(db, data_dir, &req.mc_version, None, &ver_doc) {
                 Ok(java) => {
-                    on_progress(ProgressEvent {
-                        task: "install-version".into(),
-                        current: 3,
-                        total: 5,
-                        label: format!("正在初始化 {lk} {lv} 补丁运行库"),
-                    });
+                    on_progress(ProgressEvent::new(
+                        "install-version",
+                        46,
+                        100,
+                        format!("正在初始化 {lk} {lv} 补丁运行库..."),
+                    ));
+                    let prog_patch = on_progress.clone();
                     super::game_launcher::run_forge_installer_headless(
                         &client,
                         &java.path,
@@ -1461,6 +1599,15 @@ where
                         &req.mc_version,
                         mirror,
                         Some(vname),
+                        installer_tmp.as_ref().map(|t| t.0.as_path()),
+                        cancel_flag.as_ref(),
+                        move |pct, label, detail| {
+                            let scaled = 46 + ((pct.saturating_mul(44)) / 100).min(44);
+                            prog_patch(
+                                ProgressEvent::new("install-version", scaled, 100, label)
+                                    .with_detail(detail),
+                            );
+                        },
                     )
                     .await?;
                     if super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
@@ -1476,11 +1623,15 @@ where
                 Err(e) => return Err(e),
             }
         }
+        drop(installer_tmp);
     }
+
+    check_cancelled()?;
     let mods_dir = safe_join_under(if req.isolated { ver_dir } else { &root }, "mods")?;
     fs::create_dir_all(&mods_dir)?;
     let mut pending = None;
     if let Some(ver) = optifine {
+        let prog_of = on_progress.clone();
         pending = install_optifine(
             &client,
             &root,
@@ -1491,11 +1642,21 @@ where
             ver,
             None,
             matches!(kind.as_str(), "forge" | "neoforge"),
-            &on_progress,
+            &move |evt| {
+                let scaled = 90 + ((evt.current.saturating_mul(6)) / evt.total.max(1)).min(6);
+                prog_of(ProgressEvent::new("install-version", scaled, 100, evt.label));
+            },
         )
         .await?;
         notes.push(format!("已安装 OptiFine {ver}"));
     }
+
+    on_progress(ProgressEvent::new(
+        "install-version",
+        97,
+        100,
+        format!("正在写入版本 {vname} 配置..."),
+    ));
     write_version_json(
         &safe_join_under(ver_dir, &format!("{vname}.json"))?,
         &ver_doc,
@@ -1559,12 +1720,12 @@ where
         None
     };
 
-    on_progress(ProgressEvent {
-        task: "install-version".to_string(),
-        current: 5,
-        total: 5,
-        label: format!("版本 {vname} 安装完成"),
-    });
+    on_progress(ProgressEvent::new(
+        "install-version",
+        100,
+        100,
+        format!("版本 {vname} 安装完成"),
+    ));
 
     Ok(InstallVersionResult {
         version_id: vname.to_string(),
@@ -1783,9 +1944,11 @@ pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
             ver.unwrap_or(""),
             local,
             mirror,
+            None,
             &on_progress,
         )
         .await?
+        .0
     };
     backup_version_json(&path)?;
     write_version_json(&path, &doc)?;

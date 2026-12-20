@@ -77,12 +77,12 @@ where
             }
 
             let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            on_progress(ProgressEvent {
-                task: "import-jars".to_string(),
-                current: done,
+            on_progress(ProgressEvent::new(
+                "import-jars",
+                done,
                 total,
-                label: parsed.info.name.clone(),
-            });
+                parsed.info.name.clone(),
+            ));
 
             Ok(PreparedJar {
                 file_name: clean_name,

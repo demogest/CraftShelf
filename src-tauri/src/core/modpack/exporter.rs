@@ -266,12 +266,12 @@ where
     let online_prefer = req.package_mode.eq_ignore_ascii_case("online_prefer");
     let mut warnings = Vec::new();
 
-    on_progress(ProgressEvent {
-        task: "export-modpack".to_string(),
-        current: 5,
-        total: 100,
-        label: "正在收集要打包的模组与配置文件...".to_string(),
-    });
+    on_progress(ProgressEvent::new(
+        "export-modpack",
+        5,
+        100,
+        "正在收集要打包的模组与配置文件...",
+    ));
 
     // 1. Collect source mods and optional override files inside spawn_blocking
     let (mods_to_export, override_files, optifine_ver) = {
@@ -300,12 +300,12 @@ where
     if online_prefer && !mods_to_export.is_empty() {
         match format {
             ModpackFormat::Mrpack => {
-                on_progress(ProgressEvent {
-                    task: "export-modpack".to_string(),
-                    current: 15,
-                    total: 100,
-                    label: "正在反查 Modrinth 哈希以生成轻量下载清单...".to_string(),
-                });
+                on_progress(ProgressEvent::new(
+                    "export-modpack",
+                    15,
+                    100,
+                    "正在反查 Modrinth 哈希以生成轻量下载清单...",
+                ));
                 let paths: Vec<PathBuf> = mods_to_export.iter().map(|m| m.disk_path.clone()).collect();
                 let hashed: Vec<Option<(String, String, u64)>> =
                     tauri::async_runtime::spawn_blocking(move || {
@@ -364,12 +364,12 @@ where
             }
             ModpackFormat::Curseforge => {
                 if let Some(api_key) = get_curseforge_api_key(&db)? {
-                    on_progress(ProgressEvent {
-                        task: "export-modpack".to_string(),
-                        current: 15,
-                        total: 100,
-                        label: "正在计算 CurseForge 指纹并反查文件 ID...".to_string(),
-                    });
+                    on_progress(ProgressEvent::new(
+                        "export-modpack",
+                        15,
+                        100,
+                        "正在计算 CurseForge 指纹并反查文件 ID...",
+                    ));
                     let paths: Vec<PathBuf> = mods_to_export.iter().map(|m| m.disk_path.clone()).collect();
                     let fps: Vec<Option<u32>> = tauri::async_runtime::spawn_blocking(move || {
                         paths
@@ -444,12 +444,12 @@ where
         .await
         .map_err(|e| AppError::Other(format!("写入整合包压缩文件异常: {e}")))??;
 
-    on_progress(ProgressEvent {
-        task: "export-modpack".to_string(),
-        current: 100,
-        total: 100,
-        label: "整合包导出完成".to_string(),
-    });
+    on_progress(ProgressEvent::new(
+        "export-modpack",
+        100,
+        100,
+        "整合包导出完成",
+    ));
 
     Ok(ExportModpackResult {
         output_path: output_path.to_string_lossy().to_string(),
@@ -671,12 +671,12 @@ where
     let emit = |done_ref: &mut usize, label: String| {
         *done_ref += 1;
         let pct = 20 + ((*done_ref).saturating_mul(75) / total_steps.max(1));
-        on_progress(ProgressEvent {
-            task: "export-modpack".to_string(),
-            current: pct.min(95),
-            total: 100,
+        on_progress(ProgressEvent::new(
+            "export-modpack",
+            pct.min(95),
+            100,
             label,
-        });
+        ));
     };
 
     let mut bundled_mod_count = 0usize;

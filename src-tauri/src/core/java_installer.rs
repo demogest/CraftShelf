@@ -614,24 +614,24 @@ where
                     release.source_label
                 )
             };
-            on_progress(ProgressEvent {
-                task: TASK_INSTALL_JAVA.to_string(),
-                current: pct.min(80),
-                total: 100,
+            on_progress(ProgressEvent::new(
+                TASK_INSTALL_JAVA,
+                pct.min(80),
+                100,
                 label,
-            });
+            ));
         }
     }
     file.flush()?;
     drop(file);
 
     check_cancelled(cancel_flag)?;
-    on_progress(ProgressEvent {
-        task: TASK_INSTALL_JAVA.to_string(),
-        current: 81,
-        total: 100,
-        label: format!("正在校验 Java {} SHA-256 完整性...", release.major_version),
-    });
+    on_progress(ProgressEvent::new(
+        TASK_INSTALL_JAVA,
+        81,
+        100,
+        format!("正在校验 Java {} SHA-256 完整性...", release.major_version),
+    ));
 
     let actual_sha = hex::encode(hasher.finalize());
     if !actual_sha.eq_ignore_ascii_case(&release.sha256) {
@@ -858,12 +858,12 @@ where
             JavaSourceKind::Tuna => SOURCE_LABEL_TUNA,
             JavaSourceKind::Adoptium => SOURCE_LABEL_ADOPTIUM,
         };
-        on_progress(ProgressEvent {
-            task: TASK_INSTALL_JAVA.to_string(),
-            current: 2,
-            total: 100,
-            label: format!("正在从 {src_label} 解析 Java {major} 最新版本..."),
-        });
+        on_progress(ProgressEvent::new(
+            TASK_INSTALL_JAVA,
+            2,
+            100,
+            format!("正在从 {src_label} 解析 Java {major} 最新版本..."),
+        ));
 
         let release =
             match resolve_from_source(&meta_client, source, major, image_type, &cancel_flag).await {
@@ -896,12 +896,12 @@ where
         }
 
         check_cancelled(&cancel_flag)?;
-        on_progress(ProgressEvent {
-            task: TASK_INSTALL_JAVA.to_string(),
-            current: 85,
-            total: 100,
-            label: format!("正在安全解压 Java {} ({})...", major, release.full_version),
-        });
+        on_progress(ProgressEvent::new(
+            TASK_INSTALL_JAVA,
+            85,
+            100,
+            format!("正在安全解压 Java {} ({})...", major, release.full_version),
+        ));
 
         let stage = StagingDir::create(&install_root)?;
         let zip_path_for_extract = tmp_zip.0.clone();
@@ -950,12 +950,12 @@ where
             continue;
         }
 
-        on_progress(ProgressEvent {
-            task: TASK_INSTALL_JAVA.to_string(),
-            current: 95,
-            total: 100,
-            label: format!("正在完成 Java {} 安装与环境注册...", major),
-        });
+        on_progress(ProgressEvent::new(
+            TASK_INSTALL_JAVA,
+            95,
+            100,
+            format!("正在完成 Java {} 安装与环境注册...", major),
+        ));
 
         atomic_swap_directory(&stage.0, &target_dir)?;
 
@@ -1002,12 +1002,12 @@ where
             store_default_java_path(db, data_dir, Some(&runtime.path))?;
         }
 
-        on_progress(ProgressEvent {
-            task: TASK_INSTALL_JAVA.to_string(),
-            current: 100,
-            total: 100,
-            label: format!("Java {} ({}) 安装完成", runtime.major_version, runtime.full_version),
-        });
+        on_progress(ProgressEvent::new(
+            TASK_INSTALL_JAVA,
+            100,
+            100,
+            format!("Java {} ({}) 安装完成", runtime.major_version, runtime.full_version),
+        ));
 
         return Ok(InstallJavaResult {
             runtime,

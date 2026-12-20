@@ -974,6 +974,15 @@
   }
 }
 
+@keyframes progressShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
 .animate-fade-in {
   animation: fadeIn 0.18s ease-out both;
 }
