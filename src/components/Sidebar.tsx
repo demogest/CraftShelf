@@ -6,6 +6,7 @@ import {
   FolderOpen,
   FolderUp,
   Gamepad2,
+  Link2,
   Package,
   Plus,
   Radar,
@@ -77,6 +78,7 @@ export function Sidebar({
   const config = useAppStore((s) => s.config);
   const presets = useAppStore((s) => s.presets);
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
+  const openLinkImportModal = useAppStore((s) => s.openLinkImportModal);
   const activeView = useAppStore((s) => s.activeView);
   const accounts = useAppStore((s) => s.accounts);
   const avatarVersion = useAppStore((s) => s.avatarVersion);
@@ -290,6 +292,10 @@ export function Sidebar({
           )}
         </div>
       </div>
+
+      <button type="button" className="btn btn-ghost mx-2 my-1 shrink-0 justify-start" onClick={openLinkImportModal}>
+        <Link2 /> 链接导入
+      </button>
 
       {/* Bottom: Compact 48px Account Row */}
       <div className="h-12 shrink-0 px-2 border-t border-[var(--border-subtle)] flex items-center">

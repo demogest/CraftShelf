@@ -1,11 +1,14 @@
 use crate::core::{app_config, dep_resolver, marketplace};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppConfig, ApplyUpdateItem, ApplyUpdatesResult, DependencyPlan, InstallMarketItemRequest,
-    InstallMarketItemResult, MarketSearchRequest, MarketSearchResult, MarketVersionFile,
-    ModUpdateItem, ResolveDependenciesRequest, ResolvedDependencyItem,
+    AppConfig, ApplyUpdateItem, ApplyUpdatesResult, DependencyPlan, DownloadMarketModpackRequest,
+    InstallMarketItemRequest, InstallMarketItemResult, MarketSearchRequest, MarketSearchResult,
+    MarketVersionFile, ModUpdateItem, ModpackPreview, ResolveDependenciesRequest,
+    ResolvedDependencyItem, WorldSaveInfo,
 };
 use crate::AppState;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
@@ -173,6 +176,7 @@ pub async fn install_resolved_dependencies(
                 icon_url: dep.icon_url.clone(),
                 target_kind: "preset".to_string(),
                 target_preset_id: Some(preset_id.clone()),
+                target_save_name: None,
                 target_version_dir: None,
                 target_mods_dir: None,
                 auto_sync_preset: false,
@@ -228,4 +232,66 @@ pub async fn install_resolved_dependencies(
         synced_to_game,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+#[tauri::command]
+pub fn list_version_saves(version_dir: String) -> AppResult<Vec<WorldSaveInfo>> {
+    marketplace::list_version_saves(std::path::Path::new(&version_dir))
+}
+
+// Release the slot even when the command future is dropped during download.
+struct DownloadGuard<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
+
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn download_market_modpack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: DownloadMarketModpackRequest,
+) -> AppResult<ModpackPreview> {
+    let key = app_config::get_curseforge_api_key(&state.db)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state
+            .market_modpack_download_cancel
+            .lock()
+            .map_err(|_| AppError::Other("下载状态锁异常".into()))?;
+        if slot.is_some() {
+            return Err(AppError::InvalidInput(
+                "当前已有整合包正在下载，请等待完成或先取消。".into(),
+            ));
+        }
+        *slot = Some(cancel.clone());
+    }
+    let _guard = DownloadGuard(&state.market_modpack_download_cancel);
+    marketplace::download_market_modpack(
+        state.db.clone(),
+        state.storage.clone(),
+        cancel,
+        req,
+        key.as_deref(),
+        |event| {
+            let _ = app.emit("task-progress", event);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_market_modpack_download(state: State<'_, AppState>) -> AppResult<bool> {
+    let slot = state
+        .market_modpack_download_cancel
+        .lock()
+        .map_err(|_| AppError::Other("下载状态锁异常".into()))?;
+    if let Some(flag) = slot.as_ref() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(slot.is_some())
 }

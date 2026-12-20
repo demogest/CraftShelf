@@ -8,8 +8,10 @@ pub mod models;
 mod tests;
 
 use crate::core::game_launcher::RunningGameRegistry;
+use crate::core::protocol_handler::extract_deep_link_from_args;
 use crate::core::storage::{resolve_effective_data_dir, CasStorage};
 use crate::db::Database;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{Emitter, Manager};
@@ -23,15 +25,51 @@ pub struct AppState {
     pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub pending_deep_links: Arc<Mutex<VecDeque<String>>>,
+    pub frontend_ready: Arc<AtomicBool>,
+    pub market_modpack_download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub modpack_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    // The single-instance callback may arrive before setup manages AppState.
+    let pending_deep_links = Arc::new(Mutex::new(VecDeque::new()));
+    let frontend_ready = Arc::new(AtomicBool::new(false));
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = {
+        let pending = pending_deep_links.clone();
+        let ready = frontend_ready.clone();
+        builder.plugin(tauri_plugin_single_instance::init(
+            move |app, argv, _cwd| {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                if let Some(url) = extract_deep_link_from_args(argv.into_iter().skip(1)) {
+                    // Serialize the readiness check with the initial drain.
+                    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if ready.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(queue);
+                        if let Err(err) = app.emit("deep-link-received", url) {
+                            eprintln!("发送深链事件失败: {err}");
+                        }
+                    } else {
+                        queue.push_back(url);
+                    }
+                }
+            },
+        ))
+    };
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(url) = extract_deep_link_from_args(std::env::args().skip(1)) {
+                pending_deep_links.lock().unwrap_or_else(|e| e.into_inner()).push_front(url);
+            }
             let default_app_data = app
                 .path()
                 .app_data_dir()
@@ -57,6 +95,7 @@ pub fn run() {
 
             let db_arc = Arc::new(db);
             let storage_arc = Arc::new(storage);
+            crate::core::marketplace::cleanup_stale_tmp_modpacks(&storage_arc);
             let sync_lock = Arc::new(Mutex::new(()));
             let cas_lock = Arc::new(RwLock::new(()));
 
@@ -93,6 +132,9 @@ pub fn run() {
                 java_install_cancel: Arc::new(Mutex::new(None)),
                 ms_login_cancel: Arc::new(Mutex::new(None)),
                 app_update_cancel: Arc::new(Mutex::new(None)),
+                pending_deep_links,
+                frontend_ready,
+                market_modpack_download_cancel: Arc::new(Mutex::new(None)),
                 modpack_install_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
@@ -216,6 +258,15 @@ pub fn run() {
             commands::versions::install_game_version,
             commands::versions::attach_version_addon,
             commands::versions::remove_version_addon,
+            commands::protocol::get_protocol_handler_statuses,
+            commands::protocol::register_protocol_handler,
+            commands::protocol::unregister_protocol_handler,
+            commands::protocol::set_protocol_prompt_dismissed,
+            commands::protocol::take_pending_deep_links,
+            commands::protocol::resolve_external_link,
+            commands::market::list_version_saves,
+            commands::market::download_market_modpack,
+            commands::market::cancel_market_modpack_download,
             commands::market::set_curseforge_api_key,
             commands::market::search_market,
             commands::market::get_market_project_versions,

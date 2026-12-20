@@ -14,13 +14,13 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
-import type { DependencyPlan, MarketProject, MarketVersionFile } from "../../types";
+import type { DependencyPlan, MarketProject, MarketVersionFile, WorldSaveInfo } from "../../types";
 import { formatBytes, formatCount, formatDateTime, getAvatarGradient } from "../../utils/format";
-import type { InstallTargetOption } from "../DiscoverView";
+import { buildInstallTargetOptions, type InstallTargetOption } from "../../utils/installTargets";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ProjectDetailModalProps {
@@ -29,13 +29,23 @@ interface ProjectDetailModalProps {
   defaultMcVersion: string;
   defaultLoader: string;
   onClose: () => void;
+  allowTargetSwitch?: boolean;
+  initialVersionId?: string | null;
+  pinnedVersion?: MarketVersionFile | null;
+  supportsModMode?: boolean;
+  supportsDatapackMode?: boolean;
 }
 
 export function ProjectDetailModal({
   project,
-  target,
-  defaultMcVersion,
-  defaultLoader,
+  target: initialTarget,
+  defaultMcVersion: initialMcVersion,
+  defaultLoader: initialLoader,
+  allowTargetSwitch = false,
+  initialVersionId,
+  pinnedVersion,
+  supportsModMode,
+  supportsDatapackMode,
   onClose,
 }: ProjectDetailModalProps) {
   const config = useAppStore((s) => s.config);
@@ -43,11 +53,55 @@ export function ProjectDetailModal({
   const setProgress = useAppStore((s) => s.setProgress);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
+  const openPreview = useAppStore((s) => s.openModpackPreviewFromData);
+  const presets = useAppStore((s) => s.presets);
+  const installedVersions = useAppStore((s) => s.installedVersions);
+  const scanning = useAppStore((s) => s.versionsLoading || s.envLoading);
+
+  const [projectType, setProjectType] = useState(project.projectType);
+  const isModpack = projectType === "modpack";
+  const progress = useAppStore((s) => isModpack && s.progress?.task === "market-download" ? s.progress : null);
+  const isDatapack = projectType === "datapack";
+  const needsVersion = isDatapack || projectType === "shader" || projectType === "resourcepack";
+  const [targetValue, setTargetValue] = useState(initialTarget.value);
+  const targets = useMemo(() => {
+    const all = buildInstallTargetOptions(presets, installedVersions);
+    return needsVersion ? all.filter((o) => o.kind === "version") : all;
+  }, [presets, installedVersions, needsVersion]);
+  const target = allowTargetSwitch
+    ? targets.find((o) => o.value === targetValue) ?? targets[0] ?? initialTarget
+    : initialTarget;
+  const defaultMcVersion = allowTargetSwitch ? target.mcVersion : initialMcVersion;
+  const defaultLoader = allowTargetSwitch ? target.loader : initialLoader;
+  const missingVersionDirForPack = needsVersion && !target.versionDir;
+  const saveDir = isDatapack ? target.versionDir : null;
+  const [saves, setSaves] = useState<WorldSaveInfo[] | null>(null);
+  const [saveName, setSaveName] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveRetry, setSaveRetry] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSaves(null);
+    setSaveName("");
+    setSaveError(null);
+    if (!saveDir) return;
+    api.listVersionSaves(saveDir).then((worlds) => {
+      if (cancelled) return;
+      setSaves(worlds);
+      setSaveName(worlds[0]?.folderName ?? "");
+    }).catch((e) => {
+      if (!cancelled) setSaveError(String(e));
+    });
+    return () => { cancelled = true; };
+  }, [saveDir, saveRetry]);
 
   const [versions, setVersions] = useState<MarketVersionFile[]>([]);
   const [loading, setLoading] = useState(true);
-  const [showAllVersions, setShowAllVersions] = useState(false);
-  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
+  const [showAllVersions, setShowAllVersions] = useState(isModpack || (!!initialVersionId && !pinnedVersion));
+  const pinnedId = pinnedVersion?.versionId ?? initialVersionId;
+  const [selectedVersionId, setSelectedVersionId] = useState(pinnedId);
+  const [cancelling, setCancelling] = useState(false);
 
   const [depPlan, setDepPlan] = useState<DependencyPlan | null>(null);
   const [depError, setDepError] = useState<string | null>(null);
@@ -70,25 +124,26 @@ export function ProjectDetailModal({
     let cancelled = false;
     setLoading(true);
     setVersions([]);
-    setSelectedVersionId(null);
+    const loader = isDatapack && project.source === "modrinth"
+      ? "datapack"
+      : !showAllVersions && projectType === "mod" && defaultLoader !== "all" ? defaultLoader : null;
     api
       .getMarketProjectVersions({
         source: project.source,
         projectId: project.id,
         mcVersion: showAllVersions ? null : defaultMcVersion.trim() || null,
-        loader:
-          showAllVersions || project.projectType !== "mod" || defaultLoader === "all"
-            ? null
-            : defaultLoader,
-        targetPresetId: target.presetId,
+        loader,
+        targetPresetId: projectType === "mod" ? target.presetId : null,
       })
       .then((list) => {
         if (cancelled) return;
-        setVersions(list);
-        setSelectedVersionId(list[0]?.versionId ?? null);
+        const pin = pinnedVersion ?? list.find((v) => v.versionId === pinnedId);
+        setVersions(pin ? [pin, ...list.filter((v) => v.versionId !== pin.versionId)] : list);
       })
       .catch((e) => {
-        if (!cancelled) pushToast("error", `拉取文件列表失败: ${String(e)}`);
+        if (cancelled) return;
+        if (pinnedVersion) setVersions([pinnedVersion]);
+        pushToast("error", `拉取文件列表失败: ${String(e)}`);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -99,7 +154,10 @@ export function ProjectDetailModal({
   }, [
     project.source,
     project.id,
-    project.projectType,
+    projectType,
+    isDatapack,
+    pinnedVersion,
+    pinnedId,
     showAllVersions,
     defaultMcVersion,
     defaultLoader,
@@ -107,9 +165,18 @@ export function ProjectDetailModal({
     pushToast,
   ]);
 
-  const chosen = versions.find((v) => v.versionId === selectedVersionId) ?? versions[0] ?? null;
+  const pinMissing = !!pinnedId && !versions.some((v) => v.versionId === pinnedId);
+  const chosen = versions.find((v) => v.versionId === selectedVersionId) ??
+    (pinMissing ? null : versions[0] ?? null);
+  const wrongFormat = !!chosen && (isDatapack
+    ? !chosen.fileName.toLowerCase().endsWith(".zip")
+    : projectType === "mod" && !!supportsDatapackMode && !chosen.fileName.toLowerCase().endsWith(".jar"));
 
   const trimmedDefaultMc = defaultMcVersion.trim();
+  const pinMismatch = chosen && chosen.versionId === pinnedId && !isModpack && (
+    (trimmedDefaultMc && chosen.gameVersions.length > 0 && !chosen.gameVersions.includes(trimmedDefaultMc)) ||
+    (projectType === "mod" && defaultLoader !== "all" && chosen.loaders.length > 0 && !chosen.loaders.includes(defaultLoader))
+  );
   const effectiveMcVersion = chosen
     ? !showAllVersions && trimmedDefaultMc && chosen.gameVersions.includes(trimmedDefaultMc)
       ? trimmedDefaultMc
@@ -123,7 +190,8 @@ export function ProjectDetailModal({
 
   // Live recursive dependency resolution whenever chosen version changes!
   useEffect(() => {
-    if (!chosen || project.projectType !== "mod") {
+    if (!chosen || projectType !== "mod" || wrongFormat) {
+      setResolvingDeps(false);
       setDepPlan(null);
       setDepError(null);
       setCheckedDepKeys(new Set());
@@ -131,6 +199,7 @@ export function ProjectDetailModal({
     }
     let cancelled = false;
     setResolvingDeps(true);
+    setDepPlan(null);
     setDepError(null);
     api
       .resolveMarketDependencies({
@@ -178,7 +247,8 @@ export function ProjectDetailModal({
     project.source,
     project.id,
     project.name,
-    project.projectType,
+    projectType,
+    wrongFormat,
     effectiveMcVersion,
     effectiveLoader,
     target.kind,
@@ -206,24 +276,41 @@ export function ProjectDetailModal({
   const isTargetPresetActive =
     target.kind === "preset" && target.presetId != null && config?.activePresetId === target.presetId;
 
-  const isShaderOrPack = project.projectType === "shader" || project.projectType === "resourcepack";
-  const missingVersionDirForPack = isShaderOrPack && !target.versionDir;
+  const cancelDownload = async () => {
+    setCancelling(true);
+    try {
+      if (!await api.cancelMarketModpackDownload()) setCancelling(false);
+    } catch (e) {
+      setCancelling(false);
+      pushToast("error", `取消下载失败：${String(e)}`);
+    }
+  };
 
   const handleInstall = async () => {
     if (!chosen || !chosen.downloadUrl) {
       pushToast("error", "该版本未提供直链，请点击「原站页面」在浏览器下载后拖入窗口");
       return;
     }
-    if (missingVersionDirForPack) {
-      pushToast("info", "安装光影/材质包请在市场顶部将「安装目标」切换为具体的游戏版本");
-      return;
-    }
+    if (missingVersionDirForPack || wrongFormat || (isDatapack && !saves)) return;
     setInstalling(true);
     try {
+      if (isModpack) {
+        setProgress(null);
+        const preview = await api.downloadMarketModpack({
+          source: project.source,
+          projectId: project.id,
+          versionId: chosen.versionId,
+          fileName: chosen.fileName,
+          downloadUrl: chosen.downloadUrl,
+        });
+        openPreview(preview);
+        onClose();
+        return;
+      }
       const res = await api.installMarketItem({
         source: project.source,
         projectId: project.id,
-        projectType: project.projectType,
+        projectType,
         versionId: chosen.versionId,
         fileName: chosen.fileName,
         downloadUrl: chosen.downloadUrl,
@@ -231,14 +318,14 @@ export function ProjectDetailModal({
         targetKind: target.kind,
         targetPresetId: target.presetId,
         targetVersionDir: target.versionDir,
+        targetSaveName: isDatapack ? saveName || null : undefined,
         targetModsDir: target.modsDir,
         autoSyncPreset: autoSync,
-        installDependencies: installDeps,
-        selectedDependencies: installDeps && depPlan ? selectedDepObjects : null,
+        installDependencies: projectType === "mod" && installDeps,
+        selectedDependencies: projectType === "mod" && installDeps && depPlan ? selectedDepObjects : null,
         mcVersion: effectiveMcVersion,
         loader: effectiveLoader,
       });
-      setProgress(null);
       await refreshAll();
       if (target.kind === "version") {
         await refreshInstalledVersions();
@@ -269,9 +356,11 @@ export function ProjectDetailModal({
       }
       onClose();
     } catch (e) {
-      setProgress(null);
-      pushToast("error", `下载安装失败: ${String(e)}`);
+      if (isModpack && String(e).includes("已取消")) pushToast("info", "整合包下载已取消");
+      else pushToast("error", `下载安装失败: ${String(e)}`);
     } finally {
+      setProgress(null);
+      setCancelling(false);
       setInstalling(false);
     }
   };
@@ -359,39 +448,89 @@ export function ProjectDetailModal({
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" aria-label="关闭" onClick={onClose} className="modal-close">
+            <button type="button" autoFocus={allowTargetSwitch} aria-label="关闭" disabled={installing} onClick={onClose} className="modal-close">
               <X />
             </button>
           </Tooltip>
         </div>
 
         {/* Body */}
-        <div className="modal-body space-y-5">
-          {/* Target Banner */}
-          <div className="well px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-            <span className="flex items-center gap-2 min-w-0 text-[var(--text-secondary)]">
-              <Layers className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
-              <span className="shrink-0">安装目标</span>
-              <strong className="font-semibold text-[var(--text-primary)] truncate" title={target.label}>
-                {target.label}
-              </strong>
-            </span>
-            <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] select-none">
-              <input
-                type="checkbox"
-                checked={showAllVersions}
-                onChange={(e) => setShowAllVersions(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              显示全部版本（不限筛选）
-            </label>
-          </div>
+        <div className="modal-body space-y-5" inert={installing}>
+          {supportsModMode && supportsDatapackMode && (
+            <div className="well inline-flex p-1 gap-1" role="group" aria-label="安装方式">
+              {["mod", "datapack"].map((mode) => (
+                <button key={mode} type="button" aria-pressed={projectType === mode}
+                  className={`btn btn-sm ${projectType === mode ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setProjectType(mode)}>
+                  {mode === "mod" ? "作为模组安装" : "作为数据包安装"}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {!isModpack && (
+            <div className="well px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex flex-1 items-center gap-2 min-w-0 text-[var(--text-secondary)]">
+                <Layers className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
+                <span className="shrink-0">安装目标</span>
+                {allowTargetSwitch ? (
+                  <select aria-label="安装目标" className="input input-sm min-w-0 truncate"
+                    value={targets.length ? target.value : ""} disabled={!targets.length}
+                    onChange={(e) => setTargetValue(e.target.value)}>
+                    {!targets.length && <option value="">{scanning ? "正在扫描…" : "暂无游戏版本"}</option>}
+                    {targets.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                ) : (
+                  <strong className="font-semibold text-[var(--text-primary)] truncate" title={target.label}>
+                    {target.label}
+                  </strong>
+                )}
+              </div>
+              <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-[var(--text-secondary)] select-none">
+                <input type="checkbox" checked={showAllVersions} className="accent-[var(--accent)]"
+                  onChange={(e) => setShowAllVersions(e.target.checked)} />
+                {isDatapack ? "不限 MC 版本" : "显示全部版本（不限筛选）"}
+              </label>
+              {saveDir && (
+                <div className="w-full space-y-1.5">
+                  <label className="flex items-center gap-2">
+                    <span className="shrink-0">目标存档</span>
+                    <select className="input input-sm min-w-0 truncate" value={saveName} disabled={!saves}
+                      onChange={(e) => setSaveName(e.target.value)}>
+                      {!saves ? <option value="">{saveError ? "无法读取存档" : "正在读取存档…"}</option> : (
+                        <>
+                          {saves.map(({ folderName }) => (
+                            <option key={folderName} value={folderName}>saves/{folderName}/datapacks/</option>
+                          ))}
+                          <option value="">全局数据包目录 (datapacks/)</option>
+                        </>
+                      )}
+                    </select>
+                  </label>
+                  {saveError && (
+                    <div className="callout callout-danger" role="alert">
+                      <span className="flex-1 break-all">{saveError}</span>
+                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSaveRetry((n) => n + 1)}>
+                        重试
+                      </button>
+                    </div>
+                  )}
+                  {saves && !saveName && (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {!saves.length && "此版本尚无存档。"}全局目录中的数据包需要全局加载模组，或手动移入存档后才会生效。
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {missingVersionDirForPack && (
             <div className="callout callout-warning" role="alert">
               <AlertTriangle />
-              <span>
-                当前安装目标为「{target.label}」；下载光影/材质包时，请先在市场顶部将「安装目标」切换为具体的游戏版本目录。
+              <span>{allowTargetSwitch
+                ? scanning ? "正在扫描已安装的游戏版本…" : "请先在「游戏版本」中安装游戏，或添加已有游戏目录。"
+                : "请先在市场顶部将「安装目标」切换为具体的游戏版本。"}
               </span>
             </div>
           )}
@@ -407,6 +546,19 @@ export function ProjectDetailModal({
               {!loading && <span className="badge tabular-nums">{versions.length}</span>}
             </h3>
 
+            {!loading && pinMissing && (
+              <p className="callout callout-warning" role="alert">未找到链接指定版本，请手动选择其他版本。</p>
+            )}
+            {pinMismatch && !wrongFormat && (
+              <p className="callout callout-warning" role="alert">
+                链接指定版本与当前安装目标的 MC 版本或加载器不匹配，请检查目标或选择其他文件。
+              </p>
+            )}
+            {wrongFormat && (
+              <p className="callout callout-warning" role="alert">
+                当前文件不适用于此安装方式，请选择 {isDatapack ? ".zip 数据包" : ".jar 模组"}。
+              </p>
+            )}
             {loading ? (
               <div className="well divide-y divide-[var(--border-subtle)] overflow-hidden" role="status" aria-label="正在获取匹配版本">
                 {[0, 1, 2].map((i) => (
@@ -423,7 +575,8 @@ export function ProjectDetailModal({
               <div className="well empty-state py-6">
                 <div className="empty-state-title">没有匹配的文件</div>
                 <p className="text-[11px]">
-                  当前筛选条件（MC {defaultMcVersion || "全部"} / {defaultLoader}）下没有匹配的文件
+                  {showAllVersions ? "此项目暂无可用文件" :
+                    `当前筛选条件（MC ${defaultMcVersion || "全部"} / ${isDatapack ? "datapack" : defaultLoader}）下没有匹配的文件`}
                 </p>
                 {!showAllVersions && (
                   <button
@@ -461,6 +614,7 @@ export function ProjectDetailModal({
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className={`${relClass} uppercase shrink-0`}>{v.releaseType}</span>
+                          {v.versionId === pinnedId && <span className="badge badge-info shrink-0">链接指定版本</span>}
                           <span className="font-medium text-[var(--text-primary)] truncate" title={v.name}>
                             {v.name}
                           </span>
@@ -470,9 +624,16 @@ export function ProjectDetailModal({
                           <span className="truncate" title={v.fileName}>
                             {v.fileName}
                           </span>
-                          <span aria-hidden="true" className="shrink-0">·</span>
-                          <span className="shrink-0">{v.gameVersions.slice(0, 3).join(", ")}</span>
+                          {!isModpack && <span className="shrink-0">· {v.gameVersions.slice(0, 3).join(", ")}</span>}
                         </div>
+                        {isModpack && (
+                          <div className="flex flex-wrap gap-1">
+                            <span className="badge" title={v.gameVersions.join(", ")}>
+                              MC {v.gameVersions.slice(0, 3).join(", ") || "未知"}
+                            </span>
+                            {v.loaders.map((loader) => <span key={loader} className="badge badge-info">{loader}</span>)}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right shrink-0 text-[11px] leading-4 text-[var(--text-muted)] tabular-nums">
                         <div className="text-[var(--text-secondary)]">{formatBytes(v.fileSize)}</div>
@@ -488,7 +649,7 @@ export function ProjectDetailModal({
           </section>
 
           {/* Live Recursive Dependency Resolution Panel */}
-          {chosen && project.projectType === "mod" && (
+          {chosen && projectType === "mod" && !wrongFormat && (
             <section
               className="space-y-2.5 pt-5 border-t border-[var(--border-subtle)]"
               aria-labelledby="project-deps-heading"
@@ -752,7 +913,7 @@ export function ProjectDetailModal({
           )}
 
           {/* Auto Sync Option */}
-          {isTargetPresetActive && project.projectType === "mod" && (
+          {isTargetPresetActive && projectType === "mod" && (
             <label className="callout callout-success items-center cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -766,39 +927,54 @@ export function ProjectDetailModal({
         </div>
 
         {/* Footer */}
-        <div className="modal-footer">
-          <span className="mr-auto min-w-0 truncate text-[11px] text-[var(--text-muted)]">
-            {chosen && project.projectType === "mod" && installDeps && selectedDepObjects.length > 0
-              ? `本次将安装主模组 + ${selectedDepObjects.length} 个勾选的前置模组`
-              : ""}
-          </span>
-          <button type="button" onClick={onClose} className="btn btn-ghost">
-            关闭
-          </button>
-          <Tooltip
-            content={
-              missingVersionDirForPack && !installing
-                ? "请先在市场顶部将「安装目标」切换为具体的游戏版本"
-                : null
-            }
-          >
-            <span className="inline-flex">
-              <button
-                type="button"
-                disabled={loading || installing || !chosen || missingVersionDirForPack || resolvingDeps}
-                onClick={() => void handleInstall()}
-                className="btn btn-primary"
-              >
-                {installing ? <Loader2 className="animate-spin" /> : <Download />}
-                {installing
-                  ? "正在下载安装..."
-                  : selectedDepObjects.length > 0
-                    ? `下载并安装 (含 ${selectedDepObjects.length} 前置)`
-                    : "立即下载并安装"}
-              </button>
+        {isModpack && installing ? (
+          <div className="modal-footer">
+            <div className="flex-1 min-w-0 space-y-1.5">
+              <p className="truncate text-xs text-[var(--text-secondary)]" role="status">
+                {cancelling ? "正在取消下载…" : progress?.label || "正在准备整合包下载…"}
+              </p>
+              <progress aria-label="整合包下载进度" className="block w-full h-1.5 accent-[var(--accent)]"
+                value={progress?.current} max={progress?.total || 100} />
+            </div>
+            <button type="button" className="btn btn-danger-soft" disabled={cancelling}
+              onClick={() => void cancelDownload()}>取消下载</button>
+          </div>
+        ) : (
+          <div className="modal-footer">
+            <span className="mr-auto min-w-0 truncate text-[11px] text-[var(--text-muted)]">
+              {chosen && projectType === "mod" && installDeps && selectedDepObjects.length > 0
+                ? `本次将安装主模组 + ${selectedDepObjects.length} 个勾选的前置模组`
+                : ""}
             </span>
-          </Tooltip>
-        </div>
+            <button type="button" disabled={installing} onClick={onClose} className="btn btn-ghost">
+              关闭
+            </button>
+            <Tooltip
+              content={
+                missingVersionDirForPack && !installing
+                  ? "请先选择具体的游戏版本"
+                  : null
+              }
+            >
+              <span className="inline-flex">
+                <button
+                  type="button"
+                  disabled={loading || installing || !chosen || missingVersionDirForPack || resolvingDeps ||
+                    wrongFormat || (isDatapack && !saves)}
+                  onClick={() => void handleInstall()}
+                  className="btn btn-primary"
+                >
+                  {installing ? <Loader2 className="animate-spin" /> : <Download />}
+                  {isModpack ? "下载并导入整合包" : installing
+                    ? "正在下载安装..."
+                    : selectedDepObjects.length > 0
+                      ? `下载并安装 (含 ${selectedDepObjects.length} 前置)`
+                      : "立即下载并安装"}
+                </button>
+              </span>
+            </Tooltip>
+          </div>
+        )}
       </div>
     </div>
   );

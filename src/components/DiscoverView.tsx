@@ -10,6 +10,7 @@ import {
   Heart,
   Info,
   KeyRound,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
@@ -24,6 +25,8 @@ import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { MarketProject, MarketSearchResult } from "../types";
 import { formatCount } from "../utils/format";
+import { isSupportedExternalLink } from "../utils/externalLinks";
+import { buildInstallTargetOptions, normalizeMarketLoader } from "../utils/installTargets";
 import { BatchInstallModal, projectQueueKey } from "./modals/BatchInstallModal";
 import { ProjectDetailModal } from "./modals/ProjectDetailModal";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -46,25 +49,7 @@ const QUICK_MC = ["", "1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.2", "1.18.2"
 const FILTER_SELECT =
   "input h-7 w-auto pr-2 text-xs bg-[var(--bg-surface)] shrink-0";
 
-function normalizeMarketLoader(raw: string): string {
-  const lower = raw.trim().toLowerCase();
-  if (lower === "forge-legacy") return "forge";
-  if (lower === "fabric" || lower === "neoforge" || lower === "forge" || lower === "quilt") {
-    return lower;
-  }
-  return "all";
-}
-
-export interface InstallTargetOption {
-  value: string;
-  label: string;
-  kind: "preset" | "version" | "library";
-  presetId: string | null;
-  versionDir: string | null;
-  modsDir: string | null;
-  mcVersion: string;
-  loader: string;
-}
+export type { InstallTargetOption } from "../utils/installTargets";
 
 export function DiscoverView() {
   const config = useAppStore((s) => s.config);
@@ -72,49 +57,14 @@ export function DiscoverView() {
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
   const installedVersions = useAppStore((s) => s.installedVersions);
   const openSettings = useAppStore((s) => s.openSettings);
+  const openLinkImportModal = useAppStore((s) => s.openLinkImportModal);
+  const handleExternalLink = useAppStore((s) => s.handleExternalLink);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const targetOptions = useMemo<InstallTargetOption[]>(() => {
-    const opts: InstallTargetOption[] = [];
-    for (const p of presets) {
-      opts.push({
-        value: `preset:${p.id}`,
-        label: `预设 · ${p.name}${p.mcVersion ? ` (${p.mcVersion})` : ""}`,
-        kind: "preset",
-        presetId: p.id,
-        versionDir: null,
-        modsDir: null,
-        mcVersion: p.mcVersion || "",
-        loader: normalizeMarketLoader(p.loader || "all"),
-      });
-    }
-    for (const v of installedVersions) {
-      const mainLoader =
-        v.addons.find((a) => ["fabric", "neoforge", "forge", "quilt"].includes(a.kind))?.kind ??
-        "all";
-      opts.push({
-        value: `version:${v.id}`,
-        label: `游戏版本 · ${v.id} (MC ${v.mcVersion})`,
-        kind: "version",
-        presetId: null,
-        versionDir: v.isIsolated ? v.versionDir : v.rootPath,
-        modsDir: v.modsDir,
-        mcVersion: v.mcVersion,
-        loader: mainLoader,
-      });
-    }
-    opts.push({
-      value: "library",
-      label: "仅下载至中央模组库",
-      kind: "library",
-      presetId: null,
-      versionDir: null,
-      modsDir: null,
-      mcVersion: "",
-      loader: "all",
-    });
-    return opts;
-  }, [presets, installedVersions]);
+  const targetOptions = useMemo(
+    () => buildInstallTargetOptions(presets, installedVersions),
+    [presets, installedVersions],
+  );
 
   const defaultTargetValue = useMemo(() => {
     if (selectedPresetId && targetOptions.some((o) => o.value === `preset:${selectedPresetId}`)) {
@@ -250,6 +200,11 @@ export function DiscoverView() {
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmed = query.trim();
+    if (isSupportedExternalLink(trimmed)) {
+      void handleExternalLink(trimmed);
+      return;
+    }
     if (committedQuery === query && page === 1) {
       setSearchNonce((n) => n + 1);
     } else {
@@ -289,7 +244,7 @@ export function DiscoverView() {
         <form
           onSubmit={handleSearchSubmit}
           role="search"
-          className="flex items-center gap-1.5 flex-1 min-w-[260px] max-w-[590px]"
+          className="flex items-center gap-1.5 flex-1 min-w-0 max-w-[590px]"
         >
           <div className="relative flex-1 min-w-0">
             <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -299,7 +254,7 @@ export function DiscoverView() {
               onChange={(e) => setQuery(e.target.value)}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setSearchFocused(false)}
-              placeholder="搜索模组、光影或材质（支持中文名如：机械动力 / 钠）..."
+              placeholder="搜索模组、光影或材质，或粘贴资源链接..."
               aria-label="搜索在线资源"
               className="input h-8 pl-8 pr-7 bg-[var(--bg-elevated)]"
             />
@@ -325,6 +280,9 @@ export function DiscoverView() {
           </button>
         </form>
 
+        <button type="button" className="btn btn-secondary btn-sm shrink-0" onClick={openLinkImportModal}>
+          <Link2 /> 链接导入
+        </button>
         <div className="ml-auto shrink-0">
           <Tooltip
             content={activeTarget ? `下载的资源将安装到：${activeTarget.label}` : null}

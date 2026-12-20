@@ -36,6 +36,8 @@ import type {
   PresetDetail,
   PresetSummary,
   ProgressEvent,
+  ProtocolHandlerStatus,
+  ResolvedExternalLink,
   RunningGameInfo,
   SettingsTab,
   SyncPreview,
@@ -78,6 +80,12 @@ interface AppStore {
   toasts: ToastItem[];
   pendingImportPreview: ImportPreview | null;
   pendingModpackPreview: ModpackPreview | null;
+  protocolStatuses: ProtocolHandlerStatus[];
+  showLinkImportModal: boolean;
+  activeExternalLink: ResolvedExternalLink | null;
+  resolvingExternalUrl: string | null;
+  showProtocolPrompt: boolean;
+  protocolPromptCheckedThisSession: boolean;
 
   // Environment & Versions state
   systemEnv: SystemEnvSummary | null;
@@ -191,6 +199,18 @@ interface AppStore {
   clearImportPreview: () => void;
   confirmImportZip: (zipPath: string, customName: string | null) => Promise<boolean>;
   openModpackPreview: (filePath: string) => Promise<void>;
+  openModpackPreviewFromData: (preview: ModpackPreview) => void;
+  openLinkImportModal: () => void;
+  closeLinkImportModal: () => void;
+  clearActiveExternalLink: () => void;
+  handleExternalLink: (rawUrl: string) => Promise<void>;
+  refreshProtocolStatuses: () => Promise<void>;
+  registerProtocolHandler: (scheme: string) => Promise<boolean>;
+  unregisterProtocolHandler: (scheme: string) => Promise<boolean>;
+  setProtocolPromptDismissed: (dismissed: boolean) => Promise<boolean>;
+  openProtocolPrompt: () => void;
+  closeProtocolPrompt: () => void;
+  checkStartupProtocolPrompt: () => void;
   clearModpackPreview: () => void;
   installModpack: (req: InstallModpackRequest) => Promise<InstallModpackResult | null>;
   cancelModpackInstall: () => Promise<void>;
@@ -286,6 +306,24 @@ function applyThemeClass(theme: string) {
   }
 }
 
+// Closing a loading dialog must also invalidate late results, even for a retry of the same URL.
+let linkRequestId = 0;
+
+async function changeProtocolHandler(scheme: string, enable: boolean) {
+  try {
+    const updated = enable
+      ? await api.registerProtocolHandler(scheme)
+      : await api.unregisterProtocolHandler(scheme);
+    useAppStore.setState(({ protocolStatuses }) => ({
+      protocolStatuses: protocolStatuses.map((s) => s.scheme === scheme ? updated : s),
+    }));
+    return true;
+  } catch (e) {
+    useAppStore.getState().pushToast("error", `修改 ${scheme}:// 接管设置失败：${String(e)}`);
+    return false;
+  }
+}
+
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
   loading: false,
@@ -305,6 +343,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   toasts: [],
   pendingImportPreview: null,
   pendingModpackPreview: null,
+  protocolStatuses: [],
+  showLinkImportModal: false,
+  activeExternalLink: null,
+  resolvingExternalUrl: null,
+  showProtocolPrompt: false,
+  protocolPromptCheckedThisSession: false,
   systemEnv: null,
   javaRuntimes: [],
   gameRoots: [],
@@ -360,10 +404,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   init: async () => {
     set({ loading: true });
     try {
-      const [config, presets, libraryMods] = await Promise.all([
+      const [config, presets, libraryMods, protocolStatuses] = await Promise.all([
         api.getConfig(),
         api.listPresets(),
         api.listLibraryMods(),
+        api.getProtocolHandlerStatuses().catch(() => []),
       ]);
       applyThemeClass(config.theme);
       const initialId =
@@ -376,6 +421,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         config,
         presets,
         libraryMods,
+        protocolStatuses,
         selectedPresetId: initialId,
         onboardingMode: shouldAutoTour ? "tour" : "idle",
         initialized: true,
@@ -952,6 +998,64 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   closeSettings: () => set({ settingsTab: null }),
 
+  openLinkImportModal: () => set({ showLinkImportModal: true }),
+  closeLinkImportModal: () => set({ showLinkImportModal: false }),
+  clearActiveExternalLink: () => {
+    linkRequestId++;
+    set({ activeExternalLink: null, resolvingExternalUrl: null });
+  },
+  handleExternalLink: async (rawUrl) => {
+    const url = rawUrl.trim();
+    if (!url || get().resolvingExternalUrl) return;
+    const requestId = ++linkRequestId;
+    set({ resolvingExternalUrl: url });
+    try {
+      const activeExternalLink = await api.resolveExternalLink(url);
+      if (requestId !== linkRequestId) return;
+      set({
+        activeExternalLink,
+        resolvingExternalUrl: null,
+        showLinkImportModal: false,
+        showProtocolPrompt: false,
+      });
+    } catch (e) {
+      if (requestId !== linkRequestId) return;
+      set({ resolvingExternalUrl: null });
+      get().pushToast("error", `链接解析失败：${String(e)}`);
+    }
+  },
+
+  refreshProtocolStatuses: async () => {
+    try {
+      set({ protocolStatuses: await api.getProtocolHandlerStatuses() });
+    } catch (e) {
+      get().pushToast("error", `读取协议接管状态失败：${String(e)}`);
+    }
+  },
+  registerProtocolHandler: (scheme) => changeProtocolHandler(scheme, true),
+  unregisterProtocolHandler: (scheme) => changeProtocolHandler(scheme, false),
+  setProtocolPromptDismissed: async (dismissed) => {
+    try {
+      set({ config: await api.setProtocolPromptDismissed(dismissed) });
+      return true;
+    } catch (e) {
+      get().pushToast("error", `保存启动提示设置失败：${String(e)}`);
+      return false;
+    }
+  },
+  openProtocolPrompt: () => set({ showProtocolPrompt: true }),
+  closeProtocolPrompt: () => set({ showProtocolPrompt: false }),
+  checkStartupProtocolPrompt: () => {
+    const state = get();
+    if (!state.initialized || state.onboardingMode !== "idle" || state.protocolPromptCheckedThisSession ||
+        state.activeExternalLink || state.resolvingExternalUrl) return;
+    const showProtocolPrompt = state.protocolStatuses.some(({ state: status }) =>
+      status === "registered_stale" ||
+      (!state.config?.protocolPromptDismissed && (status === "unregistered" || status === "owned_by_other")),
+    );
+    set({ protocolPromptCheckedThisSession: true, showProtocolPrompt });
+  },
+
   setGameDir: async (path) => {
     try {
       const config = await api.setGameModsDir(path);
@@ -1205,6 +1309,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  openModpackPreviewFromData: (preview) => set({ pendingModpackPreview: preview }),
   openModpackPreview: async (filePath) => {
     try {
       const preview = await api.previewModpack(filePath);

@@ -32,9 +32,13 @@ walkdir = "3"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2", "gzip"] }
 futures-util = "0.3"
+percent-encoding = "2"
 base64 = "0.23"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 semver = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

@@ -153,6 +153,8 @@ pub struct AppConfig {
     pub download_mirror: String,
     pub has_curseforge_api_key: bool,
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub protocol_prompt_dismissed: bool,
     pub app_version: String,
     pub build_channel: String,
     pub build_commit: Option<String>,
@@ -662,10 +664,54 @@ pub struct DependencyPlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProtocolHandlerStatus {
+    pub scheme: String,
+    pub state: String,
+    pub current_command: Option<String>,
+    pub owner_label: Option<String>,
+    pub has_backup: bool,
+    pub backup_owner_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedExternalLink {
+    pub raw_url: String,
+    pub source: String,
+    pub project: Option<MarketProject>,
+    pub pinned_version: Option<MarketVersionFile>,
+    pub pinned_version_id: Option<String>,
+    pub supported: bool,
+    pub unsupported_reason: Option<String>,
+    pub needs_curseforge_key: bool,
+    pub supports_mod_mode: bool,
+    pub supports_datapack_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldSaveInfo {
+    pub folder_name: String,
+    pub path: String,
+    pub has_level_dat: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadMarketModpackRequest {
+    pub source: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub file_name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InstallMarketItemRequest {
     pub source: String,
     pub project_id: String,
-    pub project_type: String, // "mod" | "shader" | "resourcepack"
+    pub project_type: String, // "mod" | "shader" | "resourcepack" | "datapack"
     pub version_id: String,
     pub file_name: String,
     pub download_url: String,
@@ -674,6 +720,8 @@ pub struct InstallMarketItemRequest {
     pub target_kind: String, // "preset" | "version" | "library"
     pub target_preset_id: Option<String>,
     pub target_version_dir: Option<String>,
+    #[serde(default)]
+    pub target_save_name: Option<String>,
     pub target_mods_dir: Option<String>,
     pub auto_sync_preset: bool,
     pub install_dependencies: bool,

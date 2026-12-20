@@ -5,9 +5,10 @@ use crate::core::sync_engine;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApplyUpdateItem, ApplyUpdatesResult, InstallMarketItemRequest, InstallMarketItemResult,
-    MarketDependency, MarketProject, MarketSearchRequest, MarketSearchResult, MarketVersionFile,
-    ModInfo, ModLoader, ModUpdateItem, PresetModItem, PresetSummary, ProgressEvent,
+    ApplyUpdateItem, ApplyUpdatesResult, DownloadMarketModpackRequest, InstallMarketItemRequest,
+    InstallMarketItemResult, MarketDependency, MarketProject, MarketSearchRequest,
+    MarketSearchResult, MarketVersionFile, ModInfo, ModLoader, ModUpdateItem, ModpackPreview,
+    PresetModItem, PresetSummary, ProgressEvent, WorldSaveInfo,
 };
 use futures_util::StreamExt;
 use rayon::prelude::*;
@@ -18,11 +19,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const MODRINTH_API: &str = "https://api.modrinth.com/v2";
-const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
+pub(super) const MODRINTH_API: &str = "https://api.modrinth.com/v2";
+pub(super) const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
 
 pub fn sanitize_curseforge_key(raw: &str) -> String {
     raw.trim()
@@ -135,6 +137,9 @@ pub(crate) async fn checked_response(
                 Err(e) => format!("（读取错误详情失败：{e}）"),
             };
             format!("拒绝访问，请检查 Core API Key 权限、有效期和代理节点{detail}")
+        }
+        403 | 404 if service == "下载服务器" => {
+            "文件不可用或分发受限，请在原站页面下载".to_owned()
         }
         403 => "拒绝访问，请检查分发权限或代理".to_owned(),
         _ => "服务返回异常".to_owned(),
@@ -274,6 +279,8 @@ pub(crate) fn build_client() -> AppResult<Client> {
 
 pub fn curseforge_class_id(project_type: &str) -> u32 {
     match project_type {
+        "modpack" => 4471,
+        "datapack" => 6945,
         "shader" => 6552,
         "resourcepack" => 12,
         _ => 6, // Mods
@@ -358,9 +365,12 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         })
         .unwrap_or_default();
 
-    let known_loaders = ["fabric", "forge", "neoforge", "quilt", "iris", "optifine"];
+    let known_loaders = [
+        "fabric", "forge", "neoforge", "quilt", "iris", "optifine", "datapack",
+    ];
     let loaders: Vec<String> = hit
-        .get("categories")
+        .get("loaders")
+        .or_else(|| hit.get("categories"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -372,7 +382,8 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         .unwrap_or_default();
 
     let game_versions: Vec<String> = hit
-        .get("versions")
+        .get("game_versions")
+        .or_else(|| hit.get("versions"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -387,6 +398,9 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         .unwrap_or(default_type)
         .to_string();
     let url_seg = match ptype.as_str() {
+        "modpack" => "modpack",
+        "datapack" => "datapack",
+        "plugin" => "plugin",
         "shader" => "shader",
         "resourcepack" => "resourcepack",
         _ => "mod",
@@ -494,12 +508,19 @@ pub fn parse_curseforge_mod(item: &Value, project_type: &str) -> Option<MarketPr
         }
     }
 
+    let section = match project_type {
+        "modpack" => "modpacks",
+        "datapack" => "data-packs",
+        "shader" => "shaders",
+        "resourcepack" => "texture-packs",
+        _ => "mc-mods",
+    };
     let page_url = item
         .get("links")
         .and_then(|l| l.get("websiteUrl"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}"));
+        .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/{section}/{slug}"));
 
     Some(MarketProject {
         source: "curseforge".to_string(),
@@ -861,7 +882,11 @@ pub(crate) async fn get_modrinth_versions(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "all" && *s != "mixed")
     {
-        let norm = if l == "forge-legacy" { "forge" } else { l };
+        let norm = match l {
+            "forge-legacy" => "forge",
+            s if s.eq_ignore_ascii_case("datapack") => "datapack",
+            other => other,
+        };
         query_params.push(("loaders", serde_json::to_string(&vec![norm])?));
     }
 
@@ -881,7 +906,7 @@ pub(crate) async fn get_modrinth_versions(
     parse_modrinth_versions(client, project_id, installed_tokens, arr).await
 }
 
-async fn parse_modrinth_versions(
+pub(super) async fn parse_modrinth_versions(
     client: &Client,
     project_id: &str,
     installed_tokens: &HashSet<String>,
@@ -1321,6 +1346,14 @@ fn validate_url(raw: &str) -> AppResult<()> {
 }
 
 pub(crate) fn validate_filename(name: &str) -> AppResult<()> {
+    validate_archive_name(name, &["jar", "zip"])
+}
+
+pub(crate) fn validate_modpack_filename(name: &str) -> AppResult<()> {
+    validate_archive_name(name, &["mrpack", "zip"])
+}
+
+fn validate_archive_name(name: &str, extensions: &[&str]) -> AppResult<()> {
     let stem = name
         .split('.')
         .next()
@@ -1348,14 +1381,9 @@ pub(crate) fn validate_filename(name: &str) -> AppResult<()> {
         || name.encode_utf16().count() > 210
         || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         || name.chars().any(char::is_control)
-        || !matches!(
-            name.rsplit('.')
-                .next()
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("jar" | "zip")
-        )
-        || !name.contains('.')
+        || !name.rsplit_once('.').is_some_and(|(_, ext)| {
+            extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
     {
         return Err(AppError::InvalidInput(format!("不安全的文件名 {name}")));
     }
@@ -1395,18 +1423,31 @@ pub(crate) fn validate_target(
     Ok(())
 }
 
-struct TaskDir(PathBuf);
+struct TaskDir {
+    path: PathBuf,
+    keep: bool,
+}
 impl TaskDir {
     fn create(parent: PathBuf) -> AppResult<Self> {
         fs::create_dir_all(&parent)?;
         let dir = parent.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&dir)?;
-        Ok(Self(dir))
+        Ok(Self {
+            path: dir,
+            keep: false,
+        })
+    }
+
+    fn keep(mut self) {
+        self.keep = true;
     }
 }
 impl Drop for TaskDir {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.0) {
+        if self.keep {
+            return;
+        }
+        if let Err(err) = fs::remove_dir_all(&self.path) {
             eprintln!("清理下载临时目录失败：{err}");
         }
     }
@@ -1546,9 +1587,13 @@ async fn expected_file(
     key: Option<&str>,
     name: &str,
     url: &str,
+    validate_name: fn(&str) -> AppResult<()>,
 ) -> AppResult<Expected> {
     validate_url(url)?;
-    validate_filename(name)?;
+    validate_name(name)?;
+    if pid.is_empty() {
+        return Err(AppError::InvalidInput("缺少项目 ID".into()));
+    }
     let doc = version_document(client, source, pid, vid, key).await?;
     if source == "curseforge" {
         let fallback = curseforge_cdn_fallback(doc["id"].as_u64().unwrap_or_default(), name);
@@ -1742,8 +1787,10 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
     expected: Expected,
     idx: usize,
     total: usize,
+    cancel: Option<&AtomicBool>,
     progress: &F,
 ) -> AppResult<()> {
+    check_download_cancel(cancel)?;
     validate_url(url)?;
     if expected.size == 0 || expected.size > MAX_DOWNLOAD {
         return Err(AppError::InvalidInput("文件大小无效或超过 512 MiB".into()));
@@ -1763,6 +1810,18 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
     {
         return Err(AppError::Other("下载响应地址、类型或长度异常".into()));
     }
+    write_verified_archive(resp, dest, expected, idx, total, cancel, progress).await
+}
+
+async fn write_verified_archive<F: Fn(ProgressEvent)>(
+    resp: reqwest::Response,
+    dest: &Path,
+    expected: Expected,
+    idx: usize,
+    total: usize,
+    cancel: Option<&AtomicBool>,
+    progress: &F,
+) -> AppResult<()> {
     let mut file = File::create_new(dest)?;
     let mut stream = resp.bytes_stream();
     let mut sha512 = Sha512::new();
@@ -1799,6 +1858,7 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
     });
     let mut last_emit = Instant::now();
     while let Some(chunk) = stream.next().await {
+        check_download_cancel(cancel)?;
         let bytes = chunk.map_err(network_error)?;
         size += bytes.len() as u64;
         if size > expected.size || size > MAX_DOWNLOAD {
@@ -1820,6 +1880,7 @@ async fn download_to_temp_file<F: Fn(ProgressEvent)>(
             last_emit = Instant::now();
         }
     }
+    check_download_cancel(cancel)?;
     file.flush()?;
     drop(file);
     progress(ProgressEvent {
@@ -1866,6 +1927,10 @@ pub(crate) fn validate_install(req: &InstallMarketItemRequest) -> AppResult<()> 
             req.target_preset_id.as_deref(),
             req.target_mods_dir.as_deref(),
         ),
+        "datapack" => {
+            let base = valid_dir(req.target_version_dir.as_deref())?;
+            datapack_dir(&base, req).map(|_| ())
+        }
         "shader" | "resourcepack" => valid_dir(req.target_version_dir.as_deref()).map(|_| ()),
         _ => Err(AppError::InvalidInput("未知项目类型".into())),
     }
@@ -1959,10 +2024,11 @@ pub(crate) async fn install_single<F: Fn(ProgressEvent)>(
         key,
         name,
         &req.download_url,
+        validate_filename,
     )
     .await?;
     let temp = TaskDir::create(storage.data_dir().join("tmp_downloads"))?;
-    let path = temp.0.join(name);
+    let path = temp.path.join(name);
     download_to_temp_file(
         &client,
         &req.download_url,
@@ -1970,34 +2036,12 @@ pub(crate) async fn install_single<F: Fn(ProgressEvent)>(
         expected,
         idx,
         total,
+        None,
         progress,
     )
     .await?;
     if req.project_type != "mod" {
-        let base = valid_dir(req.target_version_dir.as_deref())?;
-        let dest = base.join(if req.project_type == "shader" {
-            "shaderpacks"
-        } else {
-            "resourcepacks"
-        });
-        fs::create_dir_all(&dest)?;
-        if !dest.canonicalize()?.starts_with(&base) {
-            return Err(AppError::InvalidInput("目标目录超出版本目录".into()));
-        }
-        let dest = dest.join(name);
-        if dest.is_symlink() {
-            return Err(AppError::InvalidInput("目标文件为符号链接".into()));
-        }
-        // Stage on the destination volume. Replacing a hard link must never
-        // truncate the file it already points to.
-        let stage = TaskDir::create(
-            dest.parent()
-                .ok_or_else(|| AppError::InvalidInput("无效资源目录".into()))?
-                .to_owned(),
-        )?;
-        let staged = stage.0.join(name);
-        fs::copy(path, &staged)?;
-        fs::rename(staged, dest)?;
+        install_resource(req, &path)?;
         return Ok(None);
     }
     let mut info = ingest(storage, &path, required, req.loader.as_deref())?;
@@ -2063,6 +2107,7 @@ async fn install_dependency<F: Fn(ProgressEvent)>(
         target_kind: req.target_kind.clone(),
         target_preset_id: req.target_preset_id.clone(),
         target_mods_dir: req.target_mods_dir.clone(),
+        target_save_name: None,
         target_version_dir: None,
         auto_sync_preset: false,
         install_dependencies: false,
@@ -2553,7 +2598,7 @@ where
                 return Err(AppError::InvalidInput("已经是当前版本".into()));
             }
             let temp = TaskDir::create(storage.data_dir().join("tmp_updates"))?;
-            let path = temp.0.join(&item.file_name);
+            let path = temp.path.join(&item.file_name);
             download_to_temp_file(
                 &client,
                 &item.download_url,
@@ -2561,6 +2606,7 @@ where
                 expected,
                 idx + 1,
                 items.len(),
+                None,
                 &on_progress,
             )
             .await?;
@@ -2584,4 +2630,443 @@ where
         failed_items,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+fn real_directory(path: &Path) -> AppResult<bool> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions are reparse points but aren't always reported as symlinks.
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(meta.is_dir())
+}
+
+fn save_path(saves: &Path, name: &str) -> AppResult<PathBuf> {
+    super::fs_safety::sanitize_single_filename(name)?;
+    let path = saves.join(name);
+    if name.contains("..") || !real_directory(&path)? || !path.canonicalize()?.starts_with(saves) {
+        return Err(AppError::InvalidInput("存档目录无效或不安全".into()));
+    }
+    Ok(path)
+}
+
+pub fn list_version_saves(version_dir: &Path) -> AppResult<Vec<WorldSaveInfo>> {
+    let base = valid_dir(version_dir.to_str())?;
+    let saves = base.join("saves");
+    if !real_directory(&saves)? {
+        return Ok(Vec::new());
+    }
+    let mut worlds = Vec::new();
+    for entry in fs::read_dir(&saves)? {
+        let entry = entry?;
+        let Ok(folder_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(path) = save_path(&saves, &folder_name) else {
+            continue;
+        };
+        worlds.push(WorldSaveInfo {
+            folder_name,
+            path: path.to_string_lossy().into_owned(),
+            has_level_dat: path
+                .join("level.dat")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file()),
+        });
+    }
+    worlds.sort_by(|a, b| {
+        b.has_level_dat
+            .cmp(&a.has_level_dat)
+            .then_with(|| a.folder_name.cmp(&b.folder_name))
+    });
+    Ok(worlds)
+}
+
+fn datapack_dir(base: &Path, req: &InstallMarketItemRequest) -> AppResult<PathBuf> {
+    validate_archive_name(&req.file_name, &["zip"])?;
+    let parent = if let Some(name) = &req.target_save_name {
+        let saves = base.join("saves");
+        if !real_directory(&saves)? {
+            return Err(AppError::InvalidInput("存档根目录无效".into()));
+        }
+        save_path(&saves, name)?
+    } else {
+        base.to_owned()
+    };
+    let dest = parent.join("datapacks");
+    if dest.symlink_metadata().is_ok() && !real_directory(&dest)? {
+        return Err(AppError::InvalidInput("数据包目录无效".into()));
+    }
+    Ok(dest)
+}
+
+fn install_resource(req: &InstallMarketItemRequest, path: &Path) -> AppResult<()> {
+    let base = valid_dir(req.target_version_dir.as_deref())?;
+    let dir = match req.project_type.as_str() {
+        "datapack" => datapack_dir(&base, req)?,
+        "shader" => base.join("shaderpacks"),
+        "resourcepack" => base.join("resourcepacks"),
+        _ => return Err(AppError::InvalidInput("未知资源类型".into())),
+    };
+    fs::create_dir_all(&dir)?;
+    let dir = dir.canonicalize()?;
+    if !dir.starts_with(&base) {
+        return Err(AppError::InvalidInput("目标目录超出版本目录".into()));
+    }
+    let dest = dir.join(&req.file_name);
+    if dest.is_symlink() {
+        return Err(AppError::InvalidInput("目标文件为符号链接".into()));
+    }
+    // Stage on the destination volume. Replacing a hard link must never
+    // truncate the file it already points to.
+    let stage = TaskDir::create(dir)?;
+    let staged = stage.path.join(&req.file_name);
+    fs::copy(path, &staged)?;
+    fs::rename(staged, dest)?;
+    Ok(())
+}
+
+fn check_download_cancel(cancel: Option<&AtomicBool>) -> AppResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(AppError::Cancelled("整合包下载已取消".into()));
+    }
+    Ok(())
+}
+
+pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
+    db: Arc<Database>,
+    storage: Arc<CasStorage>,
+    cancel_flag: Arc<AtomicBool>,
+    req: DownloadMarketModpackRequest,
+    cf_key: Option<&str>,
+    progress: F,
+) -> AppResult<ModpackPreview> {
+    let cancel = Some(cancel_flag.as_ref());
+    check_download_cancel(cancel)?;
+    let client = build_client()?;
+    let expected = expected_file(
+        &client,
+        &req.source,
+        &req.project_id,
+        &req.version_id,
+        cf_key,
+        &req.file_name,
+        &req.download_url,
+        validate_modpack_filename,
+    )
+    .await?;
+    check_download_cancel(cancel)?;
+    let root = storage.data_dir().join("tmp_modpacks");
+    fs::create_dir_all(&root)?;
+    if !real_directory(&root)? {
+        return Err(AppError::InvalidInput("整合包缓存目录无效".into()));
+    }
+    let temp = TaskDir::create(root)?;
+    let marker = temp.path.join(".partial");
+    File::create_new(&marker)?;
+    let path = temp.path.join(&req.file_name);
+    download_to_temp_file(
+        &client,
+        &req.download_url,
+        &path,
+        expected,
+        1,
+        1,
+        cancel,
+        &progress,
+    )
+    .await?;
+    check_download_cancel(cancel)?;
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        super::modpack::installer::preview_modpack(&db, &storage, &path)
+    })
+    .await
+    .map_err(|err| AppError::Other(format!("预览整合包异常: {err}")))??;
+    check_download_cancel(cancel)?;
+    fs::remove_file(marker)?;
+    // The subsequent install command reads the preview's archive path.
+    temp.keep();
+    Ok(preview)
+}
+
+pub fn cleanup_stale_tmp_modpacks(storage: &CasStorage) {
+    let root = storage.data_dir().join("tmp_modpacks");
+    if !real_directory(&root).unwrap_or(false) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= Duration::from_secs(24 * 3600));
+        if real_directory(&path).unwrap_or(false) {
+            let empty = fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none());
+            if expired || empty || path.join(".partial").is_file() {
+                let _ = fs::remove_dir_all(path);
+            }
+        } else if expired && meta.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_install_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn datapack_request(version: &Path) -> InstallMarketItemRequest {
+        // Older clients don't send targetSaveName.
+        serde_json::from_value(json!({
+            "source": "modrinth", "projectId": "P", "versionId": "V", "fileName": "world.zip",
+            "downloadUrl": "https://cdn.modrinth.com/data/P/versions/V/world.zip",
+            "projectType": "datapack", "targetKind": "version", "targetVersionDir": version,
+            "autoSyncPreset": false, "installDependencies": false
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn modpack_names_have_separate_extension_policy() {
+        for name in ["Pack 1.2.mrpack", "整合包.ZIP", "my-pack.MRPACK"] {
+            validate_modpack_filename(name).unwrap();
+        }
+        for name in [
+            "pack.jar",
+            "pack.zip.exe",
+            "pack..zip",
+            "NUL.zip",
+            "com1.mrpack",
+            "a/b.zip",
+            r"..\a.mrpack",
+            "a:stream.zip",
+            "a\n.zip",
+            ".zip",
+            "x.zip ",
+        ] {
+            assert!(validate_modpack_filename(name).is_err(), "{name}");
+        }
+        assert!(validate_filename("pack.mrpack").is_err());
+        assert!(validate_filename("mod.jar").is_ok());
+    }
+
+    #[test]
+    fn project_pages_match_type_and_search_loader_categories() {
+        for kind in [
+            "modpack",
+            "plugin",
+            "datapack",
+            "shader",
+            "resourcepack",
+            "mod",
+        ] {
+            let p = parse_modrinth_hit(
+                &json!({"project_id":"P","categories":["datapack","worldgen"]}),
+                kind,
+            )
+            .unwrap();
+            assert_eq!(p.page_url, format!("https://modrinth.com/{kind}/P"));
+            assert_eq!(p.loaders, ["datapack"]);
+        }
+    }
+
+    #[test]
+    fn lists_worlds_first_and_installs_locally_or_globally() {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path();
+        assert!(list_version_saves(base).unwrap().is_empty());
+        assert!(list_version_saves(Path::new("relative")).is_err());
+        let world = base.join("saves/My World");
+        fs::create_dir_all(&world).unwrap();
+        fs::write(world.join("level.dat"), b"level").unwrap();
+        fs::create_dir(base.join("saves/Empty")).unwrap();
+        fs::write(base.join("saves/other.txt"), b"").unwrap();
+        let saves = list_version_saves(base).unwrap();
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0].folder_name, "My World");
+        assert!(saves[0].has_level_dat && !saves[1].has_level_dat);
+        assert_eq!(Path::new(&saves[0].path), world.canonicalize().unwrap());
+        let mut req = datapack_request(base);
+        let src = base.join("new.zip");
+        fs::write(&src, b"new").unwrap();
+        validate_install(&req).unwrap();
+        install_resource(&req, &src).unwrap();
+        assert_eq!(fs::read(base.join("datapacks/world.zip")).unwrap(), b"new");
+        req.target_save_name = Some("My World".into());
+        validate_install(&req).unwrap();
+        let dest = world.join("datapacks/world.zip");
+        fs::create_dir(world.join("datapacks")).unwrap();
+        let old = base.join("old.zip");
+        fs::write(&old, b"old").unwrap();
+        fs::hard_link(&old, &dest).unwrap();
+        install_resource(&req, &src).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"new");
+        assert_eq!(fs::read(old).unwrap(), b"old");
+    }
+
+    #[test]
+    fn rejects_unsafe_saves_and_non_zip_datapacks() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("saves/a..b")).unwrap();
+        let mut req = datapack_request(tmp.path());
+        for name in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            "not-there",
+            "../escape",
+            "x/y",
+            r"x\y",
+            "D:folder",
+            "a\nb",
+        ] {
+            req.target_save_name = Some(name.into());
+            assert!(validate_install(&req).is_err(), "{name}");
+        }
+        req.target_save_name = None;
+        req.file_name = "dual.jar".into();
+        assert!(validate_install(&req).is_err());
+        req.file_name = "world.zip".into();
+        req.target_version_dir = None;
+        assert!(validate_install(&req).is_err());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn rejects_linked_save_directories() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let saves = tmp.path().join("saves");
+        fs::create_dir(&saves).unwrap();
+        if let Err(err) = symlink_dir(outside.path(), saves.join("alias")) {
+            // Windows may require Developer Mode for unprivileged symlinks.
+            if cfg!(windows) && err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("{err}");
+        }
+        assert!(list_version_saves(tmp.path()).unwrap().is_empty());
+        let mut req = datapack_request(tmp.path());
+        req.target_save_name = Some("alias".into());
+        assert!(validate_install(&req).is_err());
+        req.target_save_name = None;
+        symlink_dir(outside.path(), tmp.path().join("datapacks")).unwrap();
+        assert!(validate_install(&req).is_err());
+    }
+
+    #[test]
+    fn cleanup_keeps_preview_and_removes_incomplete_and_expired_downloads() {
+        let tmp = tempdir().unwrap();
+        let storage = CasStorage::new(tmp.path()).unwrap();
+        let root = tmp.path().join("tmp_modpacks");
+        cleanup_stale_tmp_modpacks(&storage);
+        assert!(!root.exists());
+        let ready = TaskDir::create(root.clone()).unwrap();
+        let preview = ready.path.join("pack.mrpack");
+        fs::write(&preview, b"preview").unwrap();
+        ready.keep();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::create_dir(root.join("failed")).unwrap();
+        fs::write(root.join("failed/.partial"), b"").unwrap();
+        let expired = root.join("expired.zip");
+        File::create(&expired)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(90000))
+            .unwrap();
+        cleanup_stale_tmp_modpacks(&storage);
+        assert!(preview.exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn streamed_archive_requires_size_hash_zip_and_checks_cancellation() {
+        let tmp = tempdir().unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "modrinth.index.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"{}").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let digest = |data: &[u8]| hex::encode(Sha512::digest(data));
+        let verify = |data: &[u8], size, hash, cancel: bool| {
+            let dir = TaskDir::create(tmp.path().to_owned()).unwrap();
+            let dest = dir.path.join("test.mrpack");
+            let response = tauri::http::Response::new(data.to_vec()).into();
+            let expected = Expected {
+                size,
+                sha512: Some(hash),
+                ..Expected::default()
+            };
+            let flag = AtomicBool::new(false);
+            let result = tauri::async_runtime::block_on(write_verified_archive(
+                response,
+                &dest,
+                expected,
+                1,
+                1,
+                Some(&flag),
+                &|_| flag.store(cancel, Ordering::Relaxed),
+            ));
+            if result.is_ok() {
+                assert_eq!(fs::read(dest).unwrap(), data);
+            }
+            result
+        };
+        let size = bytes.len() as u64;
+        verify(&bytes, size, digest(&bytes), false).unwrap();
+        assert!(verify(&bytes, size + 1, digest(&bytes), false).is_err());
+        assert!(verify(&bytes, size - 1, digest(&bytes), false).is_err());
+        assert!(verify(&bytes, size, digest(b"wrong"), false).is_err());
+        assert!(verify(b"html", 4, digest(b"html"), false).is_err());
+        assert!(matches!(
+            verify(&bytes, size, digest(&bytes), true),
+            Err(AppError::Cancelled(_))
+        ));
+    }
+
+    #[test]
+    fn cancelled_modpack_never_starts_download() {
+        let tmp = tempdir().unwrap();
+        let storage = Arc::new(CasStorage::new(tmp.path()).unwrap());
+        let db = Arc::new(Database::open(&storage.db_path()).unwrap());
+        let req = serde_json::from_value(json!({
+            "source":"modrinth","projectId":"p","versionId":"v","fileName":"p.mrpack",
+            "downloadUrl":"https://cdn.modrinth.com/p.mrpack"
+        }))
+        .unwrap();
+        let result = tauri::async_runtime::block_on(download_market_modpack(
+            db,
+            storage,
+            Arc::new(AtomicBool::new(true)),
+            req,
+            None,
+            |_| panic!("unexpected progress"),
+        ));
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        assert!(!tmp.path().join("tmp_modpacks").exists());
+    }
 }

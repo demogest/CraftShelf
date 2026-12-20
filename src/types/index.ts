@@ -90,6 +90,7 @@ export interface AppConfig {
   downloadMirror: "bmclapi" | "official" | string;
   hasCurseforgeApiKey: boolean;
   onboardingCompleted: boolean;
+  protocolPromptDismissed: boolean;
   appVersion: string;
   buildChannel: "stable" | "ci" | string;
   buildCommit: string | null;
@@ -703,6 +704,42 @@ export interface DependencyPlan {
   downloadBytes: number;
 }
 
+export interface ProtocolHandlerStatus {
+  scheme: string;
+  state: "registered_current" | "registered_stale" | "owned_by_other" | "unregistered" | "unsupported_os" | string;
+  currentCommand: string | null;
+  ownerLabel: string | null;
+  hasBackup: boolean;
+  backupOwnerLabel: string | null;
+}
+
+export interface ResolvedExternalLink {
+  rawUrl: string;
+  source: string;
+  project: MarketProject | null;
+  pinnedVersion: MarketVersionFile | null;
+  pinnedVersionId: string | null;
+  supported: boolean;
+  unsupportedReason: string | null;
+  needsCurseforgeKey: boolean;
+  supportsModMode: boolean;
+  supportsDatapackMode: boolean;
+}
+
+export interface WorldSaveInfo {
+  folderName: string;
+  path: string;
+  hasLevelDat: boolean;
+}
+
+export interface DownloadMarketModpackRequest {
+  source: string;
+  projectId: string;
+  versionId: string;
+  fileName: string;
+  downloadUrl: string;
+}
+
 export interface InstallMarketItemRequest {
   source: string;
   projectId: string;
@@ -714,6 +751,7 @@ export interface InstallMarketItemRequest {
   targetKind: "preset" | "version" | "library";
   targetPresetId: string | null;
   targetVersionDir: string | null;
+  targetSaveName?: string | null;
   targetModsDir: string | null;
   autoSyncPreset: boolean;
   installDependencies: boolean;

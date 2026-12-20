@@ -32,6 +32,10 @@ import type {
   InstallJavaRequest,
   InstallJavaResult,
   InstallMarketItemRequest,
+  DownloadMarketModpackRequest,
+  ProtocolHandlerStatus,
+  ResolvedExternalLink,
+  WorldSaveInfo,
   InstallMarketItemResult,
   InstallModpackRequest,
   InstallModpackResult,
@@ -212,6 +216,20 @@ export const api = {
     invoke<AddonOpResult>("remove_version_addon", { rootPath, versionId, addonKind }),
 
   // Marketplace (Modrinth + CurseForge) & Updates
+  getProtocolHandlerStatuses: () =>
+    invoke<ProtocolHandlerStatus[]>("get_protocol_handler_statuses"),
+  registerProtocolHandler: (scheme: string) =>
+    invoke<ProtocolHandlerStatus>("register_protocol_handler", { scheme }),
+  unregisterProtocolHandler: (scheme: string) =>
+    invoke<ProtocolHandlerStatus>("unregister_protocol_handler", { scheme }),
+  setProtocolPromptDismissed: (dismissed: boolean) =>
+    invoke<AppConfig>("set_protocol_prompt_dismissed", { dismissed }),
+  takePendingDeepLinks: () => invoke<string[]>("take_pending_deep_links"),
+  resolveExternalLink: (url: string) => invoke<ResolvedExternalLink>("resolve_external_link", { url }),
+  listVersionSaves: (versionDir: string) => invoke<WorldSaveInfo[]>("list_version_saves", { versionDir }),
+  downloadMarketModpack: (req: DownloadMarketModpackRequest) =>
+    invoke<ModpackPreview>("download_market_modpack", { req }),
+  cancelMarketModpackDownload: () => invoke<boolean>("cancel_market_modpack_download"),
   setCurseforgeApiKey: (apiKey: string | null) =>
     invoke<AppConfig>("set_curseforge_api_key", { apiKey }),
   searchMarket: (req: MarketSearchRequest) =>
@@ -351,6 +369,8 @@ export const api = {
   },
   onProgress: (handler: (evt: ProgressEvent) => void): Promise<UnlistenFn> =>
     listen<ProgressEvent>("task-progress", (e) => handler(e.payload)),
+  onDeepLinkReceived: (handler: (url: string) => void): Promise<UnlistenFn> =>
+    listen<string>("deep-link-received", (e) => handler(e.payload)),
   onGameLog: (handler: (evt: GameLogEvent) => void): Promise<UnlistenFn> =>
     listen<GameLogEvent>("game-log", (e) => handler(e.payload)),
   onGameExit: (handler: (evt: GameExitEvent) => void): Promise<UnlistenFn> =>

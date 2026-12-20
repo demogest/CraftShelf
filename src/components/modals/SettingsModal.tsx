@@ -41,6 +41,7 @@ import type {
 } from "../../types";
 import { normalizePathForCompare } from "../../utils/format";
 import { CurseForgeKeyField } from "../settings/CurseForgeKeyField";
+import { ProtocolSettings } from "../settings/ProtocolSettings";
 import { Tooltip } from "../ui/Tooltip";
 
 export interface SettingsModalProps {
@@ -1146,6 +1147,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                 >
                   <CurseForgeKeyField />
                 </section>
+                <ProtocolSettings />
               </div>
             )}
 

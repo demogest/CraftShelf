@@ -5,6 +5,7 @@ pub mod launch;
 pub mod market;
 pub mod mods;
 pub mod presets;
+pub mod protocol;
 pub mod share;
 pub mod updater;
 pub mod versions;

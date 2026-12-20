@@ -1513,6 +1513,23 @@ fn test_portable_default_java_path_and_runtimes_dir_init() {
 }
 
 #[test]
+fn protocol_prompt_defaults_and_persists_in_config() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("settings.db");
+    for value in [None, Some("true"), Some("false")] {
+        let db = Database::open(&path).unwrap();
+        if value.is_some() {
+            db.set_setting("protocol_prompt_dismissed", value).unwrap();
+        }
+        drop(db);
+        let config = Database::open(&path).unwrap().get_config("data").unwrap();
+        assert_eq!(config.protocol_prompt_dismissed, value == Some("true"));
+        let json = serde_json::to_value(config).unwrap();
+        assert_eq!(json["protocolPromptDismissed"], value == Some("true"));
+    }
+}
+
+#[test]
 fn test_onboarding_completed_setting_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(&tmp.path().join("craftshelf.db")).unwrap();

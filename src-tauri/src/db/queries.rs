@@ -85,7 +85,7 @@ impl Database {
                     'game_mods_dir', 'active_preset_id', 'disabled_mode', 'theme',
                     'active_game_root_id', 'default_java_path', 'java_install_dir',
                     'download_mirror', 'curseforge_api_key_enc',
-                    'onboarding_completed',
+                    'onboarding_completed', 'protocol_prompt_dismissed',
                     'update_auto_check', 'update_channel', 'update_mirror_mode',
                     'update_custom_mirror_url', 'update_custom_fallback',
                     'update_ignored_version'
@@ -154,6 +154,10 @@ impl Database {
                 has_curseforge_api_key: map
                     .remove("curseforge_api_key_enc")
                     .is_some_and(|v| crate::core::auth_crypto::can_decrypt(&v)),
+                protocol_prompt_dismissed: matches!(
+                    map.remove("protocol_prompt_dismissed").as_deref(),
+                    Some("true" | "1")
+                ),
                 onboarding_completed: matches!(
                     map.remove("onboarding_completed").as_deref(),
                     Some("1" | "true")

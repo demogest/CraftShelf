@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Box, Compass, FolderUp, Gamepad2, Loader2, Plus, Wand2 } from "lucide-react";
+import { Box, Compass, FolderUp, Gamepad2, Link2, Loader2, Plus, Wand2 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api/tauri";
@@ -19,7 +19,10 @@ import { AccountManagerModal } from "./components/modals/AccountManagerModal";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
 import { AppUpdateModal } from "./components/modals/AppUpdateModal";
 import { ExportModal } from "./components/modals/ExportModal";
+import { ExternalLinkModal } from "./components/modals/ExternalLinkModal";
 import { ImportModal } from "./components/modals/ImportModal";
+import { LinkImportModal } from "./components/modals/LinkImportModal";
+import { ProtocolPromptModal } from "./components/modals/ProtocolPromptModal";
 import { InstallJavaModal } from "./components/modals/InstallJavaModal";
 import { MissingDepsModal } from "./components/modals/MissingDepsModal";
 import { MissingJavaModal } from "./components/modals/MissingJavaModal";
@@ -68,6 +71,14 @@ export default function App() {
   const settingsTab = useAppStore((s) => s.settingsTab);
   const openSettings = useAppStore((s) => s.openSettings);
   const closeSettings = useAppStore((s) => s.closeSettings);
+  const openLinkImportModal = useAppStore((s) => s.openLinkImportModal);
+  const showLinkImportModal = useAppStore((s) => s.showLinkImportModal);
+  const showProtocolPrompt = useAppStore((s) => s.showProtocolPrompt);
+  const linkActive = useAppStore((s) => !!(s.activeExternalLink || s.resolvingExternalUrl));
+  const linkDialogOpen = linkActive || showLinkImportModal || showProtocolPrompt;
+  const promptChecked = useAppStore((s) => s.protocolPromptCheckedThisSession);
+  const [deepLinks, setDeepLinks] = useState<string[]>([]);
+  const [linksReady, setLinksReady] = useState(false);
 
   const [dragging, setDragging] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -81,6 +92,58 @@ export default function App() {
   useEffect(() => {
     void init();
   }, [init]);
+
+  useEffect(() => {
+    if (!initialized) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const subscribe = async () => {
+      try {
+        unlisten = await api.onDeepLinkReceived((url) => {
+          if (!disposed) setDeepLinks((queue) => [...queue, url]);
+        });
+        if (disposed) return unlisten();
+        // Draining switches Rust to live events. Keep earlier links ahead of any
+        // events that arrived while the IPC response was in flight.
+        const pending = await api.takePendingDeepLinks();
+        if (!disposed) setDeepLinks((queue) => [...pending, ...queue]);
+      } catch (e) {
+        if (!disposed) useAppStore.getState().pushToast("error", `接收浏览器链接失败：${String(e)}`);
+      } finally {
+        if (!disposed) setLinksReady(true);
+      }
+    };
+    void subscribe();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [initialized]);
+
+  useEffect(() => {
+    if (!initialized || !linksReady || onboardingMode !== "idle" || linkActive ||
+        pendingModpackPreview || (!deepLinks.length && promptChecked)) return;
+    // Some dialogs (including marketplace details) are owned by child views.
+    // Wait for them to close so one Escape press never dismisses two dialogs.
+    const processNext = () => {
+      const state = useAppStore.getState();
+      if (state.activeExternalLink || state.resolvingExternalUrl || state.pendingModpackPreview) return;
+      if (deepLinks.length) {
+        setDeepLinks((queue) => queue.slice(1));
+        void state.handleExternalLink(deepLinks[0]);
+      } else {
+        state.checkStartupProtocolPrompt();
+      }
+    };
+    if (!document.querySelector(".modal-backdrop")) return processNext();
+    const observer = new MutationObserver(() => {
+      if (document.querySelector(".modal-backdrop")) return;
+      observer.disconnect();
+      processNext();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, deepLinks, promptChecked]);
 
   // Refresh mod lists when background startup metadata/icon cache upgrade finishes
   useEffect(() => {
@@ -256,7 +319,7 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
       <TitleBar />
 
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      <div className="flex-1 flex min-h-0 overflow-hidden" inert={linkDialogOpen}>
         <Sidebar
           onCreatePreset={() => setShowCreateModal(true)}
           onImportPresetClick={() => void handleImportPresetClick()}
@@ -349,6 +412,10 @@ export default function App() {
                 </div>
 
                 <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[var(--text-muted)]">
+                  <button type="button" onClick={openLinkImportModal}
+                    className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] transition-colors">
+                    <Link2 className="w-3.5 h-3.5" /> 通过链接导入
+                  </button>
                   <button
                     type="button"
                     onClick={() => setActiveView("versions")}
@@ -463,7 +530,7 @@ export default function App() {
         />
       )}
 
-      {missingJavaPrompt && (
+      {missingJavaPrompt && !linkDialogOpen && (
         <MissingJavaModal
           prompt={missingJavaPrompt}
           onClose={(suppress) => dismissMissingJavaPrompt(suppress)}
@@ -477,7 +544,7 @@ export default function App() {
         />
       )}
 
-      {showAppUpdateModal && appUpdateInfo && (
+      {showAppUpdateModal && appUpdateInfo && !linkDialogOpen && (
         <AppUpdateModal
           info={appUpdateInfo}
           onClose={closeAppUpdateModal}
@@ -487,6 +554,10 @@ export default function App() {
           }}
         />
       )}
+
+      {showLinkImportModal && <LinkImportModal />}
+      {linkActive && <ExternalLinkModal />}
+      {showProtocolPrompt && !linkActive && <ProtocolPromptModal />}
 
       <GlobalContextMenu
         onCreatePreset={() => setShowCreateModal(true)}
