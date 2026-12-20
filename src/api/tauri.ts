@@ -3,6 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  ReleaseChannel,
+  PresetUpdateCheckResult,
+  UpdateSelection,
+  ApplyUpdatesResultV2,
+  PresetSnapshot,
+  SnapshotDiff,
   AccountSummary,
   AddonOpResult,
   AppConfig,
@@ -262,6 +268,22 @@ export const api = {
   }) => invoke<MarketVersionFile[]>("get_market_project_versions", params),
   installMarketItem: (req: InstallMarketItemRequest) =>
     invoke<InstallMarketItemResult>("install_market_item", { req }),
+  checkPresetUpdatesV2: (presetId: string, releaseChannel: ReleaseChannel) =>
+    invoke<PresetUpdateCheckResult>("check_preset_updates_v2", { presetId, releaseChannel }),
+  applyPresetUpdatesV2: (presetId: string, items: UpdateSelection[], createSnapshotFirst: boolean) =>
+    invoke<ApplyUpdatesResultV2>("apply_preset_updates_v2", { presetId, items, createSnapshotFirst }),
+  createPresetSnapshot: (presetId: string, label: string, reason = "manual") =>
+    invoke<string>("create_preset_snapshot", { presetId, label, reason }),
+  listPresetSnapshots: (presetId: string) =>
+    invoke<PresetSnapshot[]>("list_preset_snapshots", { presetId }),
+  diffPresetSnapshot: (presetId: string, snapshotId: string) =>
+    invoke<SnapshotDiff>("diff_preset_snapshot", { presetId, snapshotId }),
+  restorePresetSnapshot: (presetId: string, snapshotId: string) =>
+    invoke<boolean>("restore_preset_snapshot", { presetId, snapshotId }),
+  deleteExpiredSnapshots: (presetId: string, before: string) =>
+    invoke<number>("delete_expired_snapshots", { presetId, before }),
+  deletePresetSnapshot: (snapshotId: string) =>
+    invoke<void>("delete_preset_snapshot", { snapshotId }),
   checkPresetUpdates: (presetId: string) =>
     invoke<ModUpdateItem[]>("check_preset_updates", { presetId }),
   applyPresetUpdates: (presetId: string, items: ApplyUpdateItem[]) =>

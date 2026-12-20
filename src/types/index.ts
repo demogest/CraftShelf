@@ -1,4 +1,5 @@
 export type { CrashAnalysisReport, CrashCategory } from "./crash";
+export type * from "./updates";
 
 export type ModLoader =
   | "fabric"

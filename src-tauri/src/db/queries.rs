@@ -1,3 +1,4 @@
+use crate::core::modpack::hash::FileHashes;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -436,6 +437,74 @@ impl Database {
                 params![stored_dir],
             )?;
             Ok(n)
+        })
+    }
+
+    pub fn get_mod_hashes(&self, hash: &str) -> AppResult<Option<FileHashes>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT sha512,sha1,md5,murmur2,file_size FROM mod_hashes WHERE sha256=?1
+             AND length(sha512)=128 AND length(sha1)=40 AND length(md5)=32
+             AND murmur2 BETWEEN 0 AND 4294967295 AND file_size>=0",
+                    [hash],
+                    |r| {
+                        Ok(FileHashes {
+                            sha256: hash.to_owned(),
+                            sha512: r.get(0)?,
+                            sha1: r.get(1)?,
+                            md5: r.get(2)?,
+                            curseforge_murmur2: r.get(3)?,
+                            size: r.get::<_, i64>(4)? as u64,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn upsert_mod_hashes(&self, h: &FileHashes) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO mod_hashes
+                (sha256,sha512,sha1,md5,murmur2,file_size,computed_at) VALUES(?,?,?,?,?,?,?)",
+                params![
+                    h.sha256,
+                    h.sha512,
+                    h.sha1,
+                    h.md5,
+                    h.curseforge_murmur2,
+                    h.size as i64,
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_mod_source(
+        &self,
+        hash: &str,
+        source: &str,
+        project: &str,
+        version: &str,
+    ) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mod_sources(mod_hash,source,project_id,version_id,file_id,updated_at)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(mod_hash,source) DO UPDATE SET
+                project_id=excluded.project_id, version_id=excluded.version_id,
+                file_id=excluded.file_id, updated_at=excluded.updated_at",
+                params![
+                    hash,
+                    source,
+                    project,
+                    (source == "modrinth").then_some(version),
+                    (source == "curseforge").then_some(version),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+            Ok(())
         })
     }
 
@@ -1095,7 +1164,8 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT m.hash FROM mods m
                  LEFT JOIN preset_mods pm ON pm.mod_hash = m.hash
-                 WHERE pm.mod_hash IS NULL",
+                 WHERE pm.mod_hash IS NULL AND NOT EXISTS
+                    (SELECT 1 FROM preset_snapshot_mods sm WHERE sm.mod_hash=m.hash)",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
@@ -1150,6 +1220,7 @@ impl Database {
                 let mut stmt = tx.prepare(
                     "DELETE FROM mods
                      WHERE hash NOT IN (SELECT mod_hash FROM preset_mods)
+                     AND hash NOT IN (SELECT mod_hash FROM preset_snapshot_mods)
                      RETURNING hash",
                 )?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;

@@ -177,6 +177,36 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_preset_mods_hash ON preset_mods(mod_hash);
                 CREATE INDEX IF NOT EXISTS idx_mods_mod_id ON mods(mod_id);
 
+                CREATE TABLE IF NOT EXISTS mod_hashes (
+                    sha256 TEXT PRIMARY KEY REFERENCES mods(hash) ON DELETE CASCADE,
+                    sha512 TEXT, sha1 TEXT, md5 TEXT, murmur2 INTEGER,
+                    file_size INTEGER, computed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_mod_hashes_sha512 ON mod_hashes(sha512);
+                CREATE INDEX IF NOT EXISTS idx_mod_hashes_murmur2 ON mod_hashes(murmur2);
+
+                CREATE TABLE IF NOT EXISTS mod_sources (
+                    mod_hash TEXT NOT NULL REFERENCES mods(hash) ON DELETE CASCADE,
+                    source TEXT NOT NULL CHECK(source IN ('modrinth','curseforge')),
+                    project_id TEXT NOT NULL, version_id TEXT, file_id TEXT, slug TEXT,
+                    updated_at TEXT, PRIMARY KEY(mod_hash, source)
+                );
+
+                CREATE TABLE IF NOT EXISTS preset_snapshots (
+                    id TEXT PRIMARY KEY,
+                    preset_id TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL, reason TEXT NOT NULL,
+                    mc_version TEXT, loader TEXT, created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_snapshots_preset ON preset_snapshots(preset_id, created_at);
+                CREATE TABLE IF NOT EXISTS preset_snapshot_mods (
+                    snapshot_id TEXT NOT NULL REFERENCES preset_snapshots(id) ON DELETE CASCADE,
+                    mod_hash TEXT NOT NULL REFERENCES mods(hash) ON DELETE RESTRICT,
+                    file_name TEXT NOT NULL, enabled INTEGER NOT NULL,
+                    PRIMARY KEY(snapshot_id,mod_hash)
+                );
+                CREATE INDEX IF NOT EXISTS idx_snapshot_mod_hash ON preset_snapshot_mods(mod_hash);
+
                 CREATE TABLE IF NOT EXISTS game_roots (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
