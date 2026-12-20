@@ -57,6 +57,10 @@ export interface ScrollToIndexInput {
   columns?: number;
   gap?: number;
   align?: ScrollAlign;
+  /** Offset in pixels from the scroll container top edge to the first row (padding + border). */
+  offsetTop?: number;
+  /** Trailing offset in pixels below the last row (bottom border + padding). */
+  offsetBottom?: number;
 }
 
 function sanitizeNonNegativeInt(value: number): number {
@@ -231,9 +235,11 @@ export function computeScrollTopForIndex(input: ScrollToIndexInput): number {
   const columns = Math.max(1, sanitizeNonNegativeInt(input.columns ?? 1));
   const itemHeight = sanitizePositiveNumber(input.itemHeight, 1);
   const gap = sanitizeNonNegativeNumber(input.gap ?? 0);
+  const offsetTop = sanitizeNonNegativeNumber(input.offsetTop ?? 0);
+  const offsetBottom = sanitizeNonNegativeNumber(input.offsetBottom ?? 0);
   const stride = itemHeight + gap;
   const totalRows = Math.ceil(itemCount / columns);
-  const totalHeight = computeTotalHeight(totalRows, itemHeight, gap);
+  const totalHeight = offsetTop + computeTotalHeight(totalRows, itemHeight, gap) + offsetBottom;
   const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
 
   if (!Number.isFinite(input.index)) {
@@ -241,7 +247,7 @@ export function computeScrollTopForIndex(input: ScrollToIndexInput): number {
   }
   const safeIndex = Math.max(0, Math.min(itemCount - 1, Math.floor(input.index)));
   const row = Math.floor(safeIndex / columns);
-  const itemTop = row * stride;
+  const itemTop = offsetTop + row * stride;
   const itemBottom = itemTop + itemHeight;
   const align = input.align ?? "auto";
 

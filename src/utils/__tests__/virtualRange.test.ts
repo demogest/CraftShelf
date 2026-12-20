@@ -373,4 +373,93 @@ describe("computeScrollTopForIndex", () => {
     });
     assert.equal(lower, 2 * 158);
   });
+
+  it("accounts for top padding/border offset and bottom offset to avoid clipping", () => {
+    // 10px top padding + 1px top border = 11px; viewport is 180px.
+    // Row 3 spans [11 + 132, 11 + 176] = [143, 187], so bottom 7px is clipped at scrollTop=0.
+    const scrolledDown = computeScrollTopForIndex({
+      index: 3,
+      itemCount: 50,
+      itemHeight: 44,
+      viewportHeight: 180,
+      scrollTop: 0,
+      offsetTop: 11,
+      offsetBottom: 17,
+      align: "auto",
+    });
+    assert.equal(scrolledDown, 7);
+
+    // Scrolling up to index 0 stops at offsetTop (11) when current scrollTop is below it.
+    const scrolledUp = computeScrollTopForIndex({
+      index: 0,
+      itemCount: 50,
+      itemHeight: 44,
+      viewportHeight: 180,
+      scrollTop: 40,
+      offsetTop: 11,
+      offsetBottom: 17,
+      align: "auto",
+    });
+    assert.equal(scrolledUp, 11);
+
+    // Bottom clamping: item 9 spans [11 + 396, 11 + 440] = [407, 451].
+    // With viewportHeight=180, align="end" scrolls to 451 - 180 = 271 (<= maxScrollTop 288).
+    const atEnd = computeScrollTopForIndex({
+      index: 9,
+      itemCount: 10,
+      itemHeight: 44,
+      viewportHeight: 180,
+      scrollTop: 0,
+      offsetTop: 11,
+      offsetBottom: 17,
+      align: "end",
+    });
+    assert.equal(atEnd, 271);
+
+    // Row 0 already fully visible when scrollTop=0 keeps scrollTop=0.
+    const stayTop = computeScrollTopForIndex({
+      index: 0,
+      itemCount: 50,
+      itemHeight: 44,
+      viewportHeight: 180,
+      scrollTop: 0,
+      offsetTop: 11,
+      offsetBottom: 17,
+      align: "auto",
+    });
+    assert.equal(stayTop, 0);
+  });
+
+  it("re-evaluates visibility cleanly when grid columns shrink", () => {
+    // At scrollTop=200 with viewportHeight=316, visible range is [200, 516].
+    // Index 6 in 3-col grid is row 2 [326, 474] (fully visible -> stays at 200).
+    const threeCol = computeScrollTopForIndex({
+      index: 6,
+      itemCount: 60,
+      itemHeight: 148,
+      gap: 10,
+      columns: 3,
+      viewportHeight: 316,
+      scrollTop: 200,
+      offsetTop: 10,
+      offsetBottom: 16,
+      align: "auto",
+    });
+    assert.equal(threeCol, 200);
+
+    // Same index 6 in 2-col grid shifts to row 3 [484, 632] -> must scroll down to 632 - 316 = 316.
+    const twoCol = computeScrollTopForIndex({
+      index: 6,
+      itemCount: 60,
+      itemHeight: 148,
+      gap: 10,
+      columns: 2,
+      viewportHeight: 316,
+      scrollTop: threeCol,
+      offsetTop: 10,
+      offsetBottom: 16,
+      align: "auto",
+    });
+    assert.equal(twoCol, 316);
+  });
 });

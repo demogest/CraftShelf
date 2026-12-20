@@ -70,6 +70,34 @@ export interface VirtualListProps<T> {
 
 const DEFAULT_FALLBACK_VIEWPORT_HEIGHT = 600;
 
+function getCanvasContentOffsetTop(
+  scrollEl: HTMLElement | null,
+  canvasEl: HTMLElement | null,
+): number {
+  if (!scrollEl || !canvasEl) return 0;
+  const canvasStyle = window.getComputedStyle(canvasEl);
+  const borderTop = Number.parseFloat(canvasStyle.borderTopWidth) || 0;
+  if (canvasEl.offsetParent === scrollEl) {
+    return Math.max(0, canvasEl.offsetTop + borderTop);
+  }
+  const scrollStyle = window.getComputedStyle(scrollEl);
+  const scrollBorderTop = Number.parseFloat(scrollStyle.borderTopWidth) || 0;
+  const delta = canvasEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+  return Math.max(0, delta - scrollBorderTop + scrollEl.scrollTop + borderTop);
+}
+
+function getCanvasContentOffsetBottom(
+  scrollEl: HTMLElement | null,
+  canvasEl: HTMLElement | null,
+): number {
+  if (!scrollEl || !canvasEl) return 0;
+  const scrollStyle = window.getComputedStyle(scrollEl);
+  const canvasStyle = window.getComputedStyle(canvasEl);
+  const padBottom = Number.parseFloat(scrollStyle.paddingBottom) || 0;
+  const canvasBorderBottom = Number.parseFloat(canvasStyle.borderBottomWidth) || 0;
+  return Math.max(0, padBottom + canvasBorderBottom);
+}
+
 function VirtualListInner<T>(
   {
     items,
@@ -98,7 +126,7 @@ function VirtualListInner<T>(
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const prevResetKeyRef = useRef<string | number | null | undefined>(resetScrollKey);
-  const prevActiveIndexRef = useRef<number | null | undefined>(undefined);
+  const prevActiveRef = useRef<{ index: number | null | undefined; columns: number } | null>(null);
   const pendingFocusRafRef = useRef<number | null>(null);
 
   const [scrollTop, setScrollTop] = useState(0);
@@ -120,6 +148,7 @@ function VirtualListInner<T>(
   }, [columns, contentWidth]);
 
   const isGrid = isResponsiveGrid || resolvedColumns > 1;
+  const effectiveColumns = isGrid ? resolvedColumns : 1;
   const effectiveOverscan = overscan ?? (isGrid ? 1 : 4);
   const effectiveColumnGap = columnGap ?? gap;
 
@@ -136,8 +165,8 @@ function VirtualListInner<T>(
     if (nextHeight > 0) {
       setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
     }
-    const canvasOffsetTop = canvasRef.current ? canvasRef.current.offsetTop : 0;
-    const localScrollTop = Math.max(0, el.scrollTop - canvasOffsetTop);
+    const contentOffsetTop = getCanvasContentOffsetTop(el, canvasRef.current);
+    const localScrollTop = Math.max(0, el.scrollTop - contentOffsetTop);
     setScrollTop((prev) => (prev === localScrollTop ? prev : localScrollTop));
   }, []);
 
@@ -233,8 +262,8 @@ function VirtualListInner<T>(
     if (el.scrollTop > maxElScrollTop) {
       el.scrollTop = maxElScrollTop;
     }
-    const canvasOffsetTop = canvasRef.current ? canvasRef.current.offsetTop : 0;
-    const localScrollTop = Math.max(0, el.scrollTop - canvasOffsetTop);
+    const contentOffsetTop = getCanvasContentOffsetTop(el, canvasRef.current);
+    const localScrollTop = Math.max(0, el.scrollTop - contentOffsetTop);
     const maxLocalScrollTop = Math.max(0, range.totalHeight - viewportHeight);
     const clampedLocal = Math.min(localScrollTop, maxLocalScrollTop);
     setScrollTop((prev) => (prev === clampedLocal ? prev : clampedLocal));
@@ -255,29 +284,28 @@ function VirtualListInner<T>(
         return;
       }
 
-      const canvasOffsetTop = canvasRef.current ? canvasRef.current.offsetTop : 0;
-      const localScrollTop = Math.max(0, el.scrollTop - canvasOffsetTop);
-      const targetLocalScrollTop = computeScrollTopForIndex({
+      const contentOffsetTop = getCanvasContentOffsetTop(el, canvasRef.current);
+      const contentOffsetBottom = getCanvasContentOffsetBottom(el, canvasRef.current);
+      const effectiveViewportHeight = el.clientHeight > 0 ? el.clientHeight : viewportHeight;
+      const targetScrollTop = computeScrollTopForIndex({
         index: clampedIndex,
         itemCount: items.length,
         itemHeight,
-        viewportHeight,
-        scrollTop: localScrollTop,
-        columns: isGrid ? resolvedColumns : 1,
+        viewportHeight: effectiveViewportHeight,
+        scrollTop: el.scrollTop,
+        columns: effectiveColumns,
         gap,
         align,
+        offsetTop: contentOffsetTop,
+        offsetBottom: contentOffsetBottom,
       });
-      const nextScrollTop =
-        targetLocalScrollTop === localScrollTop
-          ? el.scrollTop
-          : targetLocalScrollTop + (targetLocalScrollTop === 0 ? 0 : canvasOffsetTop);
 
-      if (el.scrollTop !== nextScrollTop) {
-        el.scrollTop = nextScrollTop;
+      if (el.scrollTop !== targetScrollTop) {
+        el.scrollTop = targetScrollTop;
       }
-      setScrollTop(Math.max(0, targetLocalScrollTop));
+      setScrollTop(Math.max(0, targetScrollTop - contentOffsetTop));
     },
-    [items.length, isVirtualized, itemHeight, viewportHeight, isGrid, resolvedColumns, gap],
+    [items.length, isVirtualized, itemHeight, viewportHeight, effectiveColumns, gap],
   );
 
   const focusIndex = useCallback(
@@ -328,19 +356,20 @@ function VirtualListInner<T>(
 
   useEffect(() => {
     if (activeIndex === undefined || activeIndex === null || activeIndex < 0) {
-      prevActiveIndexRef.current = activeIndex;
+      prevActiveRef.current = { index: activeIndex, columns: effectiveColumns };
       return;
     }
-    if (prevActiveIndexRef.current === activeIndex) return;
-    prevActiveIndexRef.current = activeIndex;
+    const prev = prevActiveRef.current;
+    if (prev && prev.index === activeIndex && prev.columns === effectiveColumns) return;
+    prevActiveRef.current = { index: activeIndex, columns: effectiveColumns };
     scrollToIndex(activeIndex, "auto");
-  }, [activeIndex, scrollToIndex]);
+  }, [activeIndex, effectiveColumns, scrollToIndex]);
 
   const handleScroll = useCallback(
     (e: UIEvent<HTMLDivElement>) => {
       const rawTop = e.currentTarget.scrollTop;
-      const canvasOffsetTop = canvasRef.current ? canvasRef.current.offsetTop : 0;
-      const localTop = Math.max(0, rawTop - canvasOffsetTop);
+      const contentOffsetTop = getCanvasContentOffsetTop(e.currentTarget, canvasRef.current);
+      const localTop = Math.max(0, rawTop - contentOffsetTop);
       setScrollTop(localTop);
       onScroll?.(rawTop);
     },
