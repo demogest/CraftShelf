@@ -238,6 +238,13 @@ struct ExportModSource {
     file_size: u64,
 }
 
+struct CollectedExportSources {
+    mods: Vec<ExportModSource>,
+    overrides: Vec<ExportOverrideFile>,
+    optifine_ver: Option<String>,
+    detected_loader: Option<String>,
+}
+
 struct ExportOverrideFile {
     /// Forward-slash relative path inside game dir (e.g. `config/sodium.json`).
     rel_path: String,
@@ -424,7 +431,9 @@ fn classify_mod_side_for_server(
         if local == ModSideVerdict::ServerCompatible && server.as_deref() == Some("unsupported") {
             return ModSideVerdict::Unknown;
         }
-        if local == ModSideVerdict::ClientOnly && server.as_deref() == Some("required") {
+        if local == ModSideVerdict::ClientOnly
+            && (server.as_deref() == Some("required") || client.as_deref() == Some("unsupported"))
+        {
             return ModSideVerdict::Unknown;
         }
 
@@ -452,6 +461,7 @@ struct ServerSubsetFilterResult {
     cf_remote: HashMap<usize, CurseForgeExportFile>,
     excluded_client_only_mods: Vec<String>,
     unknown_side_mods: Vec<String>,
+    dropped_contradictory_remote_count: usize,
 }
 
 fn filter_mods_for_server_subset(
@@ -466,6 +476,7 @@ fn filter_mods_for_server_subset(
     let mut new_cf_remote = HashMap::new();
     let mut excluded_client_only_mods = Vec::new();
     let mut unknown_side_mods = Vec::new();
+    let mut dropped_contradictory_remote_count = 0usize;
 
     for (old_idx, m) in mods.into_iter().enumerate() {
         let local_verdict = detect_local_jar_side(&m.disk_path, target_loader);
@@ -497,6 +508,8 @@ fn filter_mods_for_server_subset(
                     // drop the remote `.mrpack` mapping so the JAR is embedded in overrides/mods/.
                     if !remote_server_unsupported && !entry_server_unsupported {
                         new_mrpack_remote.insert(new_idx, v);
+                    } else {
+                        dropped_contradictory_remote_count += 1;
                     }
                 }
                 if let Some(v) = cf_remote.remove(&old_idx) {
@@ -512,6 +525,7 @@ fn filter_mods_for_server_subset(
         cf_remote: new_cf_remote,
         excluded_client_only_mods,
         unknown_side_mods,
+        dropped_contradictory_remote_count,
     }
 }
 
@@ -546,12 +560,12 @@ where
     ));
 
     // 1. Collect source mods and optional override files inside spawn_blocking
-    let (mut mods_to_export, override_files, optifine_ver) = {
+    let collected = {
         let db_c = db.clone();
         let storage_c = storage.clone();
         let cas_lock_c = cas_lock.clone();
         let req_c = req.clone();
-        tauri::async_runtime::spawn_blocking(move || -> AppResult<(Vec<ExportModSource>, Vec<ExportOverrideFile>, Option<String>)> {
+        tauri::async_runtime::spawn_blocking(move || -> AppResult<CollectedExportSources> {
             let _guard = cas_lock_c
                 .read()
                 .map_err(|_| AppError::Other("仓库锁异常".into()))?;
@@ -560,6 +574,10 @@ where
         .await
         .map_err(|e| AppError::Other(format!("收集导出文件异常: {e}")))??
     };
+    let mut mods_to_export = collected.mods;
+    let override_files = collected.overrides;
+    let optifine_ver = collected.optifine_ver;
+    let detected_loader = collected.detected_loader;
 
     if format == ModpackFormat::Craftshelf && !override_files.is_empty() {
         warnings.push("CraftShelf (.mcpreset.zip) 格式仅保存模组清单与 JAR，已自动忽略覆盖配置文件。".into());
@@ -685,6 +703,7 @@ where
     // 2.5 Optional server-only mod subset filtering
     let mut excluded_client_only_mods = Vec::new();
     let mut unknown_side_mods = Vec::new();
+    let mut dropped_contradictory_remote_count = 0usize;
     if req.server_subset_only && !mods_to_export.is_empty() {
         on_progress(ProgressEvent::new(
             "export-modpack",
@@ -693,7 +712,15 @@ where
             "正在识别并过滤纯客户端模组...",
         ));
         let cas_lock_c = cas_lock.clone();
-        let target_loader = req.loader.clone();
+        let req_loader_norm = req.loader.trim().to_ascii_lowercase();
+        let target_loader = if req_loader_norm.is_empty()
+            || req_loader_norm == "mixed"
+            || req_loader_norm == "unknown"
+        {
+            detected_loader.clone().unwrap_or_default()
+        } else {
+            req.loader.clone()
+        };
         let filtered = tauri::async_runtime::spawn_blocking(move || -> AppResult<ServerSubsetFilterResult> {
             let _guard = cas_lock_c
                 .read()
@@ -714,6 +741,7 @@ where
         cf_remote_by_idx = filtered.cf_remote;
         excluded_client_only_mods = filtered.excluded_client_only_mods;
         unknown_side_mods = filtered.unknown_side_mods;
+        dropped_contradictory_remote_count = filtered.dropped_contradictory_remote_count;
 
         if !excluded_client_only_mods.is_empty() {
             warnings.push(format!(
@@ -727,15 +755,22 @@ where
                 unknown_side_mods.len()
             ));
         }
+        if dropped_contradictory_remote_count > 0 {
+            warnings.push(format!(
+                "有 {} 个保留模组的 Modrinth 远端元数据标记为不支持服务端，已改为内嵌 JAR 到 overrides/mods/。",
+                dropped_contradictory_remote_count
+            ));
+        }
     }
 
     if mrpack_lookup_ok {
         let bundled_fallback = mods_to_export.len().saturating_sub(mrpack_remote_by_idx.len());
-        if bundled_fallback > 0 {
+        let unmatched_fallback = bundled_fallback.saturating_sub(dropped_contradictory_remote_count);
+        if unmatched_fallback > 0 {
             warnings.push(format!(
                 "Modrinth 轻量模式已匹配 {} 个直链模组，其余 {} 个未命中模组已自动内嵌到 overrides/mods/。",
                 mrpack_remote_by_idx.len(),
-                bundled_fallback
+                unmatched_fallback
             ));
         }
     }
@@ -801,10 +836,11 @@ fn collect_export_sources(
     db: &Database,
     storage: &CasStorage,
     req: &ExportModpackRequest,
-) -> AppResult<(Vec<ExportModSource>, Vec<ExportOverrideFile>, Option<String>)> {
+) -> AppResult<CollectedExportSources> {
     let mut mods = Vec::new();
     let mut overrides = Vec::new();
     let mut optifine_ver = None;
+    let mut detected_loader = None;
     let mut used_names: HashSet<String> = HashSet::new();
 
     if req.source_kind.eq_ignore_ascii_case("version") {
@@ -825,6 +861,9 @@ fn collect_export_sources(
         let root_path = PathBuf::from(root_str);
         let inspect = inspect_version_for_export(&root_path, version_id)?;
         optifine_ver = inspect.optifine_version;
+        if !inspect.loader.trim().is_empty() {
+            detected_loader = Some(inspect.loader);
+        }
 
         let versions = scan_installed_versions(&root_path, &[], None)?;
         let ver = versions
@@ -979,7 +1018,12 @@ fn collect_export_sources(
         }
     }
 
-    Ok((mods, overrides, optifine_ver))
+    Ok(CollectedExportSources {
+        mods,
+        overrides,
+        optifine_ver,
+        detected_loader,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1726,11 +1770,11 @@ side="BOTH"
         assert!(!entry_names.contains(&"overrides/mods/server-req.jar".to_string()));
         assert!(!entry_names.contains(&"overrides/mods/client-vs-required.jar".to_string()));
 
+        assert_eq!(filtered.dropped_contradictory_remote_count, 2);
         let index_text = read_zip_text_bounded(&mut archive, "modrinth.index.json").unwrap();
         let index_val: serde_json::Value = serde_json::from_str(&index_text).unwrap();
-        let index_paths: Vec<&str> = index_val["files"]
-            .as_array()
-            .unwrap()
+        let index_files = index_val["files"].as_array().unwrap();
+        let index_paths: Vec<&str> = index_files
             .iter()
             .filter_map(|e| e["path"].as_str())
             .collect();
@@ -1738,6 +1782,9 @@ side="BOTH"
             index_paths,
             vec!["mods/server-req.jar", "mods/client-vs-required.jar"]
         );
+        assert!(index_files.iter().all(|e| {
+            e["env"]["server"].as_str() != Some("unsupported")
+        }));
     }
 
     #[test]
@@ -1781,6 +1828,20 @@ side="BOTH"
             classify_mod_side_for_server(
                 ModSideVerdict::ClientOnly,
                 Some((Some("required"), Some("required"))),
+            ),
+            ModSideVerdict::Unknown
+        );
+        assert_eq!(
+            classify_mod_side_for_server(
+                ModSideVerdict::ClientOnly,
+                Some((Some("unsupported"), Some("optional"))),
+            ),
+            ModSideVerdict::Unknown
+        );
+        assert_eq!(
+            classify_mod_side_for_server(
+                ModSideVerdict::ClientOnly,
+                Some((Some("unsupported"), None)),
             ),
             ModSideVerdict::Unknown
         );
@@ -2066,5 +2127,78 @@ displayTest="NONE"
             .map(|m| m.file_name)
             .collect();
         assert_eq!(bundled_files, vec!["universal.jar", "unknown-side.jar"]);
+    }
+
+    #[test]
+    fn test_export_modpack_version_mode_falls_back_to_detected_loader() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(CasStorage::new(tmp.path().join("data")).unwrap());
+        let db = Arc::new(Database::open(&storage.db_path()).unwrap());
+        let cas_lock = Arc::new(RwLock::new(()));
+
+        let mc_root = tmp.path().join(".minecraft");
+        let ver_dir = mc_root.join("versions").join("ForgeMultiLoader");
+        fs::create_dir_all(ver_dir.join("mods")).unwrap();
+        fs::write(
+            ver_dir.join("ForgeMultiLoader.json"),
+            r#"{"id":"ForgeMultiLoader","type":"release","patches":[{"id":"game","version":"1.20.1"},{"id":"forge","version":"47.3.0"}]}"#,
+        )
+        .unwrap();
+        fs::write(ver_dir.join("ForgeMultiLoader.jar"), b"fake").unwrap();
+
+        // Multi-loader JAR: Fabric says "client", Forge mods.toml omits clientSideOnly.
+        // Even if caller passes loader = "", version-mode export must fall back to
+        // the detected "forge" loader and keep the JAR in unknown_side_mods.
+        let ml_jar = ver_dir.join("mods").join("multi-loader.jar");
+        {
+            let f = File::create(&ml_jar).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("fabric.mod.json", opts).unwrap();
+            z.write_all(br#"{"schemaVersion":1,"id":"ml","environment":"client"}"#)
+                .unwrap();
+            z.start_file("META-INF/mods.toml", opts).unwrap();
+            z.write_all(
+                br#"
+[[mods]]
+modId="ml"
+"#,
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+
+        let out_file = tmp.path().join("forge-server.mrpack");
+        let res = tauri::async_runtime::handle()
+            .block_on(export_modpack(
+                db,
+                storage,
+                cas_lock,
+                ExportModpackRequest {
+                    source_kind: "version".to_string(),
+                    preset_id: None,
+                    root_path: Some(mc_root.to_string_lossy().to_string()),
+                    version_id: Some("ForgeMultiLoader".to_string()),
+                    format: "mrpack".to_string(),
+                    package_mode: "bundled".to_string(),
+                    output_path: out_file.to_string_lossy().to_string(),
+                    name: "Forge Server".to_string(),
+                    pack_version: "1.0.0".to_string(),
+                    author: "Tester".to_string(),
+                    description: String::new(),
+                    mc_version: "1.20.1".to_string(),
+                    loader: String::new(),
+                    loader_version: None,
+                    include_disabled: true,
+                    include_overrides: vec![],
+                    server_subset_only: true,
+                },
+                |_| {},
+            ))
+            .unwrap();
+
+        assert!(res.excluded_client_only_mods.is_empty());
+        assert_eq!(res.unknown_side_mods, vec!["multi-loader.jar"]);
+        assert_eq!(res.bundled_mod_count, 1);
     }
 }

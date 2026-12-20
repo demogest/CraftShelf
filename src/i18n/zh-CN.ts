@@ -239,6 +239,8 @@ export const zhCN = {
       unknownSideTitle: "待核查的未知端模组（已安全保留）",
       unknownSideDesc: "以下模组未声明运行环境、未被在线元数据识别，或与远端元数据存在冲突，已保留在导出包中，请在服务端启动前人工确认是否兼容。",
       modCountUnit: "{{count}} 个",
+      exportSuccessToast: "已导出 {{format}}（{{summary}}，{{size}}）",
+      listSeparator: "，",
     },
     importModal: {
       title: "导入整合包预览",

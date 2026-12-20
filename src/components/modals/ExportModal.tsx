@@ -255,7 +255,11 @@ export function ExportModal({ preset, version, onClose }: ExportModalProps) {
       ].filter(Boolean);
       pushToast(
         "success",
-        `已导出 ${currentFormatMeta.title}（${parts.join("，")}，${formatBytes(res.totalBytes)}）`,
+        t("presets.exportModal.exportSuccessToast", {
+          format: currentFormatMeta.title,
+          summary: parts.join(t("presets.exportModal.listSeparator")),
+          size: formatBytes(res.totalBytes),
+        }),
       );
       if (serverSubsetOnly) {
         setExportResult(res);

@@ -241,6 +241,8 @@ export const enUS = {
       unknownSideTitle: "Unknown-side mods to review (safely retained)",
       unknownSideDesc: "The following mods did not declare a side, were not recognized by online metadata, or conflicted with remote metadata. They were kept in the exported pack; verify server compatibility before launching.",
       modCountUnit: "{{count}}",
+      exportSuccessToast: "Exported {{format}} ({{summary}}, {{size}})",
+      listSeparator: ", ",
     },
     importModal: {
       title: "Import Modpack Preview",
