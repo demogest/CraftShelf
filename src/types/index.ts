@@ -1,3 +1,5 @@
+export type * from "./updates";
+
 export type ModLoader =
   | "fabric"
   | "neoforge"

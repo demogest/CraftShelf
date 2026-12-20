@@ -1,3 +1,4 @@
+use crate::core::mod_updates;
 use crate::core::{app_config, dep_resolver, marketplace};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -70,6 +71,38 @@ pub async fn install_market_item(
     marketplace::install_market_item(&state.db, &state.storage, &req, cf_key.as_deref(), |evt| {
         let _ = app.emit("task-progress", evt);
     })
+    .await
+}
+
+#[tauri::command]
+pub async fn check_preset_updates_v2(
+    state: State<'_, AppState>,
+    preset_id: String,
+    release_channel: mod_updates::Channel,
+) -> AppResult<mod_updates::PresetUpdateCheckResult> {
+    mod_updates::check_preset_updates_v2(&state.db, &state.storage, &preset_id, release_channel)
+        .await
+}
+
+#[tauri::command]
+pub async fn apply_preset_updates_v2(
+    state: State<'_, AppState>,
+    preset_id: String,
+    items: Vec<mod_updates::Selection>,
+    create_snapshot_first: bool,
+) -> AppResult<mod_updates::ApplyUpdatesResult> {
+    let cfg = state
+        .db
+        .get_config(&state.storage.data_dir().to_string_lossy())?;
+    mod_updates::apply_preset_updates_v2(
+        &state.db,
+        &state.storage,
+        &preset_id,
+        &items,
+        create_snapshot_first,
+        cfg.game_mods_dir.as_deref().map(std::path::Path::new),
+        &cfg.disabled_mode,
+    )
     .await
 }
 
