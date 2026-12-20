@@ -1,3 +1,5 @@
+export type { CrashAnalysisReport, CrashCategory } from "./crash";
+
 export type ModLoader =
   | "fabric"
   | "neoforge"

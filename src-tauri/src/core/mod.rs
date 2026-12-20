@@ -3,6 +3,7 @@ pub mod app_config;
 pub mod app_updater;
 pub mod auth_crypto;
 pub mod cn_mod_dict;
+pub mod crash_analyzer;
 pub mod dep_resolver;
 pub mod env_detector;
 pub mod fs_safety;

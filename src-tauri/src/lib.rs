@@ -209,6 +209,8 @@ pub fn run() {
             commands::launch::launch_game,
             commands::launch::list_running_games,
             commands::launch::stop_running_game,
+            commands::crash::analyze_game_crash,
+            commands::crash::export_sanitized_crash_report,
             commands::mods::list_library_mods,
             commands::mods::import_jar_files,
             commands::mods::delete_library_mods,

@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod crash;
 pub mod env;
 pub mod launch;
 pub mod market;

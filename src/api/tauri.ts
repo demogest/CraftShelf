@@ -14,6 +14,7 @@ import type {
   AttachAddonRequest,
   BatchImportResult,
   CompleteManualModsResult,
+  CrashAnalysisReport,
   CreatePresetInput,
   DependencyPlan,
   DetectedMcDir,
@@ -122,6 +123,22 @@ export const api = {
   launchGame: (req: LaunchGameRequest) => invoke<RunningGameInfo>("launch_game", { req }),
   listRunningGames: () => invoke<RunningGameInfo[]>("list_running_games"),
   stopRunningGame: (instanceId: string) => invoke<void>("stop_running_game", { instanceId }),
+  analyzeGameCrash: (
+    gameDir: string,
+    versionId: string | null,
+    presetId: string | null,
+    launchedAtMs: number | null,
+    recentLogs: string[] = [],
+  ) => invoke<CrashAnalysisReport>("analyze_game_crash", {
+    gameDir, versionId, presetId, launchedAtMs, recentLogs,
+  }),
+  exportSanitizedCrashReport: (report: CrashAnalysisReport, outputPath: string) =>
+    invoke<string>("export_sanitized_crash_report", { report, outputPath }),
+  pickCrashReportPath: () => save({
+    title: "保存脱敏诊断报告",
+    defaultPath: "CraftShelf-crash.md",
+    filters: [{ name: "Markdown", extensions: ["md"] }],
+  }),
 
   listLibraryMods: () => invoke<ModInfo[]>("list_library_mods"),
   importJarFiles: (paths: string[], presetId: string | null) =>
