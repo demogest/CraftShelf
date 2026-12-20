@@ -183,6 +183,19 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::assets::list_instance_assets,
+            commands::assets::toggle_instance_asset,
+            commands::assets::delete_instance_asset,
+            commands::assets::import_instance_assets,
+            commands::assets::list_world_saves_detailed,
+            commands::assets::backup_world_save,
+            commands::assets::list_world_save_backups,
+            commands::assets::restore_world_save_backup,
+            commands::assets::delete_world_save,
+            commands::assets::list_instance_screenshots,
+            commands::assets::list_instance_configs,
+            commands::assets::read_instance_config,
+            commands::assets::save_instance_config,
             commands::auth::list_accounts,
             commands::auth::set_active_account,
             commands::auth::create_offline_account,
