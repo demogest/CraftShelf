@@ -1731,7 +1731,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   launchGameVersion: async (req) => {
-    if (shouldBlockLaunch(get().migrationPendingRestart, req)) {
+    const accounts = get().accounts;
+    const reqAccountId = req.accountId?.trim();
+    const targetAccount =
+      (reqAccountId ? accounts.find((a) => a.id === reqAccountId) : accounts.find((a) => a.isActive)) ??
+      null;
+    if (shouldBlockLaunch(get().migrationPendingRestart, req, targetAccount)) {
       get().pushToast("info", MIGRATION_LOCK_MESSAGE);
       return;
     }

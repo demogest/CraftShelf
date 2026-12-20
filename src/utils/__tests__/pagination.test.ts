@@ -128,9 +128,11 @@ describe("confirmedMaxPage empty-page capping", () => {
     assert.equal(onEarlierPage.hasNext, true);
   });
 
-  it("keeps the tightest cap and ignores page 1, non-empty pages, and invalid caps", () => {
+  it("keeps the tightest cap and ignores page 1, non-empty pages, warnings, and invalid caps", () => {
     assert.equal(recordEmptyPageBound(null, 1, 0), null);
     assert.equal(recordEmptyPageBound(null, 3, 5), null);
+    assert.equal(recordEmptyPageBound(null, 4, 0, true), null);
+    assert.equal(recordEmptyPageBound(5, 4, 0, true), 5);
     assert.equal(recordEmptyPageBound(5, 4, 0), 3);
     assert.equal(recordEmptyPageBound(2, 6, 0), 2);
     assert.equal(recordEmptyPageBound(Number.NaN, 4, 0), 3);

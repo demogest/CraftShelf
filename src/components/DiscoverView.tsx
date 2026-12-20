@@ -133,6 +133,10 @@ export function DiscoverView() {
       ? confirmedMaxPageEntry.maxPage
       : null;
 
+  useEffect(() => {
+    setConfirmedMaxPageEntry(null);
+  }, [searchKey, hasCfKey]);
+
   const queuedList = useMemo(() => Array.from(queuedMap.values()), [queuedMap]);
 
   const toggleQueueProject = useCallback((proj: MarketProject) => {
@@ -212,13 +216,18 @@ export function DiscoverView() {
         if (reqId !== requestIdRef.current) return;
         setResult(res);
         setResultPage(page);
-        if (page > 1 && res.items.length === 0) {
+        if (page > 1 && res.items.length === 0 && res.warnings.length === 0) {
           setConfirmedMaxPageEntry((prev) => {
             const current =
               prev && prev.key === searchKey && prev.hasCfKey === hasCfKey
                 ? prev.maxPage
                 : null;
-            const nextCap = recordEmptyPageBound(current, page, res.items.length);
+            const nextCap = recordEmptyPageBound(
+              current,
+              page,
+              res.items.length,
+              res.warnings.length > 0,
+            );
             return nextCap !== null ? { key: searchKey, hasCfKey, maxPage: nextCap } : prev;
           });
         } else if (res.items.length > 0) {

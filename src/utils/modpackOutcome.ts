@@ -55,6 +55,31 @@ export function normalizeModFileName(filePathOrName: string): string {
   return base;
 }
 
+function stripTrailingErrorReason(entry: string): string {
+  const trimmed = entry.trim();
+  if (!trimmed.endsWith(")")) return trimmed;
+  let depth = 0;
+  for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+    const ch = trimmed[i];
+    if (ch === ")") {
+      depth += 1;
+    } else if (ch === "(") {
+      depth -= 1;
+      if (depth === 0) {
+        if (i > 0 && trimmed[i - 1] === " ") {
+          return trimmed.slice(0, i - 1).trim();
+        }
+        return trimmed;
+      }
+    }
+  }
+  return trimmed;
+}
+
+function normalizeFullPathForMatch(filePath: string): string {
+  return filePath.trim().replace(/\\/g, "/").toLowerCase();
+}
+
 export interface ManualModCompletionUpdate {
   nextCompletedKeys: Set<string>;
   newlyMatchedCount: number;
@@ -85,30 +110,44 @@ export function reconcileManualModCompletion(
   const reused = Number.isFinite(result.reusedCount) ? Math.max(0, Math.floor(result.reusedCount)) : 0;
   const successBudget = added + reused;
 
-  const failedRawSet = new Set<string>();
-  const failedBaseSet = new Set<string>();
+  const failedFullCounts = new Map<string, number>();
+  const failedBaseCounts = new Map<string, number>();
   for (const entry of result.failedFiles ?? []) {
-    const trimmed = entry.trim();
-    const parenIdx = trimmed.indexOf(" (");
-    const prefix = (parenIdx >= 0 ? trimmed.slice(0, parenIdx) : trimmed).trim();
+    const prefix = stripTrailingErrorReason(entry);
     if (!prefix) continue;
-    failedRawSet.add(prefix.toLowerCase());
-    failedBaseSet.add(normalizeModFileName(prefix));
+    if (prefix.includes("/") || prefix.includes("\\")) {
+      const key = normalizeFullPathForMatch(prefix);
+      failedFullCounts.set(key, (failedFullCounts.get(key) ?? 0) + 1);
+    } else {
+      const baseKey = normalizeModFileName(prefix);
+      if (baseKey) {
+        failedBaseCounts.set(baseKey, (failedBaseCounts.get(baseKey) ?? 0) + 1);
+      }
+    }
   }
 
   let newlyMatchedCount = 0;
   if (successBudget > 0 && manualRequiredMods.length > 0) {
+    // Consume exact full-path failures first so a bad copy in one directory never
+    // masks a valid copy with the same basename in another directory.
+    const survivingPaths: string[] = [];
     for (const rawPath of pickedPaths) {
+      const fullKey = normalizeFullPathForMatch(rawPath);
+      const fullFailCount = failedFullCounts.get(fullKey) ?? 0;
+      if (fullFailCount > 0) {
+        failedFullCounts.set(fullKey, fullFailCount - 1);
+        continue;
+      }
+      survivingPaths.push(rawPath);
+    }
+
+    for (const rawPath of survivingPaths) {
       if (newlyMatchedCount >= successBudget) break;
-      const fullLower = rawPath.trim().toLowerCase();
-      const rawBaseLower = extractBaseName(rawPath).trim().toLowerCase();
       const normBase = normalizeModFileName(rawPath);
       if (!normBase) continue;
-      if (
-        failedRawSet.has(fullLower) ||
-        failedRawSet.has(rawBaseLower) ||
-        failedBaseSet.has(normBase)
-      ) {
+      const baseFailCount = failedBaseCounts.get(normBase) ?? 0;
+      if (baseFailCount > 0) {
+        failedBaseCounts.set(normBase, baseFailCount - 1);
         continue;
       }
 

@@ -154,6 +154,10 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   };
 
   const handlePickTargetRoot = async () => {
+    if (useAppStore.getState().migrationPendingRestart) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     const picked = await api.pickFolder("选择游戏安装目录（.minecraft 根目录，可放 D:/E: 盘）");
     if (picked) {
       try {
@@ -166,6 +170,10 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   };
 
   const handleUsePortableRoot = async () => {
+    if (useAppStore.getState().migrationPendingRestart) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     try {
       const exeDir = await api.getExeDir();
       const portableMc = joinPath(exeDir, ".minecraft");
@@ -181,7 +189,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
 
   const handleInstall = async () => {
     if (!selectedMc || !versionName.trim()) return;
-    if (installBlockedByMigration) {
+    if (shouldBlockVersionInstall(useAppStore.getState().migrationPendingRestart, createPreset)) {
       pushToast("info", MIGRATION_LOCK_MESSAGE);
       return;
     }
@@ -255,25 +263,45 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                     {targetRoot}
                   </span>
                 </Tooltip>
-                <Tooltip content="选择其他 .minecraft 根目录（可放 D:/E: 盘）" side="bottom">
-                  <button
-                    type="button"
-                    onClick={() => void handlePickTargetRoot()}
-                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-sky-600 dark:text-sky-400 hover:bg-sky-500/12 transition-colors"
-                  >
-                    <FolderOpen className="w-3 h-3" />
-                    换到其他盘
-                  </button>
+                <Tooltip
+                  content={
+                    migrationLocked
+                      ? MIGRATION_LOCK_MESSAGE
+                      : "选择其他 .minecraft 根目录（可放 D:/E: 盘）"
+                  }
+                  side="bottom"
+                >
+                  <span className="inline-flex shrink-0">
+                    <button
+                      type="button"
+                      disabled={migrationLocked}
+                      onClick={() => void handlePickTargetRoot()}
+                      className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-sky-600 dark:text-sky-400 enabled:hover:bg-sky-500/12 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                      换到其他盘
+                    </button>
+                  </span>
                 </Tooltip>
-                <Tooltip content="在本程序所在目录下创建便携 .minecraft" side="bottom">
-                  <button
-                    type="button"
-                    onClick={() => void handleUsePortableRoot()}
-                    className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--accent-text)] hover:bg-[var(--accent-soft)] transition-colors"
-                  >
-                    <HardDrive className="w-3 h-3" />
-                    放当前程序目录
-                  </button>
+                <Tooltip
+                  content={
+                    migrationLocked
+                      ? MIGRATION_LOCK_MESSAGE
+                      : "在本程序所在目录下创建便携 .minecraft"
+                  }
+                  side="bottom"
+                >
+                  <span className="inline-flex shrink-0">
+                    <button
+                      type="button"
+                      disabled={migrationLocked}
+                      onClick={() => void handleUsePortableRoot()}
+                      className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--accent-text)] enabled:hover:bg-[var(--accent-soft)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <HardDrive className="w-3 h-3" />
+                      放当前程序目录
+                    </button>
+                  </span>
                 </Tooltip>
               </div>
             </div>

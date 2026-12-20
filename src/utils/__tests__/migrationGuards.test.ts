@@ -32,13 +32,45 @@ describe("migrationGuards", () => {
     assert.equal(shouldBlockVersionInstall(PENDING_MIGRATION, true), true);
   });
 
-  it("blocks launch only when migration is pending and syncPresetId is non-empty", () => {
+  it("blocks launch when migration is pending and syncPresetId is set or Microsoft token needs refresh", () => {
     assert.equal(shouldBlockLaunch(null, { syncPresetId: "preset-1" }), false);
     assert.equal(shouldBlockLaunch(PENDING_MIGRATION, {}), false);
     assert.equal(shouldBlockLaunch(PENDING_MIGRATION, { syncPresetId: null }), false);
     assert.equal(shouldBlockLaunch(PENDING_MIGRATION, { syncPresetId: "" }), false);
     assert.equal(shouldBlockLaunch(PENDING_MIGRATION, { syncPresetId: "   " }), false);
     assert.equal(shouldBlockLaunch(PENDING_MIGRATION, { syncPresetId: "preset-1" }), true);
+    assert.equal(
+      shouldBlockLaunch(PENDING_MIGRATION, {}, { accountType: "offline", tokenStatus: "offline" }),
+      false,
+    );
+    assert.equal(
+      shouldBlockLaunch(PENDING_MIGRATION, {}, { accountType: "microsoft", tokenStatus: "valid" }),
+      false,
+    );
+    assert.equal(
+      shouldBlockLaunch(
+        PENDING_MIGRATION,
+        {},
+        { accountType: "microsoft", tokenStatus: "needs_refresh" },
+      ),
+      true,
+    );
+    assert.equal(
+      shouldBlockLaunch(
+        PENDING_MIGRATION,
+        {},
+        { accountType: "microsoft", tokenStatus: "relogin_required" },
+      ),
+      true,
+    );
+    assert.equal(
+      shouldBlockLaunch(
+        null,
+        {},
+        { accountType: "microsoft", tokenStatus: "needs_refresh" },
+      ),
+      false,
+    );
   });
 
   it("blocks Microsoft login whenever migration restart is pending", () => {

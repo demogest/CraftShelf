@@ -65,8 +65,11 @@ export function recordEmptyPageBound(
   currentMaxPage: number | null,
   page: number,
   itemCount: number,
+  hasWarnings = false,
 ): number | null {
   const safeCurrent = normalizeOptionalPositiveCap(currentMaxPage);
+  // Aggregated search reports provider timeouts/errors via warnings rather than rejecting.
+  if (hasWarnings) return safeCurrent;
   const safePage = normalizePositiveInt(page, 1);
   const safeCount = normalizeNonNegativeInt(itemCount);
   if (safePage <= 1 || safeCount > 0) return safeCurrent;

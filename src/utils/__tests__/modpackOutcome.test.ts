@@ -335,6 +335,78 @@ describe("reconcileManualModCompletion", () => {
     assert.equal(zeroBudget.remainingCount, 2);
   });
 
+  it("matches valid duplicate-basename copy when another copy fails and handles parentheses in paths/reasons", () => {
+    const dupFullPath = reconcileManualModCompletion(
+      manualMods,
+      new Set(),
+      ["C:\\bad\\Mod-A-1.0.jar", "D:\\good\\Mod-A-1.0.jar"],
+      {
+        addedCount: 1,
+        reusedCount: 0,
+        failedFiles: ["C:\\bad\\Mod-A-1.0.jar (文件不存在)"],
+      },
+    );
+    assert.equal(dupFullPath.newlyMatchedCount, 1);
+    assert.equal(dupFullPath.nextCompletedKeys.has(getManualModKey(manualMods[0], 0)), true);
+    assert.equal(dupFullPath.remainingCount, 1);
+
+    const dupBaseOnly = reconcileManualModCompletion(
+      manualMods,
+      new Set(),
+      ["C:\\bad\\Mod-A-1.0.jar", "D:\\good\\Mod-A-1.0.jar"],
+      {
+        addedCount: 1,
+        reusedCount: 0,
+        failedFiles: ["Mod-A-1.0.jar (JAR 损坏)"],
+      },
+    );
+    assert.equal(dupBaseOnly.newlyMatchedCount, 1);
+    assert.equal(dupBaseOnly.nextCompletedKeys.has(getManualModKey(manualMods[0], 0)), true);
+    assert.equal(dupBaseOnly.unmatchedSuccessCount, 0);
+
+    const parensInPath = reconcileManualModCompletion(
+      manualMods,
+      new Set(),
+      [
+        "C:\\Users\\Player (Home)\\Downloads\\Mod-A-1.0.jar",
+        "D:\\Downloads\\Mod B 2.0.jar",
+      ],
+      {
+        addedCount: 1,
+        reusedCount: 0,
+        failedFiles: ["C:\\Users\\Player (Home)\\Downloads\\Mod-A-1.0.jar (文件不存在)"],
+      },
+    );
+    assert.equal(parensInPath.newlyMatchedCount, 1);
+    assert.equal(parensInPath.nextCompletedKeys.has(getManualModKey(manualMods[0], 0)), false);
+    assert.equal(parensInPath.nextCompletedKeys.has(getManualModKey(manualMods[1], 1)), true);
+
+    const nestedReasonMods: ManualModItem[] = [
+      {
+        name: "Mod Copy",
+        fileName: "Mod-A-1.0 (1).jar",
+        projectId: 103,
+        fileId: 203,
+        downloadPageUrl: "https://example.com/copy",
+        reason: "restricted",
+      },
+      manualMods[1],
+    ];
+    const nestedParens = reconcileManualModCompletion(
+      nestedReasonMods,
+      new Set(),
+      ["C:\\Downloads\\Mod-A-1.0 (1).jar", "C:\\Downloads\\Mod B 2.0.jar"],
+      {
+        addedCount: 1,
+        reusedCount: 0,
+        failedFiles: ["Mod-A-1.0 (1).jar (IO error (os error 2))"],
+      },
+    );
+    assert.equal(nestedParens.newlyMatchedCount, 1);
+    assert.equal(nestedParens.nextCompletedKeys.has(getManualModKey(nestedReasonMods[0], 0)), false);
+    assert.equal(nestedParens.nextCompletedKeys.has(getManualModKey(nestedReasonMods[1], 1)), true);
+  });
+
   it("keeps risk confirmation active when failedFiles exist even if all manual mods match", () => {
     const allMatched = reconcileManualModCompletion(
       manualMods,
