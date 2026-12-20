@@ -13,15 +13,13 @@ use crate::core::storage::{resolve_effective_data_dir, CasStorage};
 use crate::db::Database;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub storage: Arc<CasStorage>,
     pub running_games: Arc<RunningGameRegistry>,
-    pub sync_lock: Arc<Mutex<()>>,
-    pub cas_lock: Arc<RwLock<()>>,
     pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -96,9 +94,6 @@ pub fn run() {
             let db_arc = Arc::new(db);
             let storage_arc = Arc::new(storage);
             crate::core::marketplace::cleanup_stale_tmp_modpacks(&storage_arc);
-            let sync_lock = Arc::new(Mutex::new(()));
-            let cas_lock = Arc::new(RwLock::new(()));
-
             // Clean up any leftover portable self-update temporary / backup binaries from a prior update
             crate::core::app_updater::cleanup_stale_update_artifacts();
 
@@ -111,10 +106,9 @@ pub fn run() {
             {
                 let db_bg = db_arc.clone();
                 let storage_bg = storage_arc.clone();
-                let cas_bg = cas_lock.clone();
                 let app_bg = app.handle().clone();
                 std::thread::spawn(move || {
-                    if let Ok(_guard) = cas_bg.read() {
+                    if let Ok(_guard) = storage_bg.begin_write() {
                         if crate::core::mod_parser::upgrade_cached_mods_metadata(&db_bg, &storage_bg)
                         {
                             let _ = app_bg.emit("mods-metadata-upgraded", ());
@@ -127,8 +121,6 @@ pub fn run() {
                 db: db_arc,
                 storage: storage_arc,
                 running_games: Arc::new(RunningGameRegistry::default()),
-                sync_lock,
-                cas_lock,
                 java_install_cancel: Arc::new(Mutex::new(None)),
                 ms_login_cancel: Arc::new(Mutex::new(None)),
                 app_update_cancel: Arc::new(Mutex::new(None)),

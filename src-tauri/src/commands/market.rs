@@ -23,6 +23,7 @@ pub async fn set_curseforge_api_key(
         marketplace::verify_curseforge_api_key(key).await?;
     }
 
+    let _guard = state.storage.begin_write()?;
     app_config::set_curseforge_api_key(&state.db, cleaned.as_deref())?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
@@ -146,6 +147,7 @@ pub async fn install_resolved_dependencies(
                 .local_mod_hash
                 .as_deref()
                 .ok_or_else(|| crate::error::AppError::InvalidInput("缺少仓库哈希".into()))?;
+            let _guard = state.storage.begin_write()?;
             let info = dep_resolver::reuse_checked(
                 &state.db,
                 &state.storage,
@@ -196,11 +198,9 @@ pub async fn install_resolved_dependencies(
                 &sub_req,
                 cf_key.as_deref(),
                 Some(requested),
-                1,
-                1,
-                &|evt| {
+                (1, 1, &|evt| {
                     let _ = app.emit("task-progress", evt);
-                },
+                }),
             )
             .await
             {

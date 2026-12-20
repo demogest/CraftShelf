@@ -146,7 +146,9 @@ fn infer_mc_version_from_hint(text: &str) -> Option<String> {
         let parts: Vec<&str> = token.split('.').collect();
         if (parts.len() == 2 || parts.len() == 3)
             && parts[0] == "1"
-            && parts.iter().all(|p| !p.is_empty() && p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
         {
             return Some(token.to_string());
         }
@@ -294,7 +296,8 @@ fn build_desired_files(
             continue;
         }
         let safe_raw = fs_safety::sanitize_single_filename(&item.file_name)?;
-        let base_clean = strip_suffix_ignore_ascii_case(&safe_raw, ".disabled").unwrap_or(&safe_raw);
+        let base_clean =
+            strip_suffix_ignore_ascii_case(&safe_raw, ".disabled").unwrap_or(&safe_raw);
 
         let initial_name = if item.enabled {
             if ends_with_ignore_ascii_case(base_clean, ".jar") {
@@ -420,10 +423,10 @@ pub fn preview_switch(
         }
     }
 
-    to_add.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
-    to_remove.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-    to_keep.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-    untracked_files.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    to_add.sort_by_key(|a| a.file_name.to_lowercase());
+    to_remove.sort_by_key(|a| a.to_lowercase());
+    to_keep.sort_by_key(|a| a.to_lowercase());
+    untracked_files.sort_by_key(|a| a.to_lowercase());
 
     let is_in_sync = to_add.is_empty() && to_remove.is_empty();
 
@@ -439,6 +442,82 @@ pub fn preview_switch(
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwitchJournal {
+    backup: String,
+    old: Vec<String>,
+    additions: Vec<(String, String)>,
+    deploying: bool,
+}
+
+fn journal_key(dir: &Path) -> AppResult<String> {
+    Ok(format!("pending_switch:{}", dir.canonicalize()?.display()))
+}
+
+// Replaying recovery is safe even when a previous attempt stopped halfway through.
+fn recover_switch(db: &Database, dir: &Path, key: &str) -> AppResult<()> {
+    let Some(raw) = db.get_setting(key)? else {
+        return Ok(());
+    };
+    let journal: SwitchJournal = serde_json::from_str(&raw)?;
+    fs_safety::sanitize_single_filename(&journal.backup)?;
+    let backup = fs_safety::safe_join(dir, &journal.backup)?;
+    let mut errors = Vec::new();
+    if journal.deploying {
+        for (name, hash) in &journal.additions {
+            let result = (|| -> AppResult<()> {
+                let dest = fs_safety::safe_join(dir, name)?;
+                if !dest.try_exists()? {
+                    return Ok(());
+                }
+                // Once restored, an old file must never be removed by another replay.
+                if let Some(old) = journal.old.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+                    if !backup.join(old).try_exists()? {
+                        return Ok(());
+                    }
+                }
+                if dest.is_file() && CasStorage::hash_file(&dest)?.0 == *hash {
+                    fs::remove_file(dest)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    for name in &journal.old {
+        let result = (|| -> AppResult<()> {
+            fs_safety::sanitize_single_filename(name)?;
+            let src = backup.join(name);
+            let dest = dir.join(name);
+            if src.try_exists()? {
+                if dest.try_exists()? {
+                    return Err(AppError::Other("恢复目标已被占用".into()));
+                }
+                fs::rename(src, dest)?;
+            } else if !dest.try_exists()? {
+                return Err(AppError::Other("备份与原文件均缺失".into()));
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            errors.push(format!("{name}: {e}"));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(AppError::Other(format!(
+            "恢复未完成，保留备份 {}: {}",
+            backup.display(),
+            errors.join(", ")
+        )));
+    }
+    if backup.try_exists()? {
+        fs::remove_dir(&backup)?;
+    }
+    db.set_setting(key, None)
+}
+
 pub fn apply_preset(
     db: &Database,
     storage: &CasStorage,
@@ -446,7 +525,22 @@ pub fn apply_preset(
     game_mods_dir: &Path,
     disabled_mode: &str,
 ) -> AppResult<SyncResult> {
+    let _guard = storage.begin_write()?;
+    apply_preset_locked(db, storage, preset_id, game_mods_dir, disabled_mode)
+}
+
+pub(crate) fn apply_preset_locked(
+    db: &Database,
+    storage: &CasStorage,
+    preset_id: &str,
+    game_mods_dir: &Path,
+    disabled_mode: &str,
+) -> AppResult<SyncResult> {
     let start = Instant::now();
+
+    if game_mods_dir.is_dir() {
+        recover_switch(db, game_mods_dir, &journal_key(game_mods_dir)?)?;
+    }
 
     // Step 0: Validate preset existence, desired filenames, and every required blob BEFORE touching disk
     let _summary = db.get_preset_summary(preset_id)?;
@@ -493,10 +587,7 @@ pub fn apply_preset(
                 continue;
             }
         }
-        let blob_present = storage
-            .blob_path(&ef.hash)
-            .map(|p| p.is_file())
-            .unwrap_or(false);
+        let blob_present = storage.blob_path(&ef.hash)?.is_file();
         if !db.mod_exists(&ef.hash)? || !blob_present {
             untracked_paths.push(ef.path.clone());
         }
@@ -517,31 +608,63 @@ pub fn apply_preset(
         0
     };
 
-    // Step 2: Remove old / obsolete managed files
-    let mut removed = 0usize;
-    for p in remove_paths {
-        if fs::symlink_metadata(&p).is_ok() {
-            fs::remove_file(&p)?;
-            removed += 1;
-        }
+    let additions = desired
+        .iter()
+        .filter(|(lower, want)| {
+            !existing_map
+                .get(*lower)
+                .is_some_and(|ef| ef.hash == want.mod_hash)
+        })
+        .map(|(_, want)| (want.file_name.clone(), want.mod_hash.clone()))
+        .collect::<Vec<_>>();
+    let added = additions.len();
+    let removed = remove_paths.len();
+    let key = journal_key(game_mods_dir)?;
+    let mut journal = SwitchJournal {
+        backup: format!(".craftshelf-backup-{}", uuid::Uuid::new_v4()),
+        old: remove_paths
+            .iter()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| AppError::InvalidInput("无效的旧文件名".into()))?;
+                fs_safety::sanitize_single_filename(name)
+            })
+            .collect::<AppResult<_>>()?,
+        additions,
+        deploying: false,
+    };
+    let backup = game_mods_dir.join(&journal.backup);
+    fs::create_dir(&backup)?;
+    if let Err(e) = db.set_setting(&key, Some(&serde_json::to_string(&journal)?)) {
+        let _ = fs::remove_dir(&backup);
+        return Err(e);
     }
-
-    // Step 3: Materialize desired mods (hardlink or atomic copy)
-    let mut added = 0usize;
-    for (lower, want) in &desired {
-        match existing_map.get(lower) {
-            Some(ef) if ef.hash == want.mod_hash => continue,
-            _ => {
-                let dest = dest_paths
-                    .get(lower)
-                    .ok_or_else(|| AppError::Other("目标路径映射缺失".into()))?;
-                storage.materialize_blob(&want.mod_hash, dest)?;
-                added += 1;
+    let result = (|| -> AppResult<()> {
+        for name in &journal.old {
+            fs::rename(game_mods_dir.join(name), backup.join(name))?;
+        }
+        journal.deploying = true;
+        db.set_setting(&key, Some(&serde_json::to_string(&journal)?))?;
+        for (name, hash) in &journal.additions {
+            let dest = &dest_paths[&name.to_lowercase()];
+            if dest.try_exists()? {
+                return Err(AppError::Other(format!("目标已被占用: {name}")));
             }
+            storage.materialize_blob(hash, dest)?;
         }
+        db.set_settings_atomic(&[("active_preset_id", Some(preset_id)), (&key, None)])
+    })();
+    if let Err(error) = result {
+        if let Err(recovery) = recover_switch(db, game_mods_dir, &key) {
+            return Err(AppError::Other(format!("切换失败: {error}；{recovery}")));
+        }
+        return Err(error);
     }
-
-    db.set_setting("active_preset_id", Some(preset_id))?;
+    if let Err(e) = fs::remove_dir_all(&backup) {
+        eprintln!("清理切换备份 {} 失败: {e}", backup.display());
+    }
 
     Ok(SyncResult {
         preset_id: preset_id.to_string(),
@@ -551,4 +674,73 @@ pub fn apply_preset(
         protected_untracked,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn failed_deployment_restores_old_files_and_active_preset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("mods");
+        let cas = CasStorage::new(tmp.path()).unwrap();
+        let db = Database::open(&cas.db_path()).unwrap();
+        let preset = db
+            .create_preset(&CreatePresetInput {
+                name: "next".into(),
+                description: String::new(),
+                mc_version: String::new(),
+                loader: "fabric".into(),
+                accent_color: String::new(),
+            })
+            .unwrap();
+        let src = tmp.path().join("new.jar");
+        fs::write(&src, b"new").unwrap();
+        import_jar_paths(&db, &cas, &[src], Some(&preset.id), |_| {}).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("old.jar"), b"old").unwrap();
+        db.set_setting("active_preset_id", Some("prev")).unwrap();
+        fs::create_dir(dir.join("new.jar")).unwrap();
+        assert!(apply_preset(&db, &cas, &preset.id, &dir, "omit").is_err());
+        assert_eq!(fs::read(dir.join("old.jar")).unwrap(), b"old");
+        fs::remove_dir(dir.join("new.jar")).unwrap();
+        db.with_conn(|c| {
+            c.execute_batch("CREATE TRIGGER fail_active BEFORE INSERT ON settings WHEN NEW.key='active_preset_id' BEGIN SELECT RAISE(ABORT,'failure'); END;")?;
+            Ok(())
+        }).unwrap();
+        assert!(apply_preset(&db, &cas, &preset.id, &dir, "omit").is_err());
+        assert_eq!(fs::read(dir.join("old.jar")).unwrap(), b"old");
+        assert!(!dir.join("new.jar").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            db.get_setting("active_preset_id").unwrap().as_deref(),
+            Some("prev")
+        );
+    }
+
+    #[test]
+    fn interrupted_switch_recovers_before_next_preflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("mods");
+        fs::create_dir(&dir).unwrap();
+        let storage = CasStorage::new(tmp.path()).unwrap();
+        let db = Database::open(&storage.db_path()).unwrap();
+        let backup = dir.join(".craftshelf-backup-test");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("same.jar"), b"old").unwrap();
+        fs::write(dir.join("same.jar"), b"new").unwrap();
+        let key = journal_key(&dir).unwrap();
+        let journal = SwitchJournal {
+            backup: ".craftshelf-backup-test".into(),
+            old: vec!["same.jar".into()],
+            additions: vec![("same.jar".into(), CasStorage::hash_bytes(b"new"))],
+            deploying: true,
+        };
+        db.set_setting(&key, Some(&serde_json::to_string(&journal).unwrap()))
+            .unwrap();
+        assert!(apply_preset(&db, &storage, "missing", &dir, "omit").is_err());
+        assert_eq!(fs::read(dir.join("same.jar")).unwrap(), b"old");
+        assert!(!backup.exists());
+        assert!(db.get_setting(&key).unwrap().is_none());
+    }
 }
