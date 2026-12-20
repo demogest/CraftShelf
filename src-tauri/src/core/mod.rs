@@ -8,6 +8,7 @@ pub mod dep_resolver;
 pub mod env_detector;
 pub mod fs_safety;
 pub mod game_launcher;
+pub mod instance_assets;
 pub mod java_config;
 pub mod java_installer;
 pub mod link_resolver;
