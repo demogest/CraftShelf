@@ -227,8 +227,10 @@ export const api = {
     invoke<RemoteAddonsBundle>("fetch_remote_addons", { mcVersion }),
   installGameVersion: (req: InstallVersionRequest) =>
     invoke<InstallVersionResult>("install_game_version", { req }),
+  cancelVersionInstall: () => invoke<boolean>("cancel_version_install"),
   attachVersionAddon: (req: AttachAddonRequest) =>
     invoke<AddonOpResult>("attach_version_addon", { req }),
+  cancelAddonAttach: () => invoke<boolean>("cancel_addon_attach"),
   removeVersionAddon: (rootPath: string, versionId: string, addonKind: string) =>
     invoke<AddonOpResult>("remove_version_addon", { rootPath, versionId, addonKind }),
 

@@ -20,6 +20,7 @@ import {
   MIGRATION_LOCK_MESSAGE,
   shouldBlockVersionInstall,
 } from "../../utils/migrationGuards";
+import { CancelInstallButton } from "../ProgressToast";
 import { Tooltip } from "../ui/Tooltip";
 
 interface InstallVersionModalProps {
@@ -31,7 +32,6 @@ type LoaderChoice = "none" | "fabric" | "neoforge" | "forge" | "quilt";
 
 export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalProps) {
   const pushToast = useAppStore((s) => s.pushToast);
-  const setProgress = useAppStore((s) => s.setProgress);
   const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const addGameRoot = useAppStore((s) => s.addGameRoot);
@@ -57,7 +57,8 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   const [isCustomName, setIsCustomName] = useState(false);
   const [isolated, setIsolated] = useState(true);
   const [createPreset, setCreatePreset] = useState(true);
-  const [installing, setInstalling] = useState(false);
+  const [phase, setPhase] = useState<"installing" | "refreshing" | null>(null);
+  const installing = phase !== null;
 
   useEscapeKey(onClose, installing || showInstallJavaModal);
 
@@ -193,7 +194,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
       pushToast("info", MIGRATION_LOCK_MESSAGE);
       return;
     }
-    setInstalling(true);
+    setPhase("installing");
     try {
       const res = await api.installGameVersion({
         rootPath: targetRoot,
@@ -205,7 +206,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
         isolated,
         createPreset,
       });
-      setProgress(null);
+      setPhase("refreshing");
       await refreshEnvironment();
       if (res.createdPresetId) {
         await refreshAll(res.createdPresetId);
@@ -219,10 +220,13 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
       }
       onClose();
     } catch (e) {
-      setProgress(null);
-      pushToast("error", `安装失败: ${String(e)}`);
+      if (String(e).startsWith("已取消:")) {
+        pushToast("info", "已取消安装并清理临时文件");
+      } else {
+        pushToast("error", `安装失败: ${String(e)}`);
+      }
     } finally {
-      setInstalling(false);
+      setPhase(null);
     }
   };
 
@@ -307,14 +311,14 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+            <button type="button" className="modal-close" aria-label="关闭" disabled={installing} onClick={onClose}>
               <X />
             </button>
           </Tooltip>
         </div>
 
         {/* Body */}
-        <div className="modal-body grid grid-cols-1 md:grid-cols-12 gap-5">
+        <div inert={installing} className="modal-body grid grid-cols-1 md:grid-cols-12 gap-5">
           {/* Left 5 cols: MC Version Picker */}
           <section className="md:col-span-5 flex flex-col gap-2.5 min-w-0">
             <div className="flex items-center justify-between gap-2 h-6">
@@ -618,13 +622,13 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
               <span className="font-mono text-[var(--text-secondary)]">{versionName.trim()}</span>
             </span>
           )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn btn-ghost shrink-0"
-          >
-            取消
-          </button>
+          {phase === "installing" ? (
+            <CancelInstallButton cancel={api.cancelVersionInstall} />
+          ) : (
+            <button type="button" onClick={onClose} disabled={installing} className="btn btn-ghost shrink-0">
+              取消
+            </button>
+          )}
           <Tooltip
             content={
               installing
@@ -646,7 +650,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                 className="btn btn-primary"
               >
                 {installing ? <Loader2 className="animate-spin" /> : <Download />}
-                {installing ? "正在下载安装..." : "开始安装"}
+                {phase === "refreshing" ? "正在刷新..." : installing ? "正在下载安装..." : "开始安装"}
               </button>
             </span>
           </Tooltip>

@@ -4,6 +4,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { InstalledVersion, RemoteAddonsBundle } from "../../types";
+import { CancelInstallButton } from "../ProgressToast";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ManageAddonsModalProps {
@@ -15,7 +16,6 @@ type AddonTab = "optifine" | "fabric" | "neoforge" | "forge" | "quilt";
 
 export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) {
   const pushToast = useAppStore((s) => s.pushToast);
-  const setProgress = useAppStore((s) => s.setProgress);
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
   const removeAddonFromVersion = useAppStore((s) => s.removeAddonFromVersion);
 
@@ -24,7 +24,8 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
   const [tab, setTab] = useState<AddonTab>("optifine");
   const [selectedVer, setSelectedVer] = useState("");
   const [optifineMode, setOptifineMode] = useState<"auto" | "mod_jar" | "version_json">("auto");
-  const [working, setWorking] = useState(false);
+  const [phase, setPhase] = useState<"installing" | "refreshing" | "removing" | null>(null);
+  const working = phase !== null;
 
   useEscapeKey(onClose, working);
 
@@ -55,58 +56,43 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
     setSelectedVer(bundle[tab]?.[0]?.version ?? "");
   }, [tab, bundle]);
 
-  const handleInstallOnline = async () => {
-    if (!selectedVer) return;
-    setWorking(true);
+  const handleInstall = async (jarPath: string | null) => {
+    if (working || (!jarPath && !selectedVer)) return;
+    setPhase("installing");
     try {
       const res = await api.attachVersionAddon({
         rootPath: version.rootPath,
         versionId: version.id,
         addonKind: tab,
-        addonVersion: selectedVer,
+        addonVersion: jarPath ? null : selectedVer,
         installMode: tab === "optifine" ? optifineMode : "auto",
-        localInstallerPath: null,
+        localInstallerPath: jarPath,
       });
-      setProgress(null);
+      setPhase("refreshing");
       await refreshInstalledVersions(version.rootPath);
       pushToast("success", res.message);
     } catch (e) {
-      setProgress(null);
-      pushToast("error", `安装组件失败: ${String(e)}`);
+      if (String(e).startsWith("已取消:")) {
+        pushToast("info", "已取消安装并清理临时文件");
+      } else {
+        pushToast("error", `安装组件失败: ${String(e)}`);
+      }
     } finally {
-      setWorking(false);
+      setPhase(null);
     }
   };
 
   const handleInstallLocalJar = async () => {
     const jarPath = await api.pickLocalAddonJar();
-    if (!jarPath) return;
-    setWorking(true);
-    try {
-      const res = await api.attachVersionAddon({
-        rootPath: version.rootPath,
-        versionId: version.id,
-        addonKind: tab,
-        addonVersion: null,
-        installMode: tab === "optifine" ? optifineMode : "auto",
-        localInstallerPath: jarPath,
-      });
-      await refreshInstalledVersions(version.rootPath);
-      pushToast("success", res.message);
-    } catch (e) {
-      pushToast("error", `离线附加失败: ${String(e)}`);
-    } finally {
-      setProgress(null);
-      setWorking(false);
-    }
+    if (jarPath) await handleInstall(jarPath);
   };
 
   const handleRemoveAddon = async (addonKind: string) => {
-    setWorking(true);
+    setPhase("removing");
     try {
       await removeAddonFromVersion(version.rootPath, version.id, addonKind);
     } finally {
-      setWorking(false);
+      setPhase(null);
     }
   };
 
@@ -139,14 +125,14 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+            <button type="button" className="modal-close" aria-label="关闭" disabled={working} onClick={onClose}>
               <X />
             </button>
           </Tooltip>
         </div>
 
         {/* Body */}
-        <div className="modal-body space-y-5">
+        <div inert={working} className="modal-body space-y-5">
           {/* Installed Addons */}
           <section className="space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -282,7 +268,7 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
                 <button
                   type="button"
                   disabled={working || !selectedVer}
-                  onClick={() => void handleInstallOnline()}
+                  onClick={() => void handleInstall(null)}
                   className="btn btn-primary btn-lg shrink-0"
                 >
                   {working ? <Loader2 className="animate-spin" /> : <Download />}
@@ -313,9 +299,13 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
               正在处理，请稍候...
             </span>
           )}
-          <button type="button" onClick={onClose} disabled={working} className="btn btn-ghost">
-            关闭
-          </button>
+          {phase === "installing" ? (
+            <CancelInstallButton cancel={api.cancelAddonAttach} />
+          ) : (
+            <button type="button" onClick={onClose} disabled={working} className="btn btn-ghost">
+              关闭
+            </button>
+          )}
         </div>
       </div>
     </div>
