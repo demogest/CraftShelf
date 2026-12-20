@@ -130,15 +130,15 @@ function VirtualListInner<T>(
     const padX =
       (Number.parseFloat(style.paddingLeft) || 0) +
       (Number.parseFloat(style.paddingRight) || 0);
-    const padY =
-      (Number.parseFloat(style.paddingTop) || 0) +
-      (Number.parseFloat(style.paddingBottom) || 0);
     const nextWidth = Math.max(0, el.clientWidth - padX);
-    const nextHeight = Math.max(0, el.clientHeight - padY);
+    const nextHeight = Math.max(0, el.clientHeight);
     if (nextWidth > 0) setContentWidth((prev) => (prev === nextWidth ? prev : nextWidth));
     if (nextHeight > 0) {
       setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
     }
+    const canvasOffsetTop = canvasRef.current ? canvasRef.current.offsetTop : 0;
+    const localScrollTop = Math.max(0, el.scrollTop - canvasOffsetTop);
+    setScrollTop((prev) => (prev === localScrollTop ? prev : localScrollTop));
   }, []);
 
   useLayoutEffect(() => {
@@ -155,7 +155,8 @@ function VirtualListInner<T>(
       const entry = entries[0];
       if (!entry) return;
       const nextWidth = Math.max(0, entry.contentRect.width);
-      const nextHeight = Math.max(0, entry.contentRect.height);
+      // Use clientHeight so scrolled content covering the scrollport's vertical padding stays rendered.
+      const nextHeight = Math.max(0, el.clientHeight || entry.contentRect.height);
       if (nextWidth > 0) setContentWidth((prev) => (prev === nextWidth ? prev : nextWidth));
       if (nextHeight > 0) {
         setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
@@ -228,14 +229,15 @@ function VirtualListInner<T>(
     if (!isVirtualized) return;
     const el = scrollRef.current;
     if (!el) return;
+    const maxElScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (el.scrollTop > maxElScrollTop) {
+      el.scrollTop = maxElScrollTop;
+    }
     const canvasOffsetTop = canvasRef.current ? canvasRef.current.offsetTop : 0;
     const localScrollTop = Math.max(0, el.scrollTop - canvasOffsetTop);
-    const maxScrollTop = Math.max(0, range.totalHeight - viewportHeight);
-    if (localScrollTop > maxScrollTop) {
-      const clampedTop = maxScrollTop === 0 ? 0 : maxScrollTop + canvasOffsetTop;
-      el.scrollTop = clampedTop;
-      setScrollTop(maxScrollTop);
-    }
+    const maxLocalScrollTop = Math.max(0, range.totalHeight - viewportHeight);
+    const clampedLocal = Math.min(localScrollTop, maxLocalScrollTop);
+    setScrollTop((prev) => (prev === clampedLocal ? prev : clampedLocal));
   }, [isVirtualized, range.totalHeight, viewportHeight]);
 
   const scrollToIndex = useCallback(
@@ -363,11 +365,9 @@ function VirtualListInner<T>(
       const showDivider = rowDivider && !isGrid && index < items.length - 1;
       const content = renderItem(item, index, meta);
       const itemStyle =
-        isGrid && isVirtualized
+        isVirtualized || (rowDivider && !isGrid)
           ? { height: itemHeight }
-          : rowDivider && !isGrid
-            ? { height: itemHeight }
-            : undefined;
+          : undefined;
 
       return (
         <div
@@ -400,7 +400,7 @@ function VirtualListInner<T>(
           ref={canvasRef}
           role={isTableBody ? "none" : undefined}
           className={`relative ${innerClassName}`}
-          style={{ height: range.totalHeight }}
+          style={{ height: range.totalHeight, boxSizing: "content-box" }}
         >
           <div
             role={isTableBody ? "none" : undefined}

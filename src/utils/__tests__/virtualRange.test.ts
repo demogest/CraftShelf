@@ -350,4 +350,27 @@ describe("computeScrollTopForIndex", () => {
     const row3Bottom = row3Top + 148;
     assert.equal(next, row3Bottom - 316);
   });
+
+  it("aligns to itemTop in auto mode when item is taller than viewport", () => {
+    const next = computeScrollTopForIndex({
+      index: 0,
+      itemCount: 20,
+      itemHeight: 148,
+      viewportHeight: 100,
+      scrollTop: 0,
+      align: "auto",
+    });
+    assert.equal(next, 0);
+
+    const lower = computeScrollTopForIndex({
+      index: 2,
+      itemCount: 20,
+      itemHeight: 148,
+      gap: 10,
+      viewportHeight: 100,
+      scrollTop: 0,
+      align: "auto",
+    });
+    assert.equal(lower, 2 * 158);
+  });
 });

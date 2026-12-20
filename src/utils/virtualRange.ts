@@ -261,7 +261,7 @@ export function computeScrollTopForIndex(input: ScrollToIndexInput): number {
       if (itemTop < currentScrollTop) {
         target = itemTop;
       } else if (itemBottom > currentScrollTop + viewportHeight) {
-        target = itemBottom - viewportHeight;
+        target = itemHeight >= viewportHeight ? itemTop : itemBottom - viewportHeight;
       } else {
         target = currentScrollTop;
       }

@@ -19,7 +19,9 @@ use crate::core::yggdrasil_auth::is_any_loopback_host;
 use crate::error::AppError;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
-use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
+};
 use reqwest::{Client, Proxy, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -29,7 +31,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -565,6 +567,7 @@ struct RateLimiterState {
 /// Thread-safe fractional token-bucket rate limiter shared across concurrent downloads.
 pub struct RateLimiter {
     state: Mutex<RateLimiterState>,
+    epoch: AtomicU64,
 }
 
 impl RateLimiter {
@@ -578,6 +581,7 @@ impl RateLimiter {
                 tokens: capacity,
                 last_refill: Instant::now(),
             }),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -593,7 +597,7 @@ impl RateLimiter {
         }
     }
 
-    /// Updates the rate limit dynamically.
+    /// Updates the rate limit dynamically and wakes any waiters sleeping under an older limit.
     pub fn set_limit_kbps(&self, limit_kbps: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (rate_bps, capacity) = Self::compute_params(limit_kbps);
@@ -605,6 +609,7 @@ impl RateLimiter {
             0.0
         };
         state.last_refill = Instant::now();
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Returns the active limit in bytes/sec (`None` if unlimited).
@@ -642,8 +647,20 @@ impl RateLimiter {
         }
     }
 
+    fn current_debt_wait(&self) -> Duration {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rate) = state.rate_bps else {
+            return Duration::ZERO;
+        };
+        if state.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((-state.tokens) / rate)
+        }
+    }
+
     /// Asynchronously waits for `bytes` of budget, slicing sleeps so cancellation
-    /// stays responsive without blocking async executor worker threads.
+    /// and dynamic limit changes stay responsive without blocking async executor worker threads.
     pub async fn acquire(
         &self,
         bytes: usize,
@@ -655,25 +672,31 @@ impl RateLimiter {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DownloadError::cancelled("下载已取消"));
         }
+        let mut observed_epoch = self.epoch.load(Ordering::Acquire);
         let wait = self.reserve(bytes);
         if wait.is_zero() {
             return Ok(());
         }
 
-        let deadline = Instant::now() + wait;
+        let mut deadline = Instant::now() + wait;
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(DownloadError::cancelled("下载已取消"));
+            }
+            let current_epoch = self.epoch.load(Ordering::Acquire);
+            if current_epoch != observed_epoch {
+                observed_epoch = current_epoch;
+                let updated_wait = self.current_debt_wait();
+                if updated_wait.is_zero() {
+                    return Ok(());
+                }
+                deadline = Instant::now() + updated_wait;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(());
             }
-            let slice = if cancel.is_some() {
-                remaining.min(Duration::from_millis(RATE_LIMIT_CANCEL_POLL_MS))
-            } else {
-                remaining
-            };
+            let slice = remaining.min(Duration::from_millis(RATE_LIMIT_CANCEL_POLL_MS));
             sleep_async(slice).await;
         }
     }
@@ -684,6 +707,20 @@ async fn sleep_async(duration: Duration) {
         return;
     }
     let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration)).await;
+}
+
+async fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<(), DownloadError> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::cancelled("下载已取消"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        sleep_async(remaining.min(Duration::from_millis(RATE_LIMIT_CANCEL_POLL_MS))).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,7 +1050,13 @@ impl DownloadScheduler {
                         Duration::from_millis(DEFAULT_BACKOFF_BASE_MS),
                         Duration::from_millis(DEFAULT_BACKOFF_MAX_MS),
                     );
-                    sleep_async(delay).await;
+                    if let Err(cancel_err) = sleep_cancellable(delay, cancel).await {
+                        self.failed_queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure(&request, &cancel_err, attempt + 1);
+                        return Err(cancel_err);
+                    }
                 }
             }
         }
@@ -1198,6 +1241,8 @@ pub async fn download_with_resume(
 
         let mut existing_size = 0u64;
         let mut if_range_validator: Option<String> = None;
+        let mut saved_etag: Option<String> = None;
+        let mut saved_last_modified: Option<String> = None;
 
         if allow_resume && part_path.exists() {
             let meta = read_part_meta(&meta_path);
@@ -1205,9 +1250,18 @@ pub async fn download_with_resume(
                 .as_ref()
                 .is_none_or(|m| m.url == request.url);
             if url_matches {
-                existing_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                if existing_size > 0 {
-                    if_range_validator = meta.and_then(|m| m.etag.or(m.last_modified));
+                let on_disk_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                if request.expected_size.is_some_and(|exp| on_disk_size > exp) {
+                    cleanup_partial_files(&part_path, &meta_path);
+                } else {
+                    existing_size = on_disk_size;
+                    if existing_size > 0 {
+                        if let Some(m) = meta {
+                            saved_etag = m.etag;
+                            saved_last_modified = m.last_modified;
+                            if_range_validator = saved_etag.clone().or_else(|| saved_last_modified.clone());
+                        }
+                    }
                 }
             } else {
                 cleanup_partial_files(&part_path, &meta_path);
@@ -1217,7 +1271,10 @@ pub async fn download_with_resume(
         }
 
         let sent_range = allow_resume && existing_size > 0;
-        let mut req_builder = client.get(parsed_url.clone());
+        let mut req_builder = client
+            .get(parsed_url.clone())
+            // Ensure byte ranges and Content-Length correspond to uncompressed payload bytes.
+            .header(ACCEPT_ENCODING, "identity");
         if sent_range {
             req_builder = req_builder.header(RANGE, format!("bytes={existing_size}-"));
             if let Some(validator) = if_range_validator.as_deref() {
@@ -1226,7 +1283,18 @@ pub async fn download_with_resume(
         }
 
         let resp = req_builder.send().await.map_err(|e| classify_reqwest_error(&e))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::cancelled("下载已取消"));
+        }
         let status = resp.status();
+        let has_content_encoding = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                let trimmed = v.trim();
+                !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+            });
         let etag = resp
             .headers()
             .get(ETAG)
@@ -1286,6 +1354,12 @@ pub async fn download_with_resume(
         let mut total_bytes_expected = request.expected_size;
 
         let mut file = if status == StatusCode::PARTIAL_CONTENT && sent_range {
+            if has_content_encoding {
+                cleanup_partial_files(&part_path, &meta_path);
+                return Err(DownloadError::hash_mismatch(
+                    "服务器在 206 断点响应中返回了压缩编码，需要重新完整下载",
+                ));
+            }
             let content_range = resp
                 .headers()
                 .get(CONTENT_RANGE)
@@ -1340,23 +1414,36 @@ pub async fn download_with_resume(
                 .map_err(|e| DownloadError::disk_io(format!("创建临时下载文件失败: {e}")))?
         };
 
-        if let (Some(exp), Some(content_len)) = (request.expected_size, resp.content_length()) {
-            let projected = resumed_from.saturating_add(content_len);
-            if projected != exp {
-                cleanup_partial_files(&part_path, &meta_path);
-                return Err(DownloadError::hash_mismatch(format!(
-                    "响应大小与预期不符：预期 {exp} 字节，预计得到 {projected} 字节"
-                )));
+        if !has_content_encoding {
+            if let (Some(exp), Some(content_len)) = (request.expected_size, resp.content_length()) {
+                let projected = resumed_from.saturating_add(content_len);
+                if projected != exp {
+                    cleanup_partial_files(&part_path, &meta_path);
+                    return Err(DownloadError::hash_mismatch(format!(
+                        "响应大小与预期不符：预期 {exp} 字节，预计得到 {projected} 字节"
+                    )));
+                }
             }
         }
+
+        let effective_etag = if status == StatusCode::PARTIAL_CONTENT {
+            etag.clone().or(saved_etag)
+        } else {
+            etag.clone()
+        };
+        let effective_last_modified = if status == StatusCode::PARTIAL_CONTENT {
+            last_modified.or(saved_last_modified)
+        } else {
+            last_modified
+        };
 
         if enable_resume {
             write_part_meta(
                 &meta_path,
                 &PartMeta {
                     url: request.url.clone(),
-                    etag: etag.clone(),
-                    last_modified,
+                    etag: effective_etag,
+                    last_modified: effective_last_modified,
                     total_size: total_bytes_expected,
                 },
             );
@@ -1916,7 +2003,7 @@ mod tests {
     fn download_with_resume_handles_416_stale_part_by_restarting_full() {
         let payload = b"fresh-after-416".to_vec();
         let payload_srv = payload.clone();
-        let (url, _recorded, handle) = spawn_http_server(2, move |idx, _headers| {
+        let (url, recorded, handle) = spawn_http_server(2, move |idx, _headers| {
             if idx == 0 {
                 (416, "Range Not Satisfiable", vec![], Vec::new())
             } else {
@@ -1926,7 +2013,8 @@ mod tests {
 
         let dir = tempdir().expect("tempdir");
         let dest = dir.path().join("recovered.jar");
-        fs::write(part_path_for(&dest), b"too-long-stale-part-bytes-0123456789").expect("seed part");
+        // Seed a partial smaller than expected_size so Range is actually sent and triggers 416.
+        fs::write(part_path_for(&dest), b"stale-part").expect("seed part");
 
         let client = DownloadPolicy {
             proxy_mode: ProxyMode::Direct,
@@ -1949,6 +2037,11 @@ mod tests {
         ))
         .expect("416 recovery");
         handle.join().expect("server thread");
+
+        let reqs = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].headers.get("range").map(String::as_str), Some("bytes=10-"));
+        assert!(!reqs[1].headers.contains_key("range"));
 
         assert_eq!(outcome.resumed_from, 0);
         assert_eq!(fs::read(&dest).expect("read dest"), payload);
@@ -2094,5 +2187,211 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind, DownloadErrorKind::Cancelled);
         assert!(part.exists());
+    }
+
+    #[test]
+    fn download_with_resume_cleans_stale_part_on_url_change_and_oversize() {
+        let payload = b"clean-fresh-body".to_vec();
+        let payload_srv = payload.clone();
+        let (url, recorded, handle) = spawn_http_server(2, move |_idx, _headers| {
+            (200, "OK", vec![], payload_srv.clone())
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let client = DownloadPolicy {
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        }
+        .build_client("CraftShelf-Test")
+        .expect("client");
+        let cancel = AtomicBool::new(false);
+
+        // Case 1: `.part.meta` points to a different URL -> discard stale partial and do not send Range.
+        let dest_url = dir.path().join("url-changed.jar");
+        fs::write(part_path_for(&dest_url), b"old-url-bytes").expect("seed part");
+        write_part_meta(
+            &meta_path_for(&dest_url),
+            &PartMeta {
+                url: "http://example.invalid/other.jar".to_owned(),
+                etag: Some("\"old-etag\"".to_owned()),
+                last_modified: None,
+                total_size: Some(payload.len() as u64),
+            },
+        );
+        let req_url = DownloadRequest {
+            id: "url-change".to_owned(),
+            url: url.clone(),
+            dest_path: dest_url.clone(),
+            expected_size: Some(payload.len() as u64),
+            expected_hash: Some(ExpectedHash::Sha256(sha256_hex(&payload))),
+            label: "URL变更测试".to_owned(),
+        };
+        let outcome = tauri::async_runtime::block_on(download_with_resume(
+            &client, &req_url, true, None, &cancel, None,
+        ))
+        .expect("fresh download after url change");
+        assert_eq!(outcome.resumed_from, 0);
+        assert!(!outcome.fell_back_to_full);
+        assert_eq!(fs::read(&dest_url).expect("read dest"), payload);
+
+        // Case 2: `.part` is larger than expected_size -> discard immediately without sending Range.
+        let dest_over = dir.path().join("oversized.jar");
+        fs::write(part_path_for(&dest_over), vec![b'x'; payload.len() + 64]).expect("seed oversize part");
+        let req_over = DownloadRequest {
+            id: "oversize".to_owned(),
+            url,
+            dest_path: dest_over.clone(),
+            expected_size: Some(payload.len() as u64),
+            expected_hash: Some(ExpectedHash::Sha256(sha256_hex(&payload))),
+            label: "超长缓存测试".to_owned(),
+        };
+        let outcome_over = tauri::async_runtime::block_on(download_with_resume(
+            &client, &req_over, true, None, &cancel, None,
+        ))
+        .expect("fresh download after oversize part");
+        handle.join().expect("server thread");
+
+        assert_eq!(outcome_over.resumed_from, 0);
+        assert_eq!(fs::read(&dest_over).expect("read dest"), payload);
+
+        let reqs = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(reqs.len(), 2);
+        for req in reqs.iter() {
+            assert!(!req.headers.contains_key("range"));
+            assert_eq!(
+                req.headers.get("accept-encoding").map(String::as_str),
+                Some("identity")
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_retries_transient_503_and_records_exhaustion() {
+        let payload = b"recovered-after-503".to_vec();
+        let payload_srv = payload.clone();
+        // Requests 0: 503, 1: 200 (success); 2..=3: 503 (exhaustion with max_retries=1)
+        let (url, recorded, handle) = spawn_http_server(4, move |idx, _headers| {
+            if idx == 0 || idx >= 2 {
+                (503, "Service Unavailable", vec![], Vec::new())
+            } else {
+                (200, "OK", vec![], payload_srv.clone())
+            }
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let sched = DownloadScheduler::new(DownloadPolicy {
+            max_concurrency: 2,
+            proxy_mode: ProxyMode::Direct,
+            max_retries: 1,
+            ..Default::default()
+        });
+        let client = sched.build_client("CraftShelf-Test").expect("client");
+        let cancel = AtomicBool::new(false);
+
+        let ok_req = DownloadRequest {
+            id: "retry-ok".to_owned(),
+            url: url.clone(),
+            dest_path: dir.path().join("retry-ok.jar"),
+            expected_size: Some(payload.len() as u64),
+            expected_hash: Some(ExpectedHash::Sha256(sha256_hex(&payload))),
+            label: "瞬时故障恢复".to_owned(),
+        };
+        let outcome = tauri::async_runtime::block_on(
+            sched.download_task(&client, ok_req, &cancel, None),
+        )
+        .expect("should recover on second attempt");
+        assert_eq!(outcome.bytes_written, payload.len() as u64);
+        assert!(sched.failed_queue().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        let fail_req = DownloadRequest {
+            id: "retry-fail".to_owned(),
+            url,
+            dest_path: dir.path().join("retry-fail.jar"),
+            expected_size: None,
+            expected_hash: None,
+            label: "重试耗尽".to_owned(),
+        };
+        let err = tauri::async_runtime::block_on(
+            sched.download_task(&client, fail_req, &cancel, None),
+        )
+        .unwrap_err();
+        handle.join().expect("server thread");
+
+        assert_eq!(err.kind, DownloadErrorKind::Http5xx);
+        assert_eq!(recorded.lock().unwrap_or_else(|e| e.into_inner()).len(), 4);
+        let failed = sched.failed_queue().lock().unwrap_or_else(|e| e.into_inner()).list();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].id, "retry-fail");
+        assert_eq!(failed[0].attempts, 2);
+        assert!(failed[0].retryable);
+    }
+
+    #[test]
+    fn scheduler_update_policy_raises_concurrency_for_queued_waiters() {
+        let sched = DownloadScheduler::new(DownloadPolicy {
+            max_concurrency: 1,
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        });
+        tauri::async_runtime::block_on(async {
+            let p1 = sched.acquire_permit().await;
+            let mut w2 = Box::pin(sched.acquire_permit());
+            let mut w3 = Box::pin(sched.acquire_permit());
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(w2.as_mut().poll(&mut cx).is_pending());
+            assert!(w3.as_mut().poll(&mut cx).is_pending());
+
+            sched
+                .update_policy(DownloadPolicy {
+                    max_concurrency: 3,
+                    proxy_mode: ProxyMode::Direct,
+                    ..Default::default()
+                })
+                .expect("update policy");
+
+            let p2 = w2.await;
+            let p3 = w3.await;
+            assert_eq!(sched.active_count(), 3);
+            drop((p1, p2, p3));
+            assert_eq!(sched.active_count(), 0);
+        });
+    }
+
+    #[test]
+    fn rate_limiter_disabling_interrupts_active_sleep() {
+        let limiter = Arc::new(RateLimiter::new(Some(16))); // 16 KiB/s, burst 16 KiB
+        let _ = limiter.reserve(16 * 1024); // drain burst
+        let limiter_bg = Arc::clone(&limiter);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            limiter_bg.set_limit_kbps(None);
+        });
+
+        let start = Instant::now();
+        // Without disabling, 32 KiB @ 16 KiB/s would wait ~2 seconds.
+        tauri::async_runtime::block_on(limiter.acquire(32 * 1024, None)).expect("acquire");
+        trigger.join().expect("trigger thread");
+        assert!(
+            start.elapsed() < Duration::from_millis(700),
+            "expected dynamic unlimited override to exit sleep early, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn sleep_cancellable_exits_promptly() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let err = tauri::async_runtime::block_on(sleep_cancellable(Duration::from_secs(5), &cancel))
+            .unwrap_err();
+        trigger.join().expect("trigger thread");
+        assert_eq!(err.kind, DownloadErrorKind::Cancelled);
+        assert!(start.elapsed() < Duration::from_millis(700));
     }
 }
