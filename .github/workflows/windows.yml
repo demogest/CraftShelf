@@ -19,15 +19,15 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: windows-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
-
 jobs:
   build:
     name: Build & Verify (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
+
+    concurrency:
+      group: windows-build-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
     outputs:
       should_publish_ci: ${{ steps.pkg_mode.outputs.is_ci_release }}
@@ -133,6 +133,21 @@ jobs:
 
       - name: Type-check and build frontend
         run: npm run build
+
+      - name: Run frontend tests (when configured)
+        run: |
+          $pkg = Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json
+          $testScript = if ($pkg.scripts -and ($pkg.scripts.PSObject.Properties.Name -contains "test")) {
+            [string]$pkg.scripts.test
+          } else {
+            ""
+          }
+          if (-not [string]::IsNullOrWhiteSpace($testScript)) {
+            npm test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "No frontend 'test' script defined in package.json; skipping."
+          }
 
       - name: Check Rust formatting (non-blocking)
         continue-on-error: true
@@ -270,8 +285,8 @@ jobs:
 
           foreach ($bin in @($signedExes[0], $signedInstallers[0])) {
             $sig = Get-AuthenticodeSignature -LiteralPath $bin.FullName
-            if (-not $sig.SignerCertificate) {
-              throw "SignPath output binary is missing an Authenticode signature: $($bin.Name) (Status=$($sig.Status))"
+            if (-not $sig.SignerCertificate -or $sig.Status -ne 'Valid') {
+              throw "SignPath output binary failed Authenticode verification: $($bin.Name) (Status=$($sig.Status), Message=$($sig.StatusMessage))"
             }
             Write-Host "Verified signature on $($bin.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
           }
@@ -411,6 +426,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
 
+    concurrency:
+      group: release-publish-${{ github.ref }}
+      cancel-in-progress: false
+
     permissions:
       contents: write
 
@@ -462,6 +481,11 @@ jobs:
       )
     runs-on: ubuntu-latest
 
+    # Serialize rolling ci-latest updates across pushes/dispatches so concurrent runs never cancel mid-upload.
+    concurrency:
+      group: windows-publish-ci-${{ github.repository }}
+      cancel-in-progress: false
+
     permissions:
       contents: write
 
@@ -482,7 +506,7 @@ jobs:
         working-directory: assets
         run: sha256sum --check SHA256SUMS.txt
 
-      - name: Publish or atomically update ci-latest pre-release
+      - name: Publish or update ci-latest pre-release (binaries before manifest)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -505,7 +529,7 @@ jobs:
             # 1. Upload new installer & portable archive FIRST so manifest never points to missing files
             gh release upload "$TAG" assets/*.exe assets/*.zip --clobber
 
-            # 2. Atomically replace signed update-manifest.json and SHA256SUMS.txt last
+            # 2. Replace signed update-manifest.json and SHA256SUMS.txt last (reduces torn-read window; GitHub Release API is not cross-file atomic)
             gh release upload "$TAG" assets/update-manifest.json assets/SHA256SUMS.txt --clobber
 
             # 3. Update release title & notes
@@ -521,12 +545,13 @@ jobs:
             fi
 
             # 4. Clean up obsolete versioned binaries from previous CI builds
-            for old in $OLD_ASSETS; do
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
               if [ ! -f "assets/${old}" ]; then
                 echo "Deleting obsolete CI asset: ${old}"
                 gh release delete-asset "$TAG" "$old" --yes || true
               fi
-            done
+            done <<< "$OLD_ASSETS"
           else
             if [ -s release-meta/release-notes.md ]; then
               gh release create "$TAG" \

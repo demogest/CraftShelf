@@ -32,6 +32,7 @@
 - [本地开发与构建](#本地开发与构建)
 - [版本升级与 CI/CD 发布](#版本升级与-cicd-发布)
 - [安全与隐私](#安全与隐私)
+- [开发路线图](ROADMAP.md)
 - [开源许可](#开源许可)
 
 ---
@@ -44,8 +45,10 @@
 - **未收录模组自动保护**：同步前自动检测并收入用户手动放入游戏 `mods/` 目录的 `.jar` 文件，防止意外丢失。
 - **灵活禁用策略与孤儿清理**：支持「重命名为 `.disabled`」或「从游戏目录移出」两种禁用方式；模组库支持按字段排序、点击查看每个模组的预设引用关系，并提供带预览二次确认的安全**孤儿模组垃圾回收（GC）**。
 
-### 2. 在线资源市场与跨搜索批量安装
+### 2. 在线资源市场、链接导入与协议接管
 - **Modrinth + CurseForge 聚合搜索**：一站式浏览与下载**模组（Mods）、光影包（Shaders）、材质包（Resource Packs）**；内置 **100+ 热门模组中文词典智能联想**与 MC 百科直达。
+- **`modrinth://` 与 `curseforge://` 协议接管**：免管理员权限通过 `HKCU\Software\Classes` 注册接管（安装版与便携版均适用），自动备份原有接管程序并支持无损还原，配合单实例唤醒避免多开冲突。
+- **应用内链接导入（含数据包）**：支持粘贴 Modrinth / CurseForge 网页或协议链接，统一解析并下载安装**模组、整合包、光影、材质包与数据包（Datapacks，可安装至指定存档或版本全局目录）**，全链路经过域名白名单与哈希/大小校验。
 - **跨搜索、跨分页批量安装队列**：在资源市场中连续勾选多个项目加入批量队列，系统自动按目标预设或游戏版本匹配最合适的 MC 版本与加载器，支持逐项覆写版本、自动解析并合并必需前置依赖、统一进度安装与随时取消，批量结束后仅执行一次目录同步。
 - **预设一键检查更新与依赖补齐**：基于 Modrinth **SHA-512** 精准匹配已安装文件，一键检测并应用模组更新；发现缺失前置依赖时可直接从市场解析并批量补齐。
 - **安全凭证托管**：CurseForge API Key 仅在本地通过 **Windows DPAPI (`CryptProtectData`)** 加密后存入 SQLite，前端不持有、不回显明文。
@@ -53,19 +56,21 @@
 ### 3. 多加载器 `.jar` 并行解析与智能体检
 - **Rayon 多线程并行解析**：原生解析 **Fabric** (`fabric.mod.json`)、**Quilt** (`quilt.mod.json`)、**NeoForge** (`META-INF/neoforge.mods.toml`)、**Forge 1.13+** (`META-INF/mods.toml`，自动解析 `${file.jarVersion}`)、**Legacy Forge** (`mcmod.info`) 以及 **Jar-in-Jar 嵌套主模组**（如 `GAMELIBRARY` 封装的 NeoForge 模组，自动穿透 `META-INF/jarjar/metadata.json` 避免误判为旧版 Forge），并带无清单兜底与启动后台元数据缓存自动升级机制。
 - **零拷贝原图标渲染**：自动提取 `.jar` 内置模组图标并通过自定义 `modicon://` 协议零拷贝高速渲染。
-- **自动问题诊断**：实时检测当前预设中的**重复 `modId`**、**模组加载器与预设不匹配**以及**缺失必需前置依赖**，在预设顶栏与模组详情抽屉中给出清晰提示与修复入口。
+- **Sinytra Connector 与多加载器体检**：自动识别 **NeoForge `provides` 别名声明、多加载器合一 JAR、Sinytra Connector（Fabric-on-NeoForge 兼容桥）与清单别名**，显著减少跨加载器误报；实时检测当前预设中的**重复 `modId`**、**模组加载器与预设不匹配**以及**缺失必需前置依赖**，在预设顶栏与模组详情抽屉中给出清晰提示与修复入口。
 
-### 4. 游戏版本、加载器插件与运行环境管理
+### 4. 游戏版本、加载器插件、实时安装进度与运行环境管理
 - **多启动器目录自动发现**：自动扫描并兼容 **PCL2、HMCL、官方 `.minecraft`、PrismLauncher / MultiMC、Modrinth App** 等游戏根目录，支持多根目录自由切换与管理。
 - **完整版本与组件栈管理**：深度识别已安装版本的组件构成（**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**）与版本隔离状态；内置 **BMCLAPI 国内加速镜像 / 官方源** 切换，支持在线安装全新 MC 版本、为现有版本附加/升级/移除加载器或 OptiFine（含离线本地 `.jar` 安装包），并与 Mod 预设无重复联动。
+- **实时安装阶段步进器与取消**：整合包、版本与 Forge / NeoForge 补丁安装过程中展示阶段步进器、细粒度进度、可展开实时日志与一键取消，安全中止临时目录与子进程。
 - **Java 运行时探测与一键托管安装**：自动探测本机全部 Java（`JAVA_HOME`、`PATH`、Windows 注册表、主流发行商目录及 PCL2 内置 Java），提供系统内存建议与 MC–Java 版本兼容性诊断；支持从 **Adoptium / 清华 TUNA 镜像**在线下载、安装、取消与卸载内置托管 Java。
 
 ### 5. 账号管理与游戏直接启动
-- **内置启动与实时控制台**：支持为版本配置独立或全局 Java、JVM 内存与启动参数，直接从 CraftShelf 启动游戏并跟踪运行进程，支持实时查看日志的**游戏控制台抽屉**与一键终止进程。
+- **内置启动与实时控制台**：支持为版本配置独立或全局 Java、JVM 内存与启动参数，直接从 CraftShelf 启动游戏并跟踪运行进程，支持实时查看日志的**游戏控制台抽屉**与一键终止进程（主动停止不会被误判为崩溃；Windows 长命令行 `@argfile` 在进程退出或延迟兜底后经所属句柄尽力覆写并删除，启动时历史残留仅在 `symlink_metadata()` 校验为普通文件后安全移除）。
 - **离线账号与微软正版登录（可选编译启用）**：内置多离线账号管理与皮肤头像缓存（`mcskin://` 协议）；通过编译期配置可开启微软官方 OAuth Device Code 登录，刷新令牌与访问令牌均经 Windows DPAPI 加密存储。
 
-### 6. 预设打包导出与分享
-- **`.mcpreset.zip` 便携分享包**：流式打包导出完整预设（包含 `mods/*.jar`、`manifest.json` 校验清单与中文 `README.txt`）；接收方直接拖入窗口即可预览本地 CAS 仓库复用率并一键还原，避免重复下载或拷贝。
+### 6. 通用整合包双向导入导出与分享
+- **7 格式统一导入**：自动识别并安全导入 **CraftShelf (`.mcpreset.zip`)**、**Modrinth (`.mrpack`)**、**CurseForge (`.zip`)**、**MCBBS（HMCL / PCL2）**、**MultiMC / PrismLauncher**、**旧版 HMCL (`modpack.json`)** 与**通用整合包压缩包 (`.zip`)**，支持预览本地 CAS 复用率、优先使用内嵌 JAR 与一键部署游玩 / 仅导入预设。
+- **5 格式流式导出**：支持将预设或已安装版本原子流式导出为 **`.mrpack`**（在线反查 Modrinth 哈希并按项目 `client_side` / `server_side` 映射环境字段）、**MCBBS**、**MultiMC / Prism**、**CurseForge** 与 **`.mcpreset.zip`**，自动剔除日志、缓存与敏感文件。
 - **文本清单导出**：支持一键复制 **Markdown 表格**或**纯文本**模组清单，便于整合包文档编写与社区分享。
 
 ### 7. 精炼现代的原生桌面体验
@@ -74,8 +79,9 @@
 - **应用原生右键菜单**：屏蔽浏览器默认调试菜单与快捷键，在侧边栏预设、模组行、模组库、游戏版本、资源卡片、文本选区与输入框全面提供一致的定制右键操作菜单。
 - **6 分页设置中心与新手引导**：将「外观 / 启动 / 同步 / 下载 / 存储 / 更新」收纳至统一设置弹窗；支持窗口级拖拽导入 `.jar` / `.mcpreset.zip`，并内置首次使用配置向导与 5 步功能导览。
 
-### 8. 应用内安全自动更新与国内加速镜像
-- **Ed25519 + SHA-256 双重强校验**：所有更新清单（`update-manifest.json`）均强制经过 **Ed25519 非对称数字签名**与产物 **SHA-256 完整性校验**，防止中间人劫持与文件损坏。
+### 8. 应用内安全自动更新、双通道与国内加速镜像
+- **Ed25519 + SHA-256 + 通道一致性校验**：所有更新清单（`update-manifest.json`）均强制经过 **Ed25519 非对称数字签名**、**通道严格匹配（`stable` / `ci`）**与产物 **SHA-256 完整性校验**，防止中间人劫持、错配镜像与文件损坏。
+- **Stable 正式版 & CI 滚动更新双通道**：支持在「设置 → 更新」中自由切换 **正式版（Stable）** 与 **CI 滚动测试版（`ci-latest`）**，CI 用户在更新后可收到正式版就绪提示。
 - **三种下载加速策略**：支持「自动加速（公益镜像优先 + GitHub 官方回退）」「GitHub 官方直连」「自定义加速镜像站（支持前缀或 `{url}` / `{path}` 模板及实时测速）」。
 - **双发行形态原地升级**：统一覆盖 **Windows NSIS 安装版**与**便携版原地原子替换**（保留 `CraftShelfData/` 与 `craftshelf_data_dir.txt`，失败自动回滚）；升级前自动检测是否有游戏正在运行，并提供基于 Conventional Commits 生成的中文分组更新日志。
 
@@ -87,8 +93,8 @@
 
 | 发行形态 | 文件名示例 | 适用场景 | 数据存储位置 | 自动更新方式 |
 |---|---|---|---|---|
-| **Windows 安装版（NSIS）** | `CraftShelf_0.3.0_x64-setup.exe` | 常规桌面使用，需要开始菜单快捷方式与系统卸载项 | `%APPDATA%\CraftShelf`（可在设置中迁移） | 应用内下载安装包并自动拉起覆盖更新 |
-| **绿色便携版（Portable ZIP）** | `CraftShelf-Portable-v0.3.0-win-x64.zip` | U 盘随身携带、多机同步、不想写入系统盘 | 同目录 `CraftShelfData/`（由 `craftshelf_data_dir.txt` 指示） | 应用内原地原子替换可执行文件并自动重启 |
+| **Windows 安装版（NSIS）** | `CraftShelf_0.5.0_x64-setup.exe` | 常规桌面使用，需要开始菜单快捷方式与系统卸载项 | `%APPDATA%\CraftShelf`（可在设置中迁移） | 应用内下载安装包并自动拉起覆盖更新 |
+| **绿色便携版（Portable ZIP）** | `CraftShelf-Portable-v0.5.0-win-x64.zip` | U 盘随身携带、多机同步、不想写入系统盘 | 同目录 `CraftShelfData/`（由 `craftshelf_data_dir.txt` 指示） | 应用内原地原子替换可执行文件并自动重启 |
 
 > **系统要求**：Windows 10 / 11 (x64)，内置 WebView2 运行时（Windows 11 默认自带，Windows 10 若缺失可从微软官网安装 Evergreen WebView2 Runtime）。
 
@@ -96,7 +102,7 @@
 由于当前项目知名度与用户规模较小，SignPath Foundation 暂未批准本项目的免费开源代码签名申请，因此 GitHub Releases 发布的 Windows 可执行文件目前**未附带 Windows Authenticode 数字签名**。首次运行时，Windows Defender SmartScreen 可能会弹出「Windows 已保护你的电脑」提示。你可以点击「更多信息」核对文件来源后选择「仍要运行」——所有官方发行包均由 GitHub Actions 从公开源码自动编译生成，应用内更新仍强制执行 **Ed25519 签名 + SHA-256** 双重校验，同时建议通过发布页附带的 `SHA256SUMS.txt` 核验本地文件哈希：
 
 ```powershell
-Get-FileHash .\CraftShelf_0.3.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\CraftShelf_0.5.0_x64-setup.exe -Algorithm SHA256
 ```
 
 ---
@@ -126,12 +132,13 @@ Get-FileHash .\CraftShelf_0.3.0_x64-setup.exe -Algorithm SHA256
 ┌───────────────────────────────▼──────────────────────────────────────┐
 │                   Backend (Rust + Tauri v2 Core)                     │
 │  commands/  → auth · config · env · launch · market · mods           │
-│               presets · share · updater · versions                   │
+│               presets · protocol · share · updater · versions        │
 │  core/      → mod_parser (Rayon) · sync_engine (NTFS Hardlink)       │
 │               marketplace (Modrinth/CF) · dep_resolver · analyzer    │
-│               version_installer (BMCLAPI) · java_installer (TUNA)    │
-│               game_launcher · ms_auth · auth_crypto (DPAPI)          │
-│               app_updater (Ed25519 + SHA-256) · share_engine         │
+│               modpack/ (7 导入 / 5 导出) · link_resolver             │
+│               protocol_handler · version_installer (BMCLAPI)         │
+│               java_installer (TUNA) · game_launcher · ms_auth        │
+│               auth_crypto (DPAPI) · app_updater (Ed25519 + SHA-256)  │
 └───────────────────┬───────────────────────────────┬──────────────────┘
                     │                               │
        ┌────────────▼────────────┐     ┌────────────▼────────────┐
@@ -184,12 +191,14 @@ CraftShelf/
 ├── LICENSE                            # MIT 开源许可证
 ├── README.md                          # 中文项目文档（本文档）
 ├── README_EN.md                       # 英文项目文档
+├── ROADMAP.md                         # 5 阶段演进路线图
 ├── scripts/
 │   ├── common.ps1                     # 工具链探测（MSVC / Windows SDK / Rust）与环境加载
 │   ├── dev.ps1                        # 本地开发热重载入口
 │   ├── build.ps1                      # 发布编译入口（支持 -Bundle / -Portable）
 │   ├── bump-version.ps1               # 一键升版（支持 -DryRun / -Commit / -Tag / -Push）
 │   ├── bump-version.mjs               # 5 文件原子版本同步核心（UTF-8 无 BOM + 失败回滚）
+│   ├── check-ci-release-trigger.mjs   # CI 滚动测试版（ci-latest）发布触发判定
 │   ├── check-version.ps1              # 多文件与发布标签版本号及 Cargo --locked 一致性校验
 │   ├── generate-updater-keypair.mjs   # Ed25519 自动更新签名密钥对生成工具
 │   ├── generate-changelog.mjs         # 基于 Conventional Commits 自动生成分组更新日志
@@ -214,8 +223,8 @@ CraftShelf/
     ├── capabilities/                  # Tauri v2 最小化权限声明
     ├── icons/                         # 应用图标资源
     └── src/
-        ├── commands/                  # Tauri IPC 命令层（10 个领域模块）
-        ├── core/                      # 业务引擎（解析/同步/市场/依赖/安装/启动/更新/加密）
+        ├── commands/                  # Tauri IPC 命令层（11 个领域模块）
+        ├── core/                      # 业务引擎（解析/同步/市场/整合包/协议/安装/启动/更新/加密）
         ├── db/                        # SQLite (WAL) Schema 与查询层
         ├── error.rs                   # 统一结构化错误类型
         ├── models.rs                  # 前后端共享序列化模型
@@ -286,7 +295,12 @@ pwsh -File scripts/bump-version.ps1 minor -Commit -Tag
 pwsh -File scripts/bump-version.ps1 minor -Push
 ```
 
-推送 `v*` 标签后，[`.github/workflows/windows.yml`](.github/workflows/windows.yml) 会自动完成：版本一致性校验 → 前后端测试与 Clippy 门禁 → 编译 Windows NSIS 安装包与纯净 Portable ZIP → 生成中文分组 Release Notes、Ed25519 签名的 `update-manifest.json` 与 `SHA256SUMS.txt` → 自动发布 GitHub Release。
+推送 `v*` 标签或合入 `master` / `main` 分支后，[`.github/workflows/windows.yml`](.github/workflows/windows.yml) 会自动执行：
+- 版本一致性校验与 `ci-latest` 触发判定；
+- 前端类型检查与构建（`npm run build`）及条件前端测试（当 `package.json` 定义 `test` 脚本时自动执行 `npm test`）；
+- Rust 格式检查（`cargo fmt --check`，当前为非阻塞提醒）、Clippy 静态检查（`cargo clippy --locked --all-targets`）与单元测试（`cargo test --locked`）；
+- 编译 Windows NSIS 安装包与白名单纯净 Portable ZIP（启用 SignPath 时校验 Authenticode 签名且 `Status -eq 'Valid'`），生成中文分组 Release Notes、Ed25519 签名的 `update-manifest.json` 与 `SHA256SUMS.txt`；
+- 按标签隔离并发组发布正式 GitHub Release；主分支提交按条件滚动更新 `ci-latest` 预发布版（先传二进制后更新清单，并通过非取消并发组降低中途损坏与错配窗口；GitHub Release API 本身非跨文件事务原子）。
 
 ---
 
