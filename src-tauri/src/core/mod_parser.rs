@@ -326,11 +326,7 @@ fn merge_multiloader_candidates(mut candidates: Vec<ParsedMod>, file_name: &str)
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, c)| {
-                    let is_wrapper = c
-                        .info
-                        .mod_id
-                        .to_ascii_lowercase()
-                        .ends_with("_multiloader");
+                    let is_wrapper = c.info.mod_id.to_ascii_lowercase().ends_with("_multiloader");
                     (is_wrapper, loader_priority(&c.info.loader))
                 })
                 .map(|(i, _)| i)
@@ -458,7 +454,10 @@ fn parse_from_archive<R: Read + std::io::Seek>(
             &file_name,
         ) {
             has_root_forge_toml = true;
-            if !candidates.iter().any(|c| c.info.loader == parsed.info.loader) {
+            if !candidates
+                .iter()
+                .any(|c| c.info.loader == parsed.info.loader)
+            {
                 parsed.info.dependencies.extend(collect_embedded_provides(
                     archive, None, true, budget, depth,
                 ));
@@ -470,15 +469,13 @@ fn parse_from_archive<R: Read + std::io::Seek>(
     // Modern NeoForge/Forge GAMELIBRARY / standalone distribution jars (and multiloader jars like
     // CustomWindowTitle) often wrap the real NeoForge/Forge mod inside META-INF/jarjar/metadata.json.
     if !has_root_forge_toml && depth < 2 {
-        if let Some(mut parsed) = parse_primary_jarjar_mod(
-            archive,
-            &hash,
-            file_size,
-            &file_name,
-            budget,
-            depth,
-        ) {
-            if !candidates.iter().any(|c| c.info.loader == parsed.info.loader) {
+        if let Some(mut parsed) =
+            parse_primary_jarjar_mod(archive, &hash, file_size, &file_name, budget, depth)
+        {
+            if !candidates
+                .iter()
+                .any(|c| c.info.loader == parsed.info.loader)
+            {
                 if parsed.icon_bytes.is_none() {
                     if let Some(raw) = read_zip_text(archive, "mcmod.info") {
                         if let Some(legacy) = parse_legacy_mcmod(
@@ -742,10 +739,7 @@ fn resolve_mod_icon_bytes<R: Read + std::io::Seek>(
     }
 
     // Fallback: case-insensitive scan limited to candidate set
-    let wanted: HashSet<String> = candidates
-        .iter()
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let wanted: HashSet<String> = candidates.iter().map(|c| c.to_ascii_lowercase()).collect();
     let mut ci_matches: HashMap<String, String> = HashMap::new();
     for name_res in archive.file_names().take(4096) {
         let Ok(name) = name_res else {

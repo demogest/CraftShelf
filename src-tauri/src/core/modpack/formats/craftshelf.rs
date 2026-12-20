@@ -11,9 +11,8 @@ pub fn parse(
     entries: &[ZipEntryMeta],
     root_prefix: &str,
 ) -> AppResult<ParsedModpack> {
-    let manifest: ShareManifest = serde_json::from_str(manifest_raw).map_err(|e| {
-        AppError::InvalidInput(format!("CraftShelf manifest.json 解析失败: {e}"))
-    })?;
+    let manifest: ShareManifest = serde_json::from_str(manifest_raw)
+        .map_err(|e| AppError::InvalidInput(format!("CraftShelf manifest.json 解析失败: {e}")))?;
 
     let mut entry_by_rel: HashMap<String, &ZipEntryMeta> = HashMap::with_capacity(entries.len());
     for e in entries {

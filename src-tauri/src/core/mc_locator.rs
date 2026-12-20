@@ -114,9 +114,10 @@ pub(crate) fn launcher_scan_specs_for_platform(
                 specs
                     .hmcl_configs
                     .push(roaming.join(".hmcl").join("hmcl.json"));
-                specs
-                    .official_roots
-                    .push(("官方默认 .minecraft".to_string(), roaming.join(".minecraft")));
+                specs.official_roots.push((
+                    "官方默认 .minecraft".to_string(),
+                    roaming.join(".minecraft"),
+                ));
                 specs.prism_instance_roots.push((
                     "PrismLauncher",
                     "prism",
@@ -192,9 +193,9 @@ pub(crate) fn launcher_scan_specs_for_platform(
                     "prism",
                     local_share.join("MultiMC").join("instances"),
                 ));
-                specs.modrinth_profile_roots.push(
-                    home.join(".config").join("ModrinthApp").join("profiles"),
-                );
+                specs
+                    .modrinth_profile_roots
+                    .push(home.join(".config").join("ModrinthApp").join("profiles"));
                 specs
                     .modrinth_profile_roots
                     .push(local_share.join("ModrinthApp").join("profiles"));
@@ -395,9 +396,10 @@ mod tests {
 
         let linux_home = Path::new("/home/alex");
         let linux_specs = launcher_scan_specs_for_platform("linux", Some(linux_home), None);
-        assert!(linux_specs.official_roots.iter().any(|(_, p)| {
-            p.to_string_lossy().replace('\\', "/") == "/home/alex/.minecraft"
-        }));
+        assert!(linux_specs
+            .official_roots
+            .iter()
+            .any(|(_, p)| { p.to_string_lossy().replace('\\', "/") == "/home/alex/.minecraft" }));
         assert!(linux_specs.prism_instance_roots.iter().any(|(_, _, p)| {
             p.to_string_lossy().replace('\\', "/")
                 == "/home/alex/.local/share/PrismLauncher/instances"

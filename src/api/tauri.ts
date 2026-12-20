@@ -17,22 +17,25 @@ import type {
   AppUpdateInfo,
   AppUpdateProgressEvent,
   ApplyAppUpdateResult,
-  ApplyUpdateItem,
-  ApplyUpdatesResult,
   AssetListing,
   AttachAddonRequest,
   BatchImportResult,
   CompleteManualModsResult,
   CrashAnalysisReport,
   CreatePresetInput,
+  DataDirRecoveryAction,
+  DataDirRecoveryState,
   DeletedWorldResult,
   DependencyPlan,
   DetectedMcDir,
   DeviceCodeStartInfo,
+  DownloadOutcome,
+  DownloadPolicy,
   ExportModpackFormat,
   ExportModpackRequest,
   ExportModpackResult,
   ExportResult,
+  FailedDownloadRecord,
   GameExitEvent,
   GameLogEvent,
   GameRoot,
@@ -70,9 +73,9 @@ import type {
   ModpackUpgradePreview,
   ModpackUpgradeRequest,
   ModpackUpgradeResult,
-  ModUpdateItem,
   MsAuthConfigStatus,
   MsAuthStageEvent,
+  PlatformCapabilities,
   PresetDetail,
   PresetSummary,
   ProgressEvent,
@@ -86,6 +89,7 @@ import type {
   SyncPreview,
   SyncResult,
   SystemEnvSummary,
+  TaskSnapshot,
   UpdatePresetInput,
   UpdateSettingsInput,
   VersionExportInspect,
@@ -93,6 +97,27 @@ import type {
 } from "../types";
 
 export const api = {
+  getPlatformCapabilities: () => invoke<PlatformCapabilities>("get_platform_capabilities"),
+  getDataDirRecoveryState: () => invoke<DataDirRecoveryState | null>("get_data_dir_recovery_state"),
+  resolveDataDirRecovery: (action: DataDirRecoveryAction, newPath?: string | null) =>
+    invoke<DataDirRecoveryState>("resolve_data_dir_recovery", { action, newPath: newPath ?? null }),
+
+  getDownloadPolicy: () => invoke<DownloadPolicy>("get_download_policy"),
+  saveDownloadPolicy: (policy: DownloadPolicy) =>
+    invoke<DownloadPolicy>("save_download_policy", { policy }),
+  listFailedDownloads: () => invoke<FailedDownloadRecord[]>("list_failed_downloads"),
+  retryFailedDownload: (id: string) => invoke<DownloadOutcome>("retry_failed_download", { id }),
+  clearFailedDownloads: () => invoke<number>("clear_failed_downloads"),
+
+  listTasks: () => invoke<TaskSnapshot[]>("list_tasks"),
+  cancelTask: (taskId: string) => invoke<TaskSnapshot>("cancel_task", { taskId }),
+  pauseTask: (taskId: string) => invoke<TaskSnapshot>("pause_task", { taskId }),
+  resumeTask: (taskId: string) => invoke<TaskSnapshot>("resume_task", { taskId }),
+  dismissTask: (taskId: string) => invoke<boolean>("dismiss_task", { taskId }),
+  clearCompletedTasks: () => invoke<number>("clear_completed_tasks"),
+  retryTaskFailedItem: (taskId: string, itemId: string) =>
+    invoke<TaskSnapshot>("retry_task_failed_item", { taskId, itemId }),
+
   getConfig: () => invoke<AppConfig>("get_config"),
   setGameModsDir: (path: string) => invoke<AppConfig>("set_game_mods_dir", { path }),
   setDisabledMode: (mode: string) => invoke<AppConfig>("set_disabled_mode", { mode }),
@@ -411,10 +436,6 @@ export const api = {
     invoke<number>("delete_expired_snapshots", { presetId, before }),
   deletePresetSnapshot: (snapshotId: string) =>
     invoke<void>("delete_preset_snapshot", { snapshotId }),
-  checkPresetUpdates: (presetId: string) =>
-    invoke<ModUpdateItem[]>("check_preset_updates", { presetId }),
-  applyPresetUpdates: (presetId: string, items: ApplyUpdateItem[]) =>
-    invoke<ApplyUpdatesResult>("apply_preset_updates", { presetId, items }),
   resolveMarketDependencies: (req: ResolveDependenciesRequest) =>
     invoke<DependencyPlan>("resolve_market_dependencies", { req }),
   resolveMissingPresetDependencies: (presetId: string) =>
@@ -535,6 +556,10 @@ export const api = {
     }
     await openUrl(parsed.toString());
   },
+  onTaskUpdated: (handler: (task: TaskSnapshot) => void): Promise<UnlistenFn> =>
+    listen<TaskSnapshot>("task-updated", (e) => handler(e.payload)),
+  onTaskRemoved: (handler: (taskId: string) => void): Promise<UnlistenFn> =>
+    listen<string>("task-removed", (e) => handler(e.payload)),
   onProgress: (handler: (evt: ProgressEvent) => void): Promise<UnlistenFn> =>
     listen<ProgressEvent>("task-progress", (e) => handler(e.payload)),
   onDeepLinkReceived: (handler: (url: string) => void): Promise<UnlistenFn> =>

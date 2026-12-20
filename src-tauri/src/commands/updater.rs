@@ -1,8 +1,10 @@
 use crate::core::app_updater;
+use crate::core::platform_capabilities;
+use crate::core::task_manager::{TaskSpec, TaskStatus};
 use crate::core::updater_config::{
     normalize_and_validate_custom_mirror, parse_semver_version, validate_mirror_mode,
-    validate_update_channel, MIRROR_MODE_CUSTOM, SETTING_UPDATE_AUTO_CHECK,
-    SETTING_UPDATE_CHANNEL, SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
+    validate_update_channel, MIRROR_MODE_CUSTOM, SETTING_UPDATE_AUTO_CHECK, SETTING_UPDATE_CHANNEL,
+    SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
     SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
 };
 use crate::error::{AppError, AppResult};
@@ -10,53 +12,27 @@ use crate::models::{
     AppConfig, AppUpdateInfo, ApplyAppUpdateResult, MirrorTestResult, UpdateSettingsInput,
 };
 use crate::AppState;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
 
-struct AppUpdateSlotGuard {
-    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-}
+const UPDATE_KEY: &str = "app-update";
 
-impl Drop for AppUpdateSlotGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = None;
-        }
-    }
-}
-
-fn acquire_app_update_slot(
-    slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
-) -> AppResult<(Arc<AtomicBool>, AppUpdateSlotGuard)> {
-    let mut guard = slot
-        .lock()
-        .map_err(|_| AppError::Other("应用更新状态锁异常".into()))?;
-    if guard.is_some() {
-        return Err(AppError::InvalidInput(
-            "当前已有应用更新任务正在进行，请等待完成或先取消".into(),
-        ));
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    *guard = Some(flag.clone());
-    Ok((flag, AppUpdateSlotGuard { slot: slot.clone() }))
-}
-
-fn cancel_app_update_slot(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) -> AppResult<bool> {
-    let guard = slot
-        .lock()
-        .map_err(|_| AppError::Other("应用更新状态锁异常".into()))?;
-    if let Some(flag) = guard.as_ref() {
-        flag.store(true, Ordering::Relaxed);
-        Ok(true)
-    } else {
-        Ok(false)
+fn update_spec() -> TaskSpec {
+    TaskSpec {
+        kind: UPDATE_KEY.into(),
+        title: "应用更新".into(),
+        label: "正在获取签名清单".into(),
+        total: 0,
+        exclusive_key: Some(UPDATE_KEY.into()),
+        cancellable: true,
+        pausable: false,
+        initial_status: TaskStatus::Running,
     }
 }
 
 #[tauri::command]
 pub async fn check_app_update(state: State<'_, AppState>) -> AppResult<AppUpdateInfo> {
-    app_updater::check_for_updates(&state.db).await
+    platform_capabilities::ensure_app_updater_supported()?;
+    app_updater::check_for_updates(&state.db, &state.download_scheduler).await
 }
 
 #[tauri::command]
@@ -64,13 +40,25 @@ pub async fn download_and_apply_app_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<ApplyAppUpdateResult> {
-    let (cancel_flag, _slot_guard) = acquire_app_update_slot(&state.app_update_cancel)?;
-    app_updater::download_and_apply_update(&app, &state.db, cancel_flag).await
+    platform_capabilities::ensure_app_updater_supported()?;
+    let task = state
+        .task_manager
+        .start_task(Some(app.clone()), update_spec())?;
+    let result =
+        app_updater::download_and_apply_update(&app, &state.db, &state.download_scheduler, &task)
+            .await;
+    let result = if task.is_cancelled() {
+        Err(AppError::Cancelled("已取消应用更新".into()))
+    } else {
+        result
+    };
+    task.finish_result(&result, "更新包已验证");
+    result
 }
 
 #[tauri::command]
 pub fn cancel_app_update(state: State<'_, AppState>) -> AppResult<bool> {
-    cancel_app_update_slot(&state.app_update_cancel)
+    state.task_manager.cancel_by_exclusive_key(UPDATE_KEY)
 }
 
 #[tauri::command]
@@ -106,7 +94,10 @@ pub fn save_update_settings(
     let mut pairs: Vec<(&str, Option<&str>)> = vec![
         (SETTING_UPDATE_AUTO_CHECK, Some(auto_check_val)),
         (SETTING_UPDATE_MIRROR_MODE, Some(mode)),
-        (SETTING_UPDATE_CUSTOM_MIRROR_URL, normalized_custom.as_deref()),
+        (
+            SETTING_UPDATE_CUSTOM_MIRROR_URL,
+            normalized_custom.as_deref(),
+        ),
         (SETTING_UPDATE_CUSTOM_FALLBACK, Some(fallback_val)),
     ];
     if let Some(ch) = validated_channel {
@@ -123,10 +114,7 @@ pub fn set_ignored_update_version(
     state: State<'_, AppState>,
     version: Option<String>,
 ) -> AppResult<AppConfig> {
-    let cleaned = version
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let cleaned = version.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     match cleaned {
         Some(ver_str) => {
@@ -147,11 +135,18 @@ pub fn set_ignored_update_version(
 
 #[tauri::command]
 pub async fn test_update_mirror(
+    state: State<'_, AppState>,
     mode: String,
     custom_url: Option<String>,
     channel: Option<String>,
 ) -> AppResult<MirrorTestResult> {
-    app_updater::test_mirror_connection(&mode, custom_url.as_deref(), channel.as_deref()).await
+    app_updater::test_mirror_connection(
+        &state.download_scheduler,
+        &mode,
+        custom_url.as_deref(),
+        channel.as_deref(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -160,18 +155,18 @@ mod tests {
 
     #[test]
     fn app_update_slot_prevents_concurrency_and_supports_cancel() {
-        let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
-        assert!(!cancel_app_update_slot(&slot).unwrap());
-
-        let (flag, guard) = acquire_app_update_slot(&slot).unwrap();
-        assert!(!flag.load(Ordering::Relaxed));
-        assert!(acquire_app_update_slot(&slot).is_err());
-
-        assert!(cancel_app_update_slot(&slot).unwrap());
-        assert!(flag.load(Ordering::Relaxed));
-
-        drop(guard);
-        assert!(!cancel_app_update_slot(&slot).unwrap());
-        assert!(acquire_app_update_slot(&slot).is_ok());
+        let manager = crate::core::task_manager::TaskManager::new();
+        assert!(!manager.cancel_by_exclusive_key(UPDATE_KEY).unwrap());
+        let task = manager.start_task(None, update_spec()).unwrap();
+        assert!(manager.start_task(None, update_spec()).is_err());
+        assert!(manager.cancel_by_exclusive_key(UPDATE_KEY).unwrap());
+        assert!(task.is_cancelled());
+        assert!(task.try_set_status(TaskStatus::Committing, None).is_err());
+        task.finish_cancelled("已取消");
+        let next = manager.start_task(None, update_spec()).unwrap();
+        next.try_set_status(TaskStatus::Committing, None).unwrap();
+        assert!(manager.cancel_by_exclusive_key(UPDATE_KEY).is_err());
+        next.finish_ok("完成");
+        assert!(!manager.cancel_by_exclusive_key(UPDATE_KEY).unwrap());
     }
 }

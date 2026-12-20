@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -481,7 +482,7 @@ fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
 }
 
 /// Normalize a path for reliable equality / ancestor-descendant comparison even if the leaf does not exist yet.
-fn normalize_path_for_compare(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path_for_compare(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -541,50 +542,183 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
     normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
 
-/// Resolve the active CraftShelf data directory with support for:
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDirSource {
+    ExePointer,
+    AppDataPointer,
+    PortableAuto,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDataDir {
+    pub path: PathBuf,
+    pub source: DataDirSource,
+    pub pointer_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDirRecoveryState {
+    pub needs_recovery: bool,
+    pub configured_dir: String,
+    pub default_dir: String,
+    pub active_dir: String,
+    pub source: String,
+    pub error_message: String,
+    pub pointer_file: Option<String>,
+}
+
+pub fn resolve_effective_data_dir(default_app_data: &Path) -> PathBuf {
+    resolve_data_dir_detailed(default_app_data).path
+}
+
+/// Resolve the configured directory even if its volume is currently offline.
 /// 1. Explicit pointer next to exe (`craftshelf_data_dir.txt`, resolving relative paths against `exe_dir`)
 /// 2. User-configured override pointer in default AppData (`data_dir.txt`)
 /// 3. Implicit portable folder next to exe (`CraftShelfData/craftshelf.db`)
 /// 4. Default AppData fallback
-pub fn resolve_effective_data_dir(default_app_data: &Path) -> PathBuf {
-    let exe_dir = current_exe_dir();
-    if let Some(ref ed) = exe_dir {
-        let exe_ptr = ed.join("craftshelf_data_dir.txt");
-        if let Ok(raw) = fs::read_to_string(&exe_ptr) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                if trimmed.eq_ignore_ascii_case("PORTABLE") {
-                    return ed.join("CraftShelfData");
-                }
-                let p = PathBuf::from(trimmed);
-                return if p.is_relative() { ed.join(p) } else { p };
+pub fn resolve_data_dir_detailed(default_app_data: &Path) -> ResolvedDataDir {
+    resolve_with_exe_dir(default_app_data, current_exe_dir().as_deref())
+}
+
+fn resolve_with_exe_dir(default_app_data: &Path, exe_dir: Option<&Path>) -> ResolvedDataDir {
+    let base = exe_dir.unwrap_or(default_app_data);
+    for (source, pointer) in [
+        (
+            DataDirSource::ExePointer,
+            exe_dir.map(|dir| dir.join("craftshelf_data_dir.txt")),
+        ),
+        (
+            DataDirSource::AppDataPointer,
+            Some(default_app_data.join("data_dir.txt")),
+        ),
+    ] {
+        let Some(pointer) = pointer else { continue };
+        let Ok(raw) = fs::read_to_string(&pointer) else {
+            continue;
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let path = if source == DataDirSource::ExePointer && value.eq_ignore_ascii_case("PORTABLE")
+        {
+            base.join("CraftShelfData")
+        } else {
+            base.join(value)
+        };
+        return ResolvedDataDir {
+            path,
+            source,
+            pointer_file: Some(pointer),
+        };
+    }
+    if let Some(dir) = exe_dir {
+        let path = dir.join("CraftShelfData");
+        if path.join("craftshelf.db").is_file() {
+            return ResolvedDataDir {
+                path,
+                source: DataDirSource::PortableAuto,
+                pointer_file: None,
+            };
+        }
+    }
+    ResolvedDataDir {
+        path: default_app_data.to_owned(),
+        source: DataDirSource::Default,
+        pointer_file: None,
+    }
+}
+
+/// Only create the leaf. Recreating a missing parent could silently put a
+/// fresh database on the local drive in place of a disconnected mount.
+pub fn validate_existing_or_creatable_custom_data_dir(path: &Path) -> AppResult<()> {
+    let check = || -> std::io::Result<()> {
+        if !path.try_exists()? {
+            fs::create_dir(path)?;
+        }
+        fs::read_dir(path)?;
+        // A readable directory on a read-only volume cannot host SQLite.
+        let probe = path.join(format!(".craftshelf-write-{}.tmp", Uuid::new_v4()));
+        drop(File::create_new(&probe)?);
+        fs::remove_file(probe)
+    };
+    check().map_err(|e| {
+        AppError::DataDirUnavailable(format!("数据目录不可用 {}：{e}", path.display()))
+    })
+}
+
+fn replace_pointer(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn update_custom_data_dir_pointer(
+    default_app_data: &Path,
+    new_dir: &Path,
+    source: DataDirSource,
+) -> AppResult<()> {
+    update_pointer(
+        default_app_data,
+        current_exe_dir().as_deref(),
+        new_dir,
+        source,
+    )
+}
+
+fn update_pointer(
+    default_app_data: &Path,
+    exe_dir: Option<&Path>,
+    new_dir: &Path,
+    source: DataDirSource,
+) -> AppResult<()> {
+    let value = new_dir
+        .to_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+        .ok_or_else(|| AppError::InvalidInput("无效的数据目录路径".into()))?;
+    // Only an explicit executable pointer takes precedence over AppData.
+    let pointer = if source == DataDirSource::ExePointer {
+        exe_dir
+            .ok_or_else(|| AppError::DataDirUnavailable("无法确定程序目录".into()))?
+            .join("craftshelf_data_dir.txt")
+    } else {
+        fs::create_dir_all(default_app_data)?;
+        default_app_data.join("data_dir.txt")
+    };
+    replace_pointer(&pointer, value.as_bytes())?;
+    Ok(())
+}
+
+pub fn clear_custom_data_dir_pointers(default_app_data: &Path) -> AppResult<()> {
+    let exe_dir =
+        current_exe_dir().ok_or_else(|| AppError::DataDirUnavailable("无法确定程序目录".into()))?;
+    clear_pointers(default_app_data, &exe_dir)
+}
+
+fn clear_pointers(default_app_data: &Path, exe_dir: &Path) -> AppResult<()> {
+    // Remove the higher-priority pointer last so a failure cannot activate
+    // a stale AppData override.
+    for path in [
+        default_app_data.join("data_dir.txt"),
+        exe_dir.join("craftshelf_data_dir.txt"),
+    ] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AppError::DataDirUnavailable(format!(
+                    "无法移除数据目录指针 {}：{e}",
+                    path.display()
+                )))
             }
         }
     }
-
-    let app_ptr = default_app_data.join("data_dir.txt");
-    if let Ok(raw) = fs::read_to_string(&app_ptr) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_relative() {
-                if let Some(ref ed) = exe_dir {
-                    return ed.join(p);
-                }
-                return default_app_data.join(p);
-            }
-            return p;
-        }
-    }
-
-    if let Some(ref ed) = exe_dir {
-        let portable_dir = ed.join("CraftShelfData");
-        if portable_dir.join("craftshelf.db").is_file() {
-            return portable_dir;
-        }
-    }
-
-    default_app_data.to_path_buf()
+    Ok(())
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> AppResult<usize> {
@@ -790,15 +924,6 @@ fn persist_migration_pointers(
     target_dir: &Path,
     is_portable: bool,
 ) -> AppResult<()> {
-    fn replace_pointer(path: &Path, data: &[u8]) -> std::io::Result<()> {
-        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        let result = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        result
-    }
-
     fs::create_dir_all(default_app_data)?;
     let app_ptr = default_app_data.join("data_dir.txt");
     let exe_ptr = exe_dir.join("craftshelf_data_dir.txt");
@@ -852,6 +977,142 @@ pub fn migrate_data_directory(
     is_portable: bool,
 ) -> AppResult<usize> {
     migrate_data_directory_with_db(None, current_dir, default_app_data, target_dir, is_portable)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn detailed_resolution_preserves_precedence_and_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        let exe = tmp.path().join("bin");
+        let portable = exe.join("CraftShelfData");
+        let exe_ptr = exe.join("craftshelf_data_dir.txt");
+        let app_ptr = app.join("data_dir.txt");
+        let resolve = || resolve_with_exe_dir(&app, Some(&exe));
+        let default = resolve();
+        assert_eq!(default.source, DataDirSource::Default);
+        assert_eq!(default.path, app);
+        assert!(default.pointer_file.is_none());
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join("craftshelf.db"), "").unwrap();
+        assert_eq!(resolve().source, DataDirSource::PortableAuto);
+        assert_eq!(resolve().path, portable);
+        assert!(resolve().pointer_file.is_none());
+
+        update_custom_data_dir_pointer(&app, Path::new("custom"), DataDirSource::AppDataPointer)
+            .unwrap();
+        assert_eq!(
+            resolve(),
+            ResolvedDataDir {
+                path: exe.join("custom"),
+                source: DataDirSource::AppDataPointer,
+                pointer_file: Some(app_ptr),
+            }
+        );
+        assert_eq!(resolve_with_exe_dir(&app, None).path, app.join("custom"));
+        fs::write(&exe_ptr, " portable\n").unwrap();
+        assert_eq!(resolve().path, portable);
+        assert_eq!(resolve().source, DataDirSource::ExePointer);
+        fs::write(&exe_ptr, "other").unwrap();
+        assert_eq!(resolve().path, exe.join("other"));
+        assert_eq!(resolve().pointer_file, Some(exe_ptr.clone()));
+        fs::write(exe_ptr, " \n").unwrap();
+        assert_eq!(resolve().source, DataDirSource::AppDataPointer);
+    }
+
+    #[test]
+    fn explicit_pointer_is_retained_when_custom_parent_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        let offline = tmp.path().join("missing-volume/data");
+        update_custom_data_dir_pointer(&app, &offline, DataDirSource::AppDataPointer).unwrap();
+        let configured = resolve_with_exe_dir(&app, None);
+        assert_eq!(configured.path, offline);
+        assert_eq!(configured.source, DataDirSource::AppDataPointer);
+        let error = validate_existing_or_creatable_custom_data_dir(&configured.path).unwrap_err();
+        assert!(matches!(error, AppError::DataDirUnavailable(_)));
+        assert_eq!(error.to_dto().code, "DATA_DIR_UNAVAILABLE");
+        assert!(!offline.parent().unwrap().exists());
+        assert_eq!(resolve_with_exe_dir(&app, None), configured);
+        assert_eq!(
+            resolve_effective_data_dir(&app),
+            resolve_data_dir_detailed(&app).path
+        );
+    }
+
+    #[test]
+    fn validation_creates_only_the_leaf_and_checks_existing_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("new");
+        validate_existing_or_creatable_custom_data_dir(&path).unwrap();
+        validate_existing_or_creatable_custom_data_dir(&path).unwrap();
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        let file = path.join("file");
+        fs::write(&file, "keep").unwrap();
+        for invalid in [file.clone(), file.join("data"), PathBuf::new()] {
+            assert!(matches!(
+                validate_existing_or_creatable_custom_data_dir(&invalid),
+                Err(AppError::DataDirUnavailable(_))
+            ));
+        }
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    }
+
+    #[test]
+    fn update_and_clear_only_the_requested_pointers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("bin");
+        let app = tmp.path().join("app");
+        let db = app.join("craftshelf.db");
+        let app_ptr = app.join("data_dir.txt");
+        let exe_ptr = exe.join("craftshelf_data_dir.txt");
+        fs::create_dir(&exe).unwrap();
+        update_custom_data_dir_pointer(&app, Path::new("first"), DataDirSource::Default).unwrap();
+        fs::write(&db, "keep").unwrap();
+        for value in ["old", "new"] {
+            update_pointer(
+                &app,
+                Some(&exe),
+                Path::new(value),
+                DataDirSource::ExePointer,
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&exe_ptr).unwrap(), value);
+            assert_eq!(fs::read_to_string(&app_ptr).unwrap(), "first");
+        }
+        assert_eq!(fs::read_dir(&exe).unwrap().count(), 1);
+        assert!(
+            update_pointer(&app, Some(&exe), Path::new(""), DataDirSource::ExePointer).is_err()
+        );
+        assert_eq!(fs::read_to_string(&exe_ptr).unwrap(), "new");
+        // Inject a temporary executable directory to avoid touching a live installation.
+        clear_pointers(&app, &exe).unwrap();
+        clear_pointers(&app, &exe).unwrap();
+        assert!(!app_ptr.exists() && !exe_ptr.exists());
+        assert_eq!(
+            resolve_with_exe_dir(&app, Some(&exe)).source,
+            DataDirSource::Default
+        );
+        assert_eq!(fs::read_to_string(db).unwrap(), "keep");
+    }
+
+    #[test]
+    fn failed_pointer_replacement_leaves_no_temporary_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ptr = tmp.path().join("data_dir.txt");
+        fs::create_dir(&ptr).unwrap();
+        assert!(update_custom_data_dir_pointer(
+            tmp.path(),
+            Path::new("new"),
+            DataDirSource::AppDataPointer
+        )
+        .is_err());
+        assert!(ptr.is_dir());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 }
 
 #[cfg(test)]

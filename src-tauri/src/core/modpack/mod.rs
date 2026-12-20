@@ -98,7 +98,12 @@ pub struct ParsedModpack {
 /// Normalized mod loader kind helper.
 pub fn normalize_loader_kind(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "none" || lower == "vanilla" || lower == "unknown" || lower == "mixed" {
+    if lower.is_empty()
+        || lower == "none"
+        || lower == "vanilla"
+        || lower == "unknown"
+        || lower == "mixed"
+    {
         return None;
     }
     if lower.contains("neoforge") {
@@ -137,8 +142,7 @@ pub fn sanitize_version_name(raw: &str, fallback: &str) -> String {
         .trim()
         .chars()
         .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
                 '_'
             } else {

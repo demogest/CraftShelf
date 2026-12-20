@@ -236,10 +236,7 @@ pub fn normalize_and_validate_custom_mirror(raw: &str) -> AppResult<String> {
     }
 
     let has_placeholder = trimmed.contains("{url}") || trimmed.contains("{path}");
-    let normalized = if !has_placeholder
-        && !trimmed.contains('?')
-        && !trimmed.ends_with('/')
-    {
+    let normalized = if !has_placeholder && !trimmed.contains('?') && !trimmed.ends_with('/') {
         format!("{trimmed}/")
     } else {
         trimmed.to_string()
@@ -338,9 +335,7 @@ pub fn build_candidate_urls(
 
 /// Parse a SemVer 2.0.0 version string (allowing an optional leading `v` / `V`).
 pub fn parse_semver_version(raw: &str) -> AppResult<Version> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches(['v', 'V']);
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
     Version::parse(cleaned)
         .map_err(|e| AppError::InvalidInput(format!("无效的版本号格式 ({raw}): {e}")))
 }
@@ -457,55 +452,45 @@ mod tests {
         assert!(!commits_match("78189", "7818988")); // too short
 
         // Same commit across stable and CI build -> NOT newer
-        assert!(
-            !is_remote_build_newer(
-                "0.5.0",
-                Some("7818988"),
-                "0.5.1-ci.38.g7818988",
-                Some("7818988")
-            )
-            .unwrap()
-        );
+        assert!(!is_remote_build_newer(
+            "0.5.0",
+            Some("7818988"),
+            "0.5.1-ci.38.g7818988",
+            Some("7818988")
+        )
+        .unwrap());
         // Same commit with full SHA vs short SHA extracted from version -> NOT newer
-        assert!(
-            !is_remote_build_newer(
-                "0.5.0",
-                Some("781898893407e2042bc70290e3bc3eaeeff693fd"),
-                "0.5.1-ci.38.g7818988",
-                None
-            )
-            .unwrap()
-        );
+        assert!(!is_remote_build_newer(
+            "0.5.0",
+            Some("781898893407e2042bc70290e3bc3eaeeff693fd"),
+            "0.5.1-ci.38.g7818988",
+            None
+        )
+        .unwrap());
         // Same commit across two CI builds (re-run / bumped seq) -> NOT newer
-        assert!(
-            !is_remote_build_newer(
-                "0.5.1-ci.1.g7818988",
-                None,
-                "0.5.1-ci.2.g7818988",
-                Some("7818988")
-            )
-            .unwrap()
-        );
+        assert!(!is_remote_build_newer(
+            "0.5.1-ci.1.g7818988",
+            None,
+            "0.5.1-ci.2.g7818988",
+            Some("7818988")
+        )
+        .unwrap());
         // Different commits where remote CI is ahead -> IS newer
-        assert!(
-            is_remote_build_newer(
-                "0.5.0",
-                Some("7818988"),
-                "0.5.1-ci.1.gda550b2",
-                Some("da550b2")
-            )
-            .unwrap()
-        );
+        assert!(is_remote_build_newer(
+            "0.5.0",
+            Some("7818988"),
+            "0.5.1-ci.1.gda550b2",
+            Some("da550b2")
+        )
+        .unwrap());
         // CI preview upgrading to official stable release at a newer release-bump commit -> IS newer
-        assert!(
-            is_remote_build_newer(
-                "0.5.1-ci.1.gda550b2",
-                Some("da550b2"),
-                "0.5.1",
-                Some("9999999")
-            )
-            .unwrap()
-        );
+        assert!(is_remote_build_newer(
+            "0.5.1-ci.1.gda550b2",
+            Some("da550b2"),
+            "0.5.1",
+            Some("9999999")
+        )
+        .unwrap());
     }
 
     #[test]
@@ -519,8 +504,7 @@ mod tests {
             "https://mirror.example.com/{path}"
         );
         assert_eq!(
-            normalize_and_validate_custom_mirror("https://mirror.example.com/get?u={url}")
-                .unwrap(),
+            normalize_and_validate_custom_mirror("https://mirror.example.com/get?u={url}").unwrap(),
             "https://mirror.example.com/get?u={url}"
         );
         assert_eq!(
@@ -566,7 +550,11 @@ mod tests {
             "https://mirror.example.com/releases/latest/download/update-manifest.json"
         );
         assert_eq!(
-            rewrite_url_with_mirror(&canonical, rel, "https://mirror.example.com/dl?target={url}"),
+            rewrite_url_with_mirror(
+                &canonical,
+                rel,
+                "https://mirror.example.com/dl?target={url}"
+            ),
             format!("https://mirror.example.com/dl?target={canonical}")
         );
 

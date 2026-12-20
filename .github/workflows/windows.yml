@@ -32,7 +32,12 @@ jobs:
     outputs:
       should_publish_ci: ${{ steps.pkg_mode.outputs.is_ci_release }}
       ci_version: ${{ steps.ci_channel.outputs.ci_version }}
-      short_sha: ${{ steps.ci_channel.outputs.short_sha }}
+      is_package: ${{ steps.pkg_mode.outputs.is_package }}
+      is_stable_release: ${{ steps.pkg_mode.outputs.is_stable_release }}
+      effective_version: ${{ steps.pkg_mode.outputs.effective_version }}
+      release_channel: ${{ steps.pkg_mode.outputs.release_channel }}
+      build_commit: ${{ steps.pkg_mode.outputs.build_commit }}
+      unsigned_id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
 
     env:
       CARGO_TERM_COLOR: always
@@ -44,13 +49,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: npm
@@ -65,7 +70,7 @@ jobs:
           cargo -V
 
       - name: Cache Cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -133,26 +138,24 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Audit production npm dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust dependencies
+        run: cargo audit --file src-tauri/Cargo.lock
+
       - name: Type-check and build frontend
         run: npm run build
 
-      - name: Run frontend tests (when configured)
-        run: |
-          $pkg = Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json
-          $testScript = if ($pkg.scripts -and ($pkg.scripts.PSObject.Properties.Name -contains "test")) {
-            [string]$pkg.scripts.test
-          } else {
-            ""
-          }
-          if (-not [string]::IsNullOrWhiteSpace($testScript)) {
-            npm test
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "No frontend 'test' script defined in package.json; skipping."
-          }
+      - name: Run frontend and release script tests
+        run: npm test
 
-      - name: Check Rust formatting (non-blocking)
-        continue-on-error: true
+      - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Run Clippy
@@ -176,7 +179,7 @@ jobs:
           npm run tauri -- build --ci --no-bundle -- --locked
 
       - name: Build Windows NSIS installer
-        if: steps.pkg_mode.outputs.is_package == 'true'
+        if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.is_package == 'true'
         env:
           CRAFTSHELF_MS_CLIENT_ID: ${{ secrets.CRAFTSHELF_MS_CLIENT_ID || vars.CRAFTSHELF_MS_CLIENT_ID || '' }}
           CRAFTSHELF_MS_AUTH_ENABLED: ${{ vars.CRAFTSHELF_MS_AUTH_ENABLED || 'false' }}
@@ -205,20 +208,9 @@ jobs:
 
           npm run tauri -- build --ci --bundles nsis -- --locked
 
-      - name: Stage unsigned binaries for SignPath
-        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN || '' }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID || '' }}
+      - name: Stage unsigned binaries
+        if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.is_package == 'true'
         run: |
-          $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
-            throw "SIGNPATH_ENABLED is true, but secret SIGNPATH_API_TOKEN is not configured."
-          }
-          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
-            throw "SIGNPATH_ENABLED is true, but SIGNPATH_ORGANIZATION_ID is not configured."
-          }
-
           $unsignedDir = Join-Path $env:RUNNER_TEMP "unsigned-binaries"
           if (Test-Path -LiteralPath $unsignedDir) {
             Remove-Item -LiteralPath $unsignedDir -Recurse -Force
@@ -239,10 +231,10 @@ jobs:
           }
           Copy-Item -LiteralPath $installers[0].FullName -Destination (Join-Path $unsignedDir $installers[0].Name)
 
-      - name: Upload unsigned binaries for SignPath
+      - name: Upload unsigned binaries for packaging
         id: upload-unsigned-binaries
-        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
-        uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.is_package == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: craftshelf-unsigned-binaries
           path: ${{ runner.temp }}/unsigned-binaries/
@@ -250,66 +242,87 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  sign-and-package:
+    name: Sign and package Windows assets
+    needs: build
+    if: >-
+      github.event_name != 'pull_request' &&
+      needs.build.outputs.is_package == 'true' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && (
+          startsWith(github.ref, 'refs/tags/v') ||
+          github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+        ))
+      )
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: ${{ github.ref_type == 'tag' && 'release' || 'ci-release' }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      EFFECTIVE_VERSION: ${{ needs.build.outputs.effective_version }}
+      IS_CI_RELEASE: ${{ needs.build.outputs.should_publish_ci }}
+      CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || github.repository }}
+
+    steps:
+      - name: Checkout release scripts and history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Download unsigned binaries when SignPath is disabled
+        if: vars.SIGNPATH_ENABLED != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.unsigned_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/binaries
+
       - name: Submit signing request to SignPath Foundation
-        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        if: github.event_name != 'pull_request' && vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'craftshelf' }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          github-artifact-id: ${{ needs.build.outputs.unsigned_id }}
           wait-for-completion: true
-          output-artifact-directory: ${{ runner.temp }}/signed-binaries
+          output-artifact-directory: ${{ runner.temp }}/binaries
 
-      - name: Apply SignPath-signed binaries before packaging
-        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
-        run: |
-          $ErrorActionPreference = "Stop"
-          $signedDir = Join-Path $env:RUNNER_TEMP "signed-binaries"
-          if (-not (Test-Path -LiteralPath $signedDir -PathType Container)) {
-            throw "SignPath output directory not found: $signedDir"
-          }
-
-          $signedExes = @(
-            Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter "craftshelf.exe"
-          )
-          if ($signedExes.Count -ne 1) {
-            throw "Expected exactly 1 signed craftshelf.exe in $signedDir, found $($signedExes.Count)."
-          }
-
-          $signedInstallers = @(
-            Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter "*-setup.exe"
-          )
-          if ($signedInstallers.Count -ne 1) {
-            throw "Expected exactly 1 signed *-setup.exe in $signedDir, found $($signedInstallers.Count)."
-          }
-
-          foreach ($bin in @($signedExes[0], $signedInstallers[0])) {
-            $sig = Get-AuthenticodeSignature -LiteralPath $bin.FullName
-            if (-not $sig.SignerCertificate -or $sig.Status -ne 'Valid') {
-              throw "SignPath output binary failed Authenticode verification: $($bin.Name) (Status=$($sig.Status), Message=$($sig.StatusMessage))"
-            }
-            Write-Host "Verified signature on $($bin.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
-          }
-
-          Copy-Item -LiteralPath $signedExes[0].FullName -Destination "src-tauri/target/release/craftshelf.exe" -Force
-          $nsisDir = "src-tauri/target/release/bundle/nsis"
-          Get-ChildItem -LiteralPath $nsisDir -Filter "*-setup.exe" -File | Remove-Item -Force
-          Copy-Item -LiteralPath $signedInstallers[0].FullName -Destination (Join-Path $nsisDir $signedInstallers[0].Name) -Force
-
-      - name: Package clean portable archive, manifest & checksums
-        if: steps.pkg_mode.outputs.is_package == 'true'
+      - name: Validate packaging inputs and verify SignPath signatures
+        if: github.event_name != 'pull_request'
         env:
-          EFFECTIVE_VERSION: ${{ steps.pkg_mode.outputs.effective_version }}
-          RELEASE_CHANNEL: ${{ steps.pkg_mode.outputs.release_channel }}
-          IS_STABLE_RELEASE: ${{ steps.pkg_mode.outputs.is_stable_release }}
-          IS_CI_RELEASE: ${{ steps.pkg_mode.outputs.is_ci_release }}
-          BUILD_COMMIT: ${{ steps.pkg_mode.outputs.build_commit }}
-          CRAFTSHELF_UPDATER_PRIVATE_KEY: ${{ secrets.CRAFTSHELF_UPDATER_PRIVATE_KEY || '' }}
-          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
-          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || github.repository }}
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ENABLED }}
+        run: |
+          $binDir = Join-Path $env:RUNNER_TEMP "binaries"
+          $exes = @(Get-ChildItem -LiteralPath $binDir -Recurse -File -Filter "craftshelf.exe")
+          $installers = @(Get-ChildItem -LiteralPath $binDir -Recurse -File -Filter "*-setup.exe")
+          if ($exes.Count -ne 1 -or $installers.Count -ne 1) {
+            throw "Expected exactly one craftshelf.exe and one NSIS installer."
+          }
+          if ($env:SIGNPATH_ENABLED -eq "true") {
+            foreach ($bin in @($exes[0], $installers[0])) {
+              $sig = Get-AuthenticodeSignature -LiteralPath $bin.FullName
+              if (-not $sig.SignerCertificate -or $sig.Status -ne 'Valid') {
+                throw "Authenticode verification failed for $($bin.Name): $($sig.Status)"
+              }
+            }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "APP_EXE=$($exes[0].FullName)"
+          Add-Content -Path $env:GITHUB_ENV -Value "NSIS_EXE=$($installers[0].FullName)"
+
+      - name: Package portable archive, installer, SBOM and release notes
+        if: github.event_name != 'pull_request'
         run: |
           $ErrorActionPreference = "Stop"
           $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
@@ -318,7 +331,7 @@ jobs:
           New-Item -ItemType Directory -Path $metaDir -Force | Out-Null
 
           pwsh -NoProfile -File scripts/package-portable.ps1 `
-            -ExePath "src-tauri/target/release/craftshelf.exe" `
+            -ExePath $env:APP_EXE `
             -OutputDir $outDir `
             -Version $env:EFFECTIVE_VERSION
           if ($LASTEXITCODE -ne 0) {
@@ -330,27 +343,16 @@ jobs:
             throw "Expected portable archive not found: $expectedZip"
           }
 
-          $installers = @(
-            Get-ChildItem -LiteralPath "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -File
-          )
-          if ($installers.Count -ne 1) {
-            throw "Expected exactly 1 NSIS installer, found $($installers.Count)."
-          }
           $installerName = if ($env:IS_CI_RELEASE -eq "true") {
             "CraftShelf_$($env:EFFECTIVE_VERSION)_x64-setup.exe"
           } else {
-            $installers[0].Name
+            Split-Path -Leaf $env:NSIS_EXE
           }
           $copiedInstaller = Join-Path $outDir $installerName
-          Copy-Item -LiteralPath $installers[0].FullName -Destination $copiedInstaller
+          Copy-Item -LiteralPath $env:NSIS_EXE -Destination $copiedInstaller
 
-          $releaseTag = if ($env:IS_CI_RELEASE -eq "true") {
-            "ci-latest"
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
-            $env:RELEASE_TAG.Trim()
-          } else {
-            "v$env:EFFECTIVE_VERSION"
-          }
+          node scripts/generate-sbom.mjs --out "$outDir/CraftShelf-v$env:EFFECTIVE_VERSION-sbom.cdx.json"
+          if ($LASTEXITCODE -ne 0) { throw "SBOM generation failed." }
 
           $changelogJson = Join-Path $metaDir "changelog.json"
           $releaseNotesMd = Join-Path $metaDir "release-notes.md"
@@ -364,6 +366,29 @@ jobs:
             throw "Changelog generation failed with exit code $LASTEXITCODE."
           }
 
+          Add-Content -Path $env:GITHUB_ENV -Value "INSTALLER_PATH=$copiedInstaller"
+          Add-Content -Path $env:GITHUB_ENV -Value "PORTABLE_PATH=$expectedZip"
+
+      - name: Sign update manifest
+        if: github.event_name != 'pull_request'
+        env:
+          RELEASE_CHANNEL: ${{ needs.build.outputs.release_channel }}
+          IS_STABLE_RELEASE: ${{ needs.build.outputs.is_stable_release }}
+          BUILD_COMMIT: ${{ needs.build.outputs.build_commit }}
+          CRAFTSHELF_UPDATER_PRIVATE_KEY: ${{ secrets.CRAFTSHELF_UPDATER_PRIVATE_KEY || '' }}
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          $changelogJson = Join-Path $env:RUNNER_TEMP "release-meta/changelog.json"
+          $releaseTag = if ($env:IS_CI_RELEASE -eq "true") {
+            "ci-latest"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            $env:RELEASE_TAG.Trim()
+          } else {
+            "v$env:EFFECTIVE_VERSION"
+          }
+
           $manifestPath = Join-Path $outDir "update-manifest.json"
           $manifestArgs = @(
             "scripts/generate-update-manifest.mjs",
@@ -371,8 +396,8 @@ jobs:
             "--tag", $releaseTag,
             "--channel", $env:RELEASE_CHANNEL,
             "--repo", $env:CRAFTSHELF_UPDATER_REPO,
-            "--nsis-file", $copiedInstaller,
-            "--portable-file", $expectedZip,
+            "--nsis-file", $env:INSTALLER_PATH,
+            "--portable-file", $env:PORTABLE_PATH,
             "--changelog-json", $changelogJson,
             "--out", $manifestPath
           )
@@ -390,6 +415,9 @@ jobs:
             throw "Expected update manifest not found: $manifestPath"
           }
 
+      - name: Hash all release assets
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
           $checksums = Get-ChildItem -LiteralPath $outDir -File |
             Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
             Sort-Object Name |
@@ -400,8 +428,8 @@ jobs:
           $checksums | Set-Content -LiteralPath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
 
       - name: Upload build artifacts
-        if: steps.pkg_mode.outputs.is_package == 'true'
-        uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: craftshelf-windows-x64
           path: ${{ runner.temp }}/release-assets/
@@ -410,8 +438,8 @@ jobs:
           compression-level: 0
 
       - name: Upload release metadata
-        if: steps.pkg_mode.outputs.is_package == 'true'
-        uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: craftshelf-release-meta
           path: ${{ runner.temp }}/release-meta/
@@ -420,7 +448,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: sign-and-package
     if: >-
       github.event_name == 'push' &&
       github.ref_type == 'tag' &&
@@ -437,13 +465,13 @@ jobs:
 
     steps:
       - name: Download verified release assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: craftshelf-windows-x64
           path: assets
 
       - name: Download release metadata
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: craftshelf-release-meta
           path: release-meta
@@ -474,7 +502,7 @@ jobs:
 
   publish-ci:
     name: Publish Rolling CI Pre-release (ci-latest)
-    needs: build
+    needs: [build, sign-and-package]
     if: >-
       needs.build.outputs.should_publish_ci == 'true' &&
       (
@@ -493,13 +521,13 @@ jobs:
 
     steps:
       - name: Download verified CI build assets
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: craftshelf-windows-x64
           path: assets
 
       - name: Download CI release metadata
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: craftshelf-release-meta
           path: release-meta
@@ -529,7 +557,7 @@ jobs:
             OLD_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name' || true)
 
             # 1. Upload new installer & portable archive FIRST so manifest never points to missing files
-            gh release upload "$TAG" assets/*.exe assets/*.zip --clobber
+            gh release upload "$TAG" assets/*.exe assets/*.zip assets/*-sbom.cdx.json --clobber
 
             # 2. Replace signed update-manifest.json and SHA256SUMS.txt last (reduces torn-read window; GitHub Release API is not cross-file atomic)
             gh release upload "$TAG" assets/update-manifest.json assets/SHA256SUMS.txt --clobber

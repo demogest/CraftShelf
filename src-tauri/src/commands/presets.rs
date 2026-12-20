@@ -1,11 +1,12 @@
-use crate::core::{analyzer, snapshots, sync_engine};
+use crate::core::{analyzer, destructive_guard, snapshots, sync_engine};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CreatePresetInput, PresetDetail, PresetSummary, ScanDirResult, SyncPreview, SyncResult,
     UpdatePresetInput,
 };
 use crate::AppState;
-use std::path::PathBuf;
+use rusqlite::OptionalExtension;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
@@ -44,19 +45,42 @@ pub async fn restore_preset_snapshot(
 ) -> AppResult<bool> {
     let db = state.db.clone();
     let storage = state.storage.clone();
+    let running = state.running_games.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
+        let mods = cfg
+            .game_mods_dir
+            .as_deref()
+            .map(Path::new)
+            .filter(|_| cfg.active_preset_id.as_deref() == Some(preset_id.as_str()));
+        // A modpack rollback writes its own instance even if another preset is active.
+        if let Some(target) = rollback_mods_dir(&db, &snapshot_id)? {
+            destructive_guard::ensure_mods_dir_not_running(&running, &target, "恢复整合包快照")?;
+        }
+        if let Some(dir) = mods {
+            destructive_guard::ensure_mods_dir_not_running(&running, dir, "恢复预设快照")?;
+        }
         snapshots::restore_preset_snapshot(
             &db,
             &storage,
             &preset_id,
             &snapshot_id,
-            cfg.game_mods_dir.as_deref().map(std::path::Path::new),
+            mods,
             &cfg.disabled_mode,
         )
     })
     .await
     .map_err(|e| AppError::Other(format!("恢复快照异常：{e}")))?
+}
+
+fn rollback_mods_dir(db: &crate::db::Database, snapshot_id: &str) -> AppResult<Option<PathBuf>> {
+    db.with_conn(|conn| {
+        let version_dir: Option<Option<String>> = conn.query_row(
+            "SELECT json_extract(baseline, '$.versionDir') FROM modpack_rollbacks WHERE snapshot_id=?1",
+            [snapshot_id], |row| row.get(0),
+        ).optional()?;
+        Ok(version_dir.flatten().map(|dir| Path::new(&dir).join("mods")))
+    })
 }
 
 #[tauri::command]
@@ -218,6 +242,7 @@ pub async fn preview_switch_preset(
 
 #[tauri::command]
 pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppResult<SyncResult> {
+    let running = state.running_games.clone();
     let db = state.db.clone();
     let storage = state.storage.clone();
 
@@ -231,6 +256,7 @@ pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppR
         };
         let disabled_mode = cfg.disabled_mode;
 
+        destructive_guard::ensure_mods_dir_not_running(&running, Path::new(&game_dir), "同步预设")?;
         sync_engine::apply_preset_locked(
             &db,
             &storage,
@@ -241,4 +267,36 @@ pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppR
     })
     .await
     .map_err(|e| AppError::Other(format!("同步任务异常: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_targets_its_own_version_even_without_bound_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("test.db")).unwrap();
+        let preset = db
+            .create_preset(&CreatePresetInput {
+                name: "test".into(),
+                description: String::new(),
+                mc_version: String::new(),
+                loader: "fabric".into(),
+                accent_color: String::new(),
+            })
+            .unwrap();
+        let id = snapshots::create_preset_snapshot(&db, &preset.id, "snapshot", "manual").unwrap();
+        assert_eq!(rollback_mods_dir(&db, &id).unwrap(), None);
+        let version = dir.path().join("versions/pack");
+        let baseline = serde_json::json!({"versionDir":version}).to_string();
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO modpack_rollbacks(snapshot_id,baseline,target_revision) VALUES (?1,?2,'r')",[&id,&baseline])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            rollback_mods_dir(&db, &id).unwrap(),
+            Some(version.join("mods"))
+        );
+    }
 }

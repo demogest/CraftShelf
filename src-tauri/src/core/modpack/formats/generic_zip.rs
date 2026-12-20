@@ -64,8 +64,7 @@ pub fn try_parse<R: Read + Seek>(
         return Ok(None);
     }
 
-    let (mut mc_version, loader) =
-        infer_env_from_bundled_jars(archive, entries, &bundled_mods, 12);
+    let (mut mc_version, loader) = infer_env_from_bundled_jars(archive, entries, &bundled_mods, 12);
     if mc_version.is_none() {
         mc_version = extract_exact_mc_version(fallback_name);
     }

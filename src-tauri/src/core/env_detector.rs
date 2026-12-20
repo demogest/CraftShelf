@@ -592,14 +592,24 @@ pub(crate) fn java_scan_roots_for_platform(
                 ));
             }
             if let Some(roaming) = data_dir {
-                roots.push((roaming.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+                roots.push((
+                    roaming.join(".minecraft").join("runtime"),
+                    ".minecraft 内置",
+                    4,
+                ));
             }
         }
         "macos" => {
-            roots.push((PathBuf::from("/Library/Java/JavaVirtualMachines"), "系统 JVM", 4));
+            roots.push((
+                PathBuf::from("/Library/Java/JavaVirtualMachines"),
+                "系统 JVM",
+                4,
+            ));
             if let Some(home) = home {
                 roots.push((
-                    home.join("Library").join("Java").join("JavaVirtualMachines"),
+                    home.join("Library")
+                        .join("Java")
+                        .join("JavaVirtualMachines"),
                     "用户 JVM",
                     4,
                 ));
@@ -622,18 +632,34 @@ pub(crate) fn java_scan_roots_for_platform(
                     "Modrinth 内置",
                     4,
                 ));
-                roots.push((home.join(".sdkman").join("candidates").join("java"), "SDKMAN", 3));
+                roots.push((
+                    home.join(".sdkman").join("candidates").join("java"),
+                    "SDKMAN",
+                    3,
+                ));
             }
             if let Some(data) = data_dir {
-                roots.push((data.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+                roots.push((
+                    data.join(".minecraft").join("runtime"),
+                    ".minecraft 内置",
+                    4,
+                ));
             }
         }
         "linux" => {
             roots.push((PathBuf::from("/usr/lib/jvm"), "系统 JVM", 3));
             roots.push((PathBuf::from("/usr/lib64/jvm"), "系统 JVM", 3));
             if let Some(home) = home {
-                roots.push((home.join(".sdkman").join("candidates").join("java"), "SDKMAN", 3));
-                roots.push((home.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+                roots.push((
+                    home.join(".sdkman").join("candidates").join("java"),
+                    "SDKMAN",
+                    3,
+                ));
+                roots.push((
+                    home.join(".minecraft").join("runtime"),
+                    ".minecraft 内置",
+                    4,
+                ));
                 roots.push((
                     home.join(".local")
                         .join("share")
@@ -653,7 +679,11 @@ pub(crate) fn java_scan_roots_for_platform(
                 ));
             }
             if let Some(data) = data_dir {
-                roots.push((data.join(".minecraft").join("runtime"), ".minecraft 内置", 4));
+                roots.push((
+                    data.join(".minecraft").join("runtime"),
+                    ".minecraft 内置",
+                    4,
+                ));
             }
         }
         _ => {}
@@ -1089,7 +1119,9 @@ mod detection_regressions {
             .iter()
             .map(|(p, _, _)| p.to_string_lossy().replace('\\', "/"))
             .collect();
-        assert!(mac_paths.iter().any(|p| p == "/Library/Java/JavaVirtualMachines"));
+        assert!(mac_paths
+            .iter()
+            .any(|p| p == "/Library/Java/JavaVirtualMachines"));
         assert!(mac_paths
             .iter()
             .any(|p| p == "/Users/player/Library/Java/JavaVirtualMachines"));
@@ -1120,7 +1152,9 @@ mod detection_regressions {
         assert!(linux_paths
             .iter()
             .any(|p| p == "/home/player/.sdkman/candidates/java"));
-        assert!(linux_paths.iter().any(|p| p == "/home/player/.minecraft/runtime"));
+        assert!(linux_paths
+            .iter()
+            .any(|p| p == "/home/player/.minecraft/runtime"));
 
         let win_data = Path::new(r"C:\Users\player\AppData\Roaming");
         let win_local = Path::new(r"C:\Users\player\AppData\Local");
@@ -1129,7 +1163,9 @@ mod detection_regressions {
         assert!(win_roots
             .iter()
             .any(|(p, _, _)| p == Path::new(r"C:\Program Files\Eclipse Adoptium")));
-        assert!(win_roots.iter().any(|(_, label, _)| *label == "官方启动器内置"));
+        assert!(win_roots
+            .iter()
+            .any(|(_, label, _)| *label == "官方启动器内置"));
 
         assert!(is_homebrew_java_formula("openjdk"));
         assert!(is_homebrew_java_formula("openjdk@21"));
@@ -1154,7 +1190,8 @@ mod detection_regressions {
     }
 
     #[test]
-    fn third_party_user_java_dirs_require_release_file_and_never_exec_unknown_binary() -> std::io::Result<()> {
+    fn third_party_user_java_dirs_require_release_file_and_never_exec_unknown_binary(
+    ) -> std::io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let sdkman_bin = tmp
             .path()
@@ -1218,7 +1255,10 @@ mod detection_regressions {
         let probed = probe_java_executable(&fake_java, "SDKMAN")
             .expect("should parse release file without executing binary");
         assert_eq!(probed.major_version, 21);
-        assert!(!marker.exists(), "binary must not be executed when release exists");
+        assert!(
+            !marker.exists(),
+            "binary must not be executed when release exists"
+        );
         Ok(())
     }
 }

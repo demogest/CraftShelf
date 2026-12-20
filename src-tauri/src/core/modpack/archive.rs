@@ -48,7 +48,9 @@ pub fn normalize_zip_entry_path(raw: &str) -> Option<String> {
 }
 
 /// Scan all file entries in a ZIP archive while enforcing entry count limits.
-pub fn index_zip_entries<R: Read + Seek>(archive: &mut ZipArchive<R>) -> AppResult<Vec<ZipEntryMeta>> {
+pub fn index_zip_entries<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> AppResult<Vec<ZipEntryMeta>> {
     if archive.len() > MAX_PACK_ENTRIES {
         return Err(AppError::InvalidInput(format!(
             "整合包条目数量过多 ({} > {})，已拒绝解析",

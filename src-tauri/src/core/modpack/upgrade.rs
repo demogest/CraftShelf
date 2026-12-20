@@ -4,7 +4,10 @@ use super::{
     archive::{is_disabled_jar_name, is_mod_jar_name},
     detect::detect_and_parse_modpack,
     installer, normalize_loader_kind,
-    remote::{build_modpack_download_client, download_remote_file_verified, DownloadVerifySpec},
+    remote::{
+        build_modpack_download_client, download_remote_file_verified, DownloadJob,
+        DownloadVerifySpec,
+    },
     ParsedModpack,
 };
 use crate::{
@@ -23,11 +26,13 @@ use chrono::Utc;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -160,6 +165,7 @@ pub(super) fn record_install(
 }
 
 pub async fn check_modpack_upstream_update(
+    scheduler: &crate::core::download_scheduler::DownloadScheduler,
     db: &Database,
     installed_id: &str,
 ) -> AppResult<Option<MarketVersionFile>> {
@@ -181,6 +187,7 @@ pub async fn check_modpack_upstream_update(
         .map(str::trim)
         .filter(|l| !l.is_empty());
     let versions = marketplace::get_project_versions(
+        scheduler,
         db,
         source,
         project,
@@ -232,11 +239,15 @@ struct Target {
 static PREVIEW: Mutex<Option<(String, Target)>> = Mutex::new(None);
 
 async fn stage(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     base: &InstalledModpack,
     path: &Path,
 ) -> AppResult<Target> {
+    job.task.wait_if_paused().await?;
+    job.task
+        .set_progress(0, 100, "正在解析升级包", Some("prepare".into()), None, None);
     let archive_hash = CasStorage::hash_file(path)?.0;
     let parsed = detect_and_parse_modpack(path)?;
     let loader = parsed.loader.as_deref().and_then(normalize_loader_kind);
@@ -269,7 +280,7 @@ async fn stage(
         .version_dir
         .as_deref()
         .and_then(|d| Path::new(d).file_name()?.to_str());
-    let cancel = AtomicBool::new(false);
+    let cancel = job.task.cancel_flag();
     let mut files = installer::extract_bundled_and_overrides(
         &scratch_db,
         &scratch,
@@ -279,14 +290,19 @@ async fn stage(
         None,
         version,
         &cancel,
-        |_, _, _, _| {},
+        |i, n, label, detail| {
+            job.task
+                .set_progress(i, n, label, Some("bundled".into()), detail, None)
+        },
     )?;
+    job.task.wait_if_paused().await?;
     if !parsed.remote_files.is_empty() {
         let (mut pending, manuals, _) = installer::prepare_pending_remote_downloads(
+            job,
             db,
             &parsed.remote_files,
             &files,
-            &Arc::new(|_| {}),
+            &Arc::new(|evt| job.task.emit_progress_event(evt)),
         )
         .await?;
         if let Some(item) = manuals.first() {
@@ -297,14 +313,17 @@ async fn stage(
         }
         pending.retain(|p| dir.is_some() || p.is_mod_jar);
         let index = installer::build_cas_secondary_hash_index(db, storage)?;
-        let client = build_modpack_download_client()?;
+        let client = build_modpack_download_client(&job.scheduler)?;
+        let total = pending.len();
+        let done = std::sync::atomic::AtomicUsize::new(0);
         let downloads = stream::iter(pending)
             .map(|item| {
                 let client = &client;
-                let cancel = &cancel;
+                let done = &done;
                 let cached = index.match_remote(&item).cloned();
                 let dest = temp.0.join(Uuid::new_v4().to_string());
                 async move {
+                    job.task.wait_if_paused().await?;
                     if item.is_mod_jar {
                         if let Some(hash) = cached {
                             storage.materialize_blob(&hash, &dest)?;
@@ -318,16 +337,31 @@ async fn stage(
                         expected_size: item.expected_size,
                         require_zip_magic: item.is_mod_jar,
                     };
-                    let hashes =
-                        download_remote_file_verified(client, &item.urls, &dest, &spec, cancel)
-                            .await?;
+                    let hashes = download_remote_file_verified(
+                        job,
+                        client,
+                        &item.urls,
+                        &dest,
+                        &item.file_name,
+                        &spec,
+                    )
+                    .await?;
+                    job.task.set_progress(
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                        total,
+                        item.file_name.clone(),
+                        Some("remote".into()),
+                        None,
+                        None,
+                    );
                     Ok((item, dest, hashes.sha256))
                 }
             })
-            .buffer_unordered(6)
+            .buffer_unordered(crate::core::download_scheduler::MAX_CONCURRENCY)
             .try_collect::<Vec<_>>()
             .await?;
         for (item, src, hash) in downloads {
+            job.task.wait_if_paused().await?;
             let dest = safe_join(&directory, &item.target_rel_path)?;
             if item.is_mod_jar {
                 let (_, size, _) = scratch.store_blob_from_reader(
@@ -653,15 +687,17 @@ fn compare(db: &Database, base: &InstalledModpack, target: &Target) -> AppResult
     })
 }
 
-pub fn preview_modpack_upgrade(
+pub(crate) fn preview_modpack_upgrade(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     installed_id: &str,
     new_pack_path: &Path,
 ) -> AppResult<ModpackUpgradePreview> {
     let base = db.get_installed_modpack(installed_id)?;
-    let target = tauri::async_runtime::block_on(stage(db, storage, &base, new_pack_path))?;
+    let target = tauri::async_runtime::block_on(stage(job, db, storage, &base, new_pack_path))?;
     let plan = compare(db, &base, &target)?;
+    tauri::async_runtime::block_on(job.commit())?;
     *PREVIEW
         .lock()
         .map_err(|_| AppError::Other("升级缓存锁异常".into()))? =
@@ -864,11 +900,22 @@ impl Deployment<'_> {
     }
 }
 
-pub fn apply_modpack_upgrade(
+pub(crate) fn apply_modpack_upgrade(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     req: UpgradeRequest,
+    guard: impl Fn(&Path) -> AppResult<()>,
 ) -> AppResult<ModpackUpgradeResult> {
+    tauri::async_runtime::block_on(job.task.wait_if_paused())?;
+    job.task.set_progress(
+        0,
+        100,
+        "正在核对升级预览",
+        Some("verify".into()),
+        None,
+        None,
+    );
     storage.ensure_writable()?;
     let mut base = db.get_installed_modpack(&req.installed_id)?;
     let cached = {
@@ -889,12 +936,14 @@ pub fn apply_modpack_upgrade(
             t
         }
         None => tauri::async_runtime::block_on(stage(
+            job,
             db,
             storage,
             &base,
             Path::new(&req.new_pack_path),
         ))?,
     };
+    tauri::async_runtime::block_on(job.commit())?;
     // begin_write always takes sync_lock then cas_lock and rechecks the migration freeze.
     let _guard = storage.begin_write()?;
     base = db.get_installed_modpack(&req.installed_id)?;
@@ -912,6 +961,7 @@ pub fn apply_modpack_upgrade(
     }
     let root = base.version_dir.as_deref().map(Path::new);
     if let Some(dir) = root {
+        guard(dir)?;
         for rel in &req.overwrite_configs {
             if plan.configs[rel].is_some() && safe_join(dir, &format!("{rel}.bak"))?.try_exists()? {
                 return Err(AppError::InvalidInput(format!(
@@ -1219,7 +1269,14 @@ mod tests {
             }
         }
         fn preview(&self) -> ModpackUpgradePreview {
-            preview_modpack_upgrade(&self.db, &self.storage, &self.base.id, &self.pack).unwrap()
+            preview_modpack_upgrade(
+                &DownloadJob::test(self.storage.data_dir()),
+                &self.db,
+                &self.storage,
+                &self.base.id,
+                &self.pack,
+            )
+            .unwrap()
         }
         fn set_target(&self, entries: &[(&str, &[u8])]) {
             let mut files = vec![(
@@ -1235,6 +1292,7 @@ mod tests {
             overwrite: bool,
         ) -> AppResult<ModpackUpgradeResult> {
             apply_modpack_upgrade(
+                &DownloadJob::test(self.storage.data_dir()),
                 &self.db,
                 &self.storage,
                 UpgradeRequest {
@@ -1247,6 +1305,7 @@ mod tests {
                         Default::default()
                     },
                 },
+                |_| Ok(()),
             )
         }
         fn read(&self, file: &str) -> String {
@@ -1262,6 +1321,32 @@ mod tests {
                 "rename_disabled",
             )
         }
+    }
+
+    #[test]
+    fn running_game_detected_at_commit_keeps_upgrade_target_untouched() {
+        let f = Fixture::new();
+        let preview = f.preview();
+        let job = DownloadJob::test(f.storage.data_dir());
+        let result = apply_modpack_upgrade(
+            &job,
+            &f.db,
+            &f.storage,
+            UpgradeRequest {
+                installed_id: f.base.id.clone(),
+                new_pack_path: f.pack.to_string_lossy().into_owned(),
+                preview_id: preview.preview_id,
+                overwrite_configs: Default::default(),
+            },
+            |dir| {
+                assert_eq!(dir, f.root);
+                Err(AppError::GameRunning("正在运行".into()))
+            },
+        );
+        assert!(matches!(result, Err(AppError::GameRunning(_))));
+        assert_eq!(f.read("config/safe.txt"), "base");
+        assert!(f.root.join("mods/example-1.jar").exists());
+        assert!(!f.root.join("mods/example-2.jar").exists());
     }
 
     #[test]

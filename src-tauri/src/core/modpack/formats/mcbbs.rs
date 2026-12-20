@@ -2,9 +2,7 @@ use crate::core::modpack::archive::{
     read_entry_text_capped, ZipEntryMeta, MAX_PACK_MANIFEST_BYTES,
 };
 use crate::core::modpack::formats::{collect_bundled_and_override_stats, has_subdir};
-use crate::core::modpack::{
-    clean_loader_version, OverrideLayer, ParsedModpack, RemotePackFile,
-};
+use crate::core::modpack::{clean_loader_version, OverrideLayer, ParsedModpack, RemotePackFile};
 use crate::error::{AppError, AppResult};
 use crate::models::ModpackFormat;
 use serde::Serialize;
@@ -34,9 +32,8 @@ pub fn parse<R: Read + Seek>(
         MAX_PACK_MANIFEST_BYTES,
         "mcbbs.packmeta",
     )?;
-    let doc: Value = serde_json::from_str(&raw).map_err(|e| {
-        AppError::InvalidInput(format!("mcbbs.packmeta 格式无效: {e}"))
-    })?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| AppError::InvalidInput(format!("mcbbs.packmeta 格式无效: {e}")))?;
 
     let mut mc_version: Option<String> = None;
     let mut loader: Option<String> = None;

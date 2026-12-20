@@ -88,7 +88,11 @@ pub(crate) fn is_sinytra_connector(info: &ModInfo) -> bool {
 }
 
 pub(crate) fn allows_fabric_bridge(target: &str, has_connector: bool) -> bool {
-    has_connector && matches!(target.trim().to_ascii_lowercase().as_str(), "neoforge" | "forge")
+    has_connector
+        && matches!(
+            target.trim().to_ascii_lowercase().as_str(),
+            "neoforge" | "forge"
+        )
 }
 
 pub(crate) fn mod_compatible_with_target(
@@ -121,11 +125,7 @@ pub(crate) fn effective_loader_for_target<'a>(
     if info.loader.as_str() == target {
         return Some(info.loader.as_str());
     }
-    if let Some(found) = info
-        .supported_loaders
-        .iter()
-        .find(|l| l.as_str() == target)
-    {
+    if let Some(found) = info.supported_loaders.iter().find(|l| l.as_str() == target) {
         return Some(found.as_str());
     }
     if allows_fabric_bridge(&target, has_connector) && info.supports_loader("fabric") {

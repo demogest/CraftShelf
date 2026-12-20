@@ -524,7 +524,9 @@ pub fn normalize_api_url(raw: &str) -> AppResult<String> {
 
     let normalized = parsed.to_string();
     if normalized.len() > MAX_URL_LEN {
-        return Err(AppError::InvalidInput("规范化后的认证服务器地址过长".into()));
+        return Err(AppError::InvalidInput(
+            "规范化后的认证服务器地址过长".into(),
+        ));
     }
     Ok(normalized)
 }
@@ -565,12 +567,8 @@ pub fn resolve_ali_location(current_url: &Url, header_value: &str) -> AppResult<
     }
 
     // Prevent a remote host from redirecting requests onto a local loopback service.
-    let current_is_loopback = current_url
-        .host_str()
-        .is_some_and(is_any_loopback_host);
-    let target_is_loopback = resolved
-        .host_str()
-        .is_some_and(is_any_loopback_host);
+    let current_is_loopback = current_url.host_str().is_some_and(is_any_loopback_host);
+    let target_is_loopback = resolved.host_str().is_some_and(is_any_loopback_host);
     if !current_is_loopback && target_is_loopback {
         return Err(AppError::InvalidInput(
             "出于安全考虑，已拒绝远端认证服务器重定向至本地回环地址".into(),
@@ -805,10 +803,7 @@ pub fn sanitize_error_message(raw: &str, secrets: &[&str]) -> String {
 
 fn format_yggdrasil_error(status: StatusCode, body: &str, secrets: &[&str]) -> AppError {
     if let Ok(doc) = serde_json::from_str::<Value>(body) {
-        let err_type = doc
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let err_type = doc.get("error").and_then(Value::as_str).unwrap_or_default();
         let err_msg = doc
             .get("errorMessage")
             .and_then(Value::as_str)
@@ -965,7 +960,9 @@ pub async fn discover_and_fetch_metadata(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
-                    AppError::Other(format!("认证服务器返回 HTTP {status} 但缺少 Location 响应头"))
+                    AppError::Other(format!(
+                        "认证服务器返回 HTTP {status} 但缺少 Location 响应头"
+                    ))
                 })?;
             current_url = resolve_ali_location(&current_url, loc)?;
             continue;
@@ -1136,11 +1133,7 @@ pub async fn refresh_encrypted(
 /// Validate whether a Yggdrasil `access_token` is still active via `POST {api_root}/authserver/validate`.
 ///
 /// Returns `Ok(true)` on HTTP 204, `Ok(false)` on HTTP 401/403, and `Err` on unexpected/network errors.
-pub async fn validate(
-    api_root: &str,
-    access_token: &str,
-    client_token: &str,
-) -> AppResult<bool> {
+pub async fn validate(api_root: &str, access_token: &str, client_token: &str) -> AppResult<bool> {
     if access_token.is_empty() {
         return Err(AppError::InvalidInput("accessToken 不能为空".into()));
     }
@@ -1342,12 +1335,9 @@ mod tests {
             "signaturePublickey": "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n"
         }"#;
 
-        let meta = parse_server_metadata(
-            "littleskin.cn/api/yggdrasil",
-            raw,
-            "2026-01-01T00:00:00Z",
-        )
-        .unwrap();
+        let meta =
+            parse_server_metadata("littleskin.cn/api/yggdrasil", raw, "2026-01-01T00:00:00Z")
+                .unwrap();
         assert_eq!(meta.api_root, "https://littleskin.cn/api/yggdrasil/");
         assert_eq!(meta.server_name, "LittleSkin");
         assert_eq!(
@@ -1402,7 +1392,8 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
 
         // Summary must contain no token
-        let summary_json = serde_json::to_string(&parsed.to_summary(LITTLESKIN_PRESET.api_root)).unwrap();
+        let summary_json =
+            serde_json::to_string(&parsed.to_summary(LITTLESKIN_PRESET.api_root)).unwrap();
         assert!(!summary_json.contains("super-secret-token-xyz"));
 
         // Single profile when availableProfiles is omitted
@@ -1446,15 +1437,24 @@ mod tests {
 
     #[test]
     fn test_metadata_cache_and_preset_constants() {
-        assert_eq!(LITTLESKIN_PRESET.api_root, "https://littleskin.cn/api/yggdrasil/");
+        assert_eq!(
+            LITTLESKIN_PRESET.api_root,
+            "https://littleskin.cn/api/yggdrasil/"
+        );
         assert!(!PRESET_SERVERS.is_empty());
-        assert_eq!(normalize_api_url(LITTLESKIN_PRESET.api_root).unwrap(), LITTLESKIN_PRESET.api_root);
+        assert_eq!(
+            normalize_api_url(LITTLESKIN_PRESET.api_root).unwrap(),
+            LITTLESKIN_PRESET.api_root
+        );
 
         let key = "https://cache-test.example.com/api/yggdrasil/";
         let raw = r#"{"meta":{"serverName":"CacheTest"},"skinDomains":["cache-test.example.com"]}"#;
         let meta = parse_server_metadata(key, raw, "2026-01-01T00:00:00Z").unwrap();
         put_cached_metadata(key, meta.clone());
-        assert_eq!(get_cached_metadata("cache-test.example.com/api/yggdrasil"), Some(meta));
+        assert_eq!(
+            get_cached_metadata("cache-test.example.com/api/yggdrasil"),
+            Some(meta)
+        );
         clear_metadata_cache();
         assert!(get_cached_metadata(key).is_none());
     }
@@ -1567,19 +1567,28 @@ mod tests {
             assert!(!format!("{auth:?}").contains("mock-tok-1"));
 
             let chosen = &auth.available_profiles[0];
-            let refreshed = refresh_encrypted(&meta.api_root, &auth.access_token_enc, "cid-1", Some(chosen))
-                .await
-                .unwrap();
+            let refreshed = refresh_encrypted(
+                &meta.api_root,
+                &auth.access_token_enc,
+                "cid-1",
+                Some(chosen),
+            )
+            .await
+            .unwrap();
             assert!(!refreshed.requires_profile_selection());
             assert_eq!(refreshed.selected_profile.as_ref().unwrap().name, "Alice");
             assert_eq!(refreshed.decrypt_access_token().unwrap(), "mock-tok-2");
 
-            assert!(validate_encrypted(&meta.api_root, &refreshed.access_token_enc, "cid-1")
-                .await
-                .unwrap());
-            assert!(!validate_encrypted(&meta.api_root, &auth.access_token_enc, "cid-1")
-                .await
-                .unwrap());
+            assert!(
+                validate_encrypted(&meta.api_root, &refreshed.access_token_enc, "cid-1")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !validate_encrypted(&meta.api_root, &auth.access_token_enc, "cid-1")
+                    .await
+                    .unwrap()
+            );
         });
 
         server.join().unwrap();
@@ -1639,9 +1648,17 @@ mod tests {
         // Cycle detection: /a/ -> /b/ -> /a/
         let (cycle_base, h1) = spawn_mock(2, |first| {
             if first.starts_with("GET /a/") {
-                ("200 OK", "X-Authlib-Injector-API-Location: /b/\r\n".into(), "{}")
+                (
+                    "200 OK",
+                    "X-Authlib-Injector-API-Location: /b/\r\n".into(),
+                    "{}",
+                )
             } else {
-                ("200 OK", "X-Authlib-Injector-API-Location: /a/\r\n".into(), "{}")
+                (
+                    "200 OK",
+                    "X-Authlib-Injector-API-Location: /a/\r\n".into(),
+                    "{}",
+                )
             }
         });
         tauri::async_runtime::block_on(async {
@@ -1655,7 +1672,11 @@ mod tests {
         // Hop limit exceeded: /h0/ -> /h1/ -> ... -> /h6/
         let (hop_base, h2) = spawn_mock(6, |first| {
             let path = first.split_whitespace().nth(1).unwrap_or("/");
-            let n: usize = path.trim_matches('/').trim_start_matches('h').parse().unwrap_or(0);
+            let n: usize = path
+                .trim_matches('/')
+                .trim_start_matches('h')
+                .parse()
+                .unwrap_or(0);
             (
                 "200 OK",
                 format!("X-Authlib-Injector-API-Location: /h{}/\r\n", n + 1),
@@ -1705,7 +1726,9 @@ mod tests {
             let _ = stream.flush();
         });
         tauri::async_runtime::block_on(async {
-            let err = discover_and_fetch_metadata(&bad_base, true).await.unwrap_err();
+            let err = discover_and_fetch_metadata(&bad_base, true)
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains("无效编码"));
         });
         h4.join().unwrap();

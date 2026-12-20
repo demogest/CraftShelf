@@ -36,9 +36,7 @@ pub fn get_mrpack_association_status(
 }
 
 #[tauri::command]
-pub fn register_mrpack_association(
-    state: State<'_, AppState>,
-) -> AppResult<ProtocolHandlerStatus> {
+pub fn register_mrpack_association(state: State<'_, AppState>) -> AppResult<ProtocolHandlerStatus> {
     protocol_handler::register_mrpack_association(&state.db)
 }
 

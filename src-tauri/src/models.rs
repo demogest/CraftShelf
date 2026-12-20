@@ -605,7 +605,7 @@ pub struct MarketSearchRequest {
     pub project_type: String, // "mod" | "shader" | "resourcepack"
     pub mc_version: Option<String>,
     pub loader: Option<String>,
-    pub sort_by: String,      // "relevance" | "downloads" | "updated" | "follows"
+    pub sort_by: String, // "relevance" | "downloads" | "updated" | "follows"
     pub page: usize,
     pub page_size: usize,
 }
@@ -946,7 +946,7 @@ pub struct MsAuthConfigStatus {
     pub has_builtin_client_id: bool,
     pub custom_client_id: Option<String>,
     pub effective_configured: bool,
-    pub source: String, // "builtin" | "custom" | "none"
+    pub source: String,         // "builtin" | "custom" | "none"
     pub reason: Option<String>, // "disabled" | "missing" | "invalid"
 }
 
@@ -1257,7 +1257,7 @@ pub struct ExportModpackRequest {
     pub preset_id: Option<String>,
     pub root_path: Option<String>,
     pub version_id: Option<String>,
-    pub format: String,       // "craftshelf" | "mrpack" | "mcbbs" | "multimc" | "curseforge"
+    pub format: String, // "craftshelf" | "mrpack" | "mcbbs" | "multimc" | "curseforge"
     pub package_mode: String, // "bundled" | "online_prefer"
     pub output_path: String,
     pub name: String,

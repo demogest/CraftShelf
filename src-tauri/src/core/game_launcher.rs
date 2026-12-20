@@ -1,11 +1,12 @@
 use crate::core::env_detector;
-use crate::core::marketplace::detect_windows_system_proxy;
-use crate::core::{auth_crypto, authlib_injector, ms_auth, storage::CasStorage, yggdrasil_auth};
+use crate::core::task_manager::TaskHandle;
 use crate::core::version_installer::{
-    self as installer, download, urls_for, verified, verified_cached, StagingDir, TempFile,
+    self as installer, download, urls_for, verified, verified_cached, DownloadContext, StagingDir,
+    TempFile,
 };
 use crate::core::version_scanner;
 use crate::core::version_scanner::{safe_join_under, validate_version_id, version_dir};
+use crate::core::{auth_crypto, authlib_injector, ms_auth, storage::CasStorage, yggdrasil_auth};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{AccountRecord, JavaRuntime};
@@ -23,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -272,7 +273,10 @@ impl RunningGameRegistry {
         self.entries
             .lock()
             .ok()
-            .and_then(|m| m.get(instance_id).map(|e| e.user_stopped.load(Ordering::SeqCst)))
+            .and_then(|m| {
+                m.get(instance_id)
+                    .map(|e| e.user_stopped.load(Ordering::SeqCst))
+            })
             .unwrap_or(false)
     }
 
@@ -468,21 +472,6 @@ pub fn save_launch_profile(
     db.set_setting("launch_extra_jvm_args", Some(cfg.extra_jvm_args.trim()))?;
 
     Ok(load_launch_profile(db))
-}
-
-fn build_client() -> AppResult<Client> {
-    let mut builder = Client::builder()
-        .user_agent(crate::core::app_config::HTTP_USER_AGENT_LAUNCHER)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120));
-    if let Some(proxy_url) = detect_windows_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder
-        .build()
-        .map_err(|e| AppError::Other(format!("初始化 HTTP 客户端失败: {e}")))
 }
 
 pub fn current_os_name() -> &'static str {
@@ -699,6 +688,7 @@ fn merge_for_arch(parent: &Value, child: &Value, arch: &str) -> Value {
 }
 
 async fn ensure_download(
+    ctx: &DownloadContext,
     client: &Client,
     mirror: &str,
     dest: &Path,
@@ -711,7 +701,18 @@ async fn ensure_download(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::NotFound(format!("缺少有效文件和下载地址：{}", dest.display())))?;
-    download(client, &urls_for(url, mirror), dest, meta, "", "", &|_| {}).await
+    download(
+        ctx,
+        client,
+        &urls_for(url, mirror),
+        dest,
+        meta,
+        "",
+        "",
+        &|_| {},
+        None,
+    )
+    .await
 }
 
 fn candidate_library_urls(lib: &Value, rel_path: &str, mirror: &str) -> Vec<String> {
@@ -1041,9 +1042,7 @@ impl ForgeInstallerProgressTracker {
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("library");
-            self.current_label = format!(
-                "正在联网下载补丁依赖库 ({shown}/{denom})：{fname}"
-            );
+            self.current_label = format!("正在联网下载补丁依赖库 ({shown}/{denom})：{fname}");
             major = true;
         } else if lower.contains("building processors") || lower.contains("running processors") {
             self.phase = InstallerPhase::Processors;
@@ -1059,8 +1058,7 @@ impl ForgeInstallerProgressTracker {
             self.phase = InstallerPhase::Processors;
             self.seen_processors += 1;
             let denom = self.expected_processors.max(self.seen_processors).max(1);
-            let proc_pct =
-                56 + (((self.seen_processors - 1).saturating_mul(36)) / denom).min(36);
+            let proc_pct = 56 + (((self.seen_processors - 1).saturating_mul(36)) / denom).min(36);
             self.current_pct = self.current_pct.max(proc_pct);
             let friendly = friendly_processor_name(rest.trim());
             self.current_label = format!(
@@ -1094,7 +1092,10 @@ impl ForgeInstallerProgressTracker {
         let elapsed_str = format_elapsed_short(total_elapsed_secs);
         (
             self.current_pct,
-            format!("{}（后台处理中 · 已运行 {elapsed_str}）", self.current_label),
+            format!(
+                "{}（后台处理中 · 已运行 {elapsed_str}）",
+                self.current_label
+            ),
         )
     }
 }
@@ -1163,7 +1164,7 @@ fn format_elapsed_short(secs: u64) -> String {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_forge_installer_headless<F>(
-    client: &Client,
+    ctx: &DownloadContext,
     java_exe: &str,
     root: &Path,
     loader_kind: &str,
@@ -1172,7 +1173,6 @@ pub(crate) async fn run_forge_installer_headless<F>(
     mirror: &str,
     _keep_version_id: Option<&str>,
     existing_installer: Option<&Path>,
-    cancel_flag: Option<&Arc<AtomicBool>>,
     on_progress: F,
 ) -> AppResult<()>
 where
@@ -1183,14 +1183,7 @@ where
     if !matches!(loader_kind, "forge" | "neoforge") {
         return Err(AppError::InvalidInput("不支持的加载器".into()));
     }
-    let check_cancelled = || -> AppResult<()> {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
-        }
-        Ok(())
-    };
-    check_cancelled()?;
-
+    ctx.checkpoint().await?;
     let on_progress = Arc::new(on_progress);
     let libs = safe_join_under(root, "libraries")?;
     // The official installer may overwrite an existing version of the same name.
@@ -1200,7 +1193,6 @@ where
     fs::write(work.join("launcher_profiles.json"), r#"{"profiles":{}}"#)?;
     let jar = work.join("installer.jar");
 
-    let _ = client;
     if let Some(src_installer) = existing_installer.filter(|p| p.is_file()) {
         on_progress(
             5,
@@ -1216,6 +1208,8 @@ where
         );
         let prog_dl = on_progress.clone();
         installer::download_verified_installer(
+            ctx,
+            root,
             loader_kind,
             mc_ver,
             loader_ver,
@@ -1223,7 +1217,6 @@ where
             &jar,
             "forge-installer",
             &format!("正在下载 {loader_kind} {loader_ver} 补丁安装包"),
-            cancel_flag.map(Arc::as_ref),
             &move |evt| {
                 let dl_pct = if evt.total > 0 {
                     (evt.current.saturating_mul(8) / evt.total).min(8)
@@ -1235,7 +1228,7 @@ where
         )
         .await?;
     }
-    check_cancelled()?;
+    ctx.checkpoint().await?;
 
     let (ip, profile) = installer::validate_downloaded_installer(&jar)?;
     if !ip.get("processors").is_some_and(Value::is_array) {
@@ -1260,11 +1253,24 @@ where
     let java = java_exe.to_owned();
     let loader_kind_owned = loader_kind.to_owned();
     let loader_ver_owned = loader_ver.to_owned();
-    let cancel_bg = cancel_flag.cloned();
+    let cancel_bg = ctx.cancel.clone();
+    let pause_bg = ctx.pause.clone();
+    ctx.checkpoint().await?;
     let prog_bg = on_progress.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {
         let _stage = stage;
+        let checkpoint = || -> AppResult<()> {
+            while pause_bg.as_ref().is_some_and(|p| p.load(Ordering::Acquire))
+                && !cancel_bg.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if cancel_bg.load(Ordering::Acquire) {
+                return Err(AppError::Cancelled("已取消加载器安装".into()));
+            }
+            Ok(())
+        };
         let log_path = work.join("install.log");
         let mut log_file = File::create_new(&log_path)?;
 
@@ -1293,6 +1299,7 @@ where
             .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        checkpoint()?;
         let mut child = cmd.spawn()?;
 
         let (tx, rx) = mpsc::channel::<String>();
@@ -1325,10 +1332,10 @@ where
         let mut last_line_emit = Instant::now() - Duration::from_secs(1);
 
         let drain_lines = |rx: &mpsc::Receiver<String>,
-                               log_file: &mut File,
-                               tracker: &mut ForgeInstallerProgressTracker,
-                               last_emit: &mut Instant,
-                               last_line_emit: &mut Instant| {
+                           log_file: &mut File,
+                           tracker: &mut ForgeInstallerProgressTracker,
+                           last_emit: &mut Instant,
+                           last_line_emit: &mut Instant| {
             let mut deferred: Option<(usize, String, Option<String>)> = None;
             while let Ok(line) = rx.try_recv() {
                 let _ = writeln!(log_file, "{line}");
@@ -1361,7 +1368,7 @@ where
                 &mut last_line_emit,
             );
 
-            if cancel_bg.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            if cancel_bg.load(Ordering::Acquire) {
                 let _ = child.kill();
                 let _ = child.wait();
                 if let Some(h) = stdout_handle {
@@ -1370,7 +1377,7 @@ where
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-                return Err(AppError::Other("用户已取消整合包安装".into()));
+                return Err(AppError::Cancelled("已取消加载器安装".into()));
             }
 
             if let Some(st) = child.try_wait()? {
@@ -1440,9 +1447,7 @@ where
         }
         let total_files = files_to_copy.len().max(1);
         for (idx, src_path) in files_to_copy.into_iter().enumerate() {
-            if cancel_bg.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
-                return Err(AppError::Other("用户已取消整合包安装".into()));
-            }
+            checkpoint()?;
             let rel = src_path
                 .strip_prefix(&source)
                 .map_err(|e| AppError::Other(e.to_string()))?
@@ -1619,6 +1624,7 @@ fn substitute_vars(template: &str, vars: &HashMap<&str, String>) -> String {
 }
 
 pub(crate) async fn ensure_injector(
+    ctx: &DownloadContext,
     db: &Database,
     storage: &CasStorage,
 ) -> AppResult<authlib_injector::InstalledAuthlibMeta> {
@@ -1626,7 +1632,7 @@ pub(crate) async fn ensure_injector(
     let _reservation = storage.reserve_install()?;
     let mirror = db.get_setting("download_mirror")?;
     let prefer_mirror = mirror.as_deref().unwrap_or("bmclapi") == "bmclapi";
-    authlib_injector::ensure_authlib_injector(storage.data_dir(), prefer_mirror, false).await
+    authlib_injector::ensure_authlib_injector(ctx, storage.data_dir(), prefer_mirror, false).await
 }
 
 fn external_secret(value: Option<&str>) -> AppResult<String> {
@@ -2105,6 +2111,7 @@ pub(crate) fn validate_metadata_paths(root: &Path, doc: &Value) -> AppResult<()>
 }
 
 async fn resolve_versions(
+    ctx: &DownloadContext,
     client: &Client,
     root: &Path,
     id: &str,
@@ -2130,12 +2137,18 @@ async fn resolve_versions(
         let mut doc: Value = if path.is_file() {
             serde_json::from_slice(&fs::read(path)?)?
         } else {
-            let entry = installer::fetch_remote_mc_versions(mirror)
+            ctx.checkpoint().await?;
+            let entry = installer::fetch_mc_versions(client, mirror, Some((ctx, root)))
                 .await?
                 .into_iter()
                 .find(|v| v.id == parent)
                 .ok_or_else(|| AppError::NotFound(format!("缺少父版本配置：{parent}")))?;
-            installer::fetch_json(client, &urls_for(&entry.url, mirror)).await?
+            installer::fetch_json_cancellable(
+                client,
+                &urls_for(&entry.url, mirror),
+                Some((ctx, root)),
+            )
+            .await?
         };
         if !doc.is_object() {
             return Err(AppError::InvalidInput(format!("无效父版本：{parent}")));
@@ -2150,12 +2163,214 @@ async fn resolve_versions(
     Ok(docs)
 }
 
-pub async fn launch_game(
+async fn download_resources(
+    ctx: &DownloadContext,
+    client: &Client,
+    pending: Vec<(PathBuf, Vec<String>, Value)>,
+    label: &str,
+    emit_prog: &(impl Fn(usize, usize, String) + Sync),
+) -> AppResult<()> {
+    let total = pending.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let report = |done| {
+        emit_prog(
+            done,
+            total,
+            format!("正在补全{label} ({done} / {total})..."),
+        )
+    };
+    report(0);
+    // Keep polling the entire batch on pause so every scheduled transfer
+    // can return its permit before waiting for resume.
+    let mut work = stream::iter(pending.into_iter().map(|(path, urls, meta)| async move {
+        download(ctx, client, &urls, &path, &meta, "", "", &|_| {}, None).await
+    }))
+    .buffer_unordered(crate::core::download_scheduler::MAX_CONCURRENCY);
+    let mut last = Instant::now();
+    let mut failed = 0;
+    let mut preview = Vec::new();
+    let mut done = 0;
+    while let Some(result) = work.next().await {
+        if ctx.cancel.load(Ordering::Acquire) {
+            return Err(AppError::Cancelled("资源补全已取消".into()));
+        }
+        if let Err(err) = result {
+            failed += 1;
+            if preview.len() < 3 {
+                preview.push(err.to_string());
+            }
+        }
+        done += 1;
+        if done == total || last.elapsed() >= Duration::from_millis(200) {
+            report(done);
+            last = Instant::now();
+        }
+    }
+    ctx.checkpoint().await?;
+    if failed > 0 {
+        return Err(AppError::Other(format!(
+            "{failed} 个{label}补全失败：{}",
+            preview.join("；")
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_resources(
+    ctx: &DownloadContext,
+    client: &Client,
+    root: &Path,
+    doc: &Value,
+    mirror: &str,
+    arch: &str,
+    emit_prog: impl Fn(usize, usize, String) + Sync,
+) -> AppResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    ctx.checkpoint().await?;
+    let libs_dir = safe_join_under(root, "libraries")?;
+    let mut classpath_entries: Vec<PathBuf> = Vec::new();
+    let mut seen_cp: HashSet<String> = HashSet::new();
+    let mut missing_downloads = Vec::new();
+    let mut native_jars_to_extract = Vec::new();
+    let mut seen_natives = HashSet::new();
+    let os = current_os_name();
+    for lib in doc["libraries"].as_array().into_iter().flatten() {
+        if !rules_for_arch(lib["rules"].as_array().map(Vec::as_slice), false, arch) {
+            continue;
+        }
+        let name = lib["name"].as_str().unwrap_or("");
+        let artifact = &lib["downloads"]["artifact"];
+        if let Some(cls) = name.split(':').nth(3).filter(|s| s.starts_with("natives-")) {
+            let required = if cls.ends_with("-arm64") || cls.ends_with("-aarch64") {
+                Some("arm64")
+            } else if cls.ends_with("-x86") {
+                Some("x86")
+            } else if matches!(cls, "natives-windows" | "natives-macos" | "natives-linux")
+                && name.starts_with("org.lwjgl:")
+            {
+                Some("x64")
+            } else {
+                None
+            };
+            if required.is_some_and(|a| a != arch) {
+                continue;
+            }
+        }
+        if lib.get("natives").is_none() || !artifact.is_null() {
+            let coord = maven_name_to_rel_path(name);
+            let rel = artifact["path"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| coord.as_ref().map(|m| m.0.clone()))
+                .ok_or_else(|| AppError::InvalidInput(format!("无效的依赖坐标：{name}")))?;
+            let path = safe_join_under(&libs_dir, &rel)?;
+            let key = coord.map(|m| m.1).unwrap_or_else(|| rel.clone());
+            if seen_cp.insert(key) {
+                if !verified_cached(&path, artifact)? {
+                    missing_downloads.push((
+                        path.clone(),
+                        candidate_library_urls(lib, &rel, mirror),
+                        artifact.clone(),
+                    ));
+                }
+                if name.contains(&format!("natives-{os}"))
+                    || (os == "osx" && name.contains("natives-macos"))
+                {
+                    native_jars_to_extract.push(path.clone());
+                }
+                classpath_entries.push(path);
+            }
+        }
+        if let Some(raw) = lib["natives"][os].as_str() {
+            let cls = raw.replace("${arch}", arch_bits(arch));
+            let meta = &lib["downloads"]["classifiers"][&cls];
+            let coord = maven_name_to_rel_path(&format!("{name}:{cls}"));
+            let rel = meta["path"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| coord.as_ref().map(|m| m.0.clone()))
+                .ok_or_else(|| AppError::InvalidInput(format!("无效的原生库：{name} {cls}")))?;
+            let dest = safe_join_under(&libs_dir, &rel)?;
+            if seen_natives.insert(coord.map(|m| m.1).unwrap_or_else(|| rel.clone())) {
+                if !verified_cached(&dest, meta)? {
+                    let urls = if let Some(url) = meta["url"].as_str().filter(|s| !s.is_empty()) {
+                        urls_for(url, mirror)
+                    } else {
+                        let mut classifier = lib.clone();
+                        if let Some(obj) = classifier.as_object_mut() {
+                            obj.remove("downloads");
+                        }
+                        candidate_library_urls(&classifier, &rel, mirror)
+                    };
+                    missing_downloads.push((dest.clone(), urls, meta.clone()));
+                }
+                native_jars_to_extract.push(dest);
+            }
+        }
+    }
+
+    download_resources(ctx, client, missing_downloads, "运行库", &emit_prog).await?;
+    ctx.checkpoint().await?;
+    if let Some(index) = doc.get("assetIndex") {
+        let id = index["id"].as_str().unwrap_or("legacy");
+        validate_version_id(id)?;
+        let path = safe_join_under(root, &format!("assets/indexes/{id}.json"))?;
+        ensure_download(ctx, client, mirror, &path, index).await?;
+        let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let objects = data["objects"]
+            .as_object()
+            .ok_or_else(|| AppError::Other("资源索引无效".into()))?;
+        let mut unique_objects: Vec<(&str, &Value)> = Vec::with_capacity(objects.len());
+        let mut hashes = HashSet::with_capacity(objects.len());
+        let base = safe_join_under(root, "assets/objects")?;
+        for obj in objects.values() {
+            let hash = obj["hash"]
+                .as_str()
+                .filter(|s| installer::valid_hash(s))
+                .ok_or_else(|| AppError::InvalidInput("资源索引包含非法 SHA-1".into()))?;
+            if hashes.insert(hash) {
+                unique_objects.push((hash, obj));
+            }
+        }
+        let pending: Vec<(PathBuf, Vec<String>, Value)> = unique_objects
+            .into_par_iter()
+            .filter_map(|(hash, obj)| {
+                let prefix = &hash[..2];
+                let rel = format!("{prefix}/{hash}");
+                let dest = match safe_join_under(&base, &rel) {
+                    Ok(d) => d,
+                    Err(e) => return Some(Err(e)),
+                };
+                match verified_cached(&dest, obj) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        let urls = installer::ordered_urls(
+                            format!("https://resources.download.minecraft.net/{rel}"),
+                            format!("{BMCLAPI_BASE}/assets/{rel}"),
+                            mirror,
+                        );
+                        Some(Ok((dest, urls, obj.clone())))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        download_resources(ctx, client, pending, "游戏资源文件", &emit_prog).await?;
+    }
+
+    ctx.checkpoint().await?;
+    Ok((classpath_entries, native_jars_to_extract))
+}
+
+pub(crate) async fn launch_game(
     app: AppHandle,
     db: &Database,
     storage: &crate::core::storage::CasStorage,
     registry: Arc<RunningGameRegistry>,
     req: LaunchGameRequest,
+    ctx: &DownloadContext,
+    task: &Arc<TaskHandle>,
 ) -> AppResult<RunningGameInfo> {
     if req.root_path.trim().is_empty() {
         return Err(AppError::InvalidInput("游戏根目录不能为空".into()));
@@ -2172,10 +2387,7 @@ pub async fn launch_game(
     }
 
     let emit_prog = |current: usize, total: usize, label: String| {
-        let _ = app.emit(
-            "task-progress",
-            ProgressEvent::new("launch-game", current, total, label),
-        );
+        task.set_progress(current, total, label, None, None, None);
     };
 
     emit_prog(1, 5, format!("正在准备启动 {ver_id}..."));
@@ -2196,14 +2408,23 @@ pub async fn launch_game(
     let mirror = db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    let client = build_client()?;
+    ctx.checkpoint().await?;
+    let client = ctx
+        .scheduler
+        .build_client(crate::core::app_config::HTTP_USER_AGENT_LAUNCHER)?;
 
-    let docs = resolve_versions(&client, &root, &ver_id, child_doc, &mirror).await?;
+    let docs = resolve_versions(ctx, &client, &root, &ver_id, child_doc, &mirror).await?;
+    ctx.checkpoint().await?;
 
     // 3. Pick best compatible Java, resolve active account & launch profile settings
     let saved_profile = load_launch_profile(db);
     let _ = db.ensure_default_offline_account();
-    let resolved_account = if let Some(aid) = req.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let resolved_account = if let Some(aid) = req
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(
             db.get_account_record(aid)?
                 .ok_or_else(|| AppError::NotFound(format!("所选账号不存在: {aid}")))?,
@@ -2215,14 +2436,18 @@ pub async fn launch_game(
     let (auth_ctx, active_account_id) = match resolved_account {
         Some(acc) if acc.account_type == "yggdrasil" => {
             emit_prog(1, 5, "正在检查 authlib-injector…".into());
-            let installed = ensure_injector(db, storage).await?;
+            let installed = ensure_injector(ctx, db, storage).await?;
             emit_prog(1, 5, "正在验证外置登录凭证…".into());
             let updated = ensure_yggdrasil_session(db, storage, &acc.id).await?;
             let auth = LaunchAuthContext::yggdrasil(&updated, Path::new(&installed.jar_path))?;
             (auth, Some(updated.id))
         }
         Some(acc) if acc.account_type == "microsoft" => {
-            emit_prog(1, 5, format!("正在验证/刷新微软正版凭证 ({})...", acc.username));
+            emit_prog(
+                1,
+                5,
+                format!("正在验证/刷新微软正版凭证 ({})...", acc.username),
+            );
             let (_updated_rec, session) =
                 ms_auth::ensure_valid_mc_session(db, storage, &acc.id, false).await?;
             let client_id = ms_auth::resolve_client_id(db).unwrap_or_else(|_| "0".to_string());
@@ -2263,6 +2488,7 @@ pub async fn launch_game(
             (LaunchAuthContext::offline(effective_name, uuid), None)
         }
     };
+    ctx.checkpoint().await?;
     let player_name = auth_ctx.player_name.clone();
     let max_memory_mb = req
         .max_memory_mb
@@ -2317,9 +2543,9 @@ pub async fn launch_game(
             100,
             format!("首次初始化 {lk} {lv} (适配 MC {effective_mc}) 补丁库..."),
         );
-        let app_patch = app.clone();
+        let app_patch = task.clone();
         run_forge_installer_headless(
-            &client,
+            ctx,
             &java_exe,
             &root,
             &lk,
@@ -2328,11 +2554,9 @@ pub async fn launch_game(
             &mirror,
             Some(&ver_id),
             None,
-            None,
             move |pct, label, detail| {
                 let mapped = 20 + (pct.saturating_mul(35) / 100).min(35);
-                let _ = app_patch.emit(
-                    "task-progress",
+                app_patch.emit_progress_event(
                     ProgressEvent::new("launch-game", mapped, 100, label).with_detail(detail),
                 );
             },
@@ -2346,218 +2570,24 @@ pub async fn launch_game(
     // Use the most specific explicit jar, falling back to the parent on inherited versions.
     let jar_id = doc["jar"].as_str().unwrap_or(&ver_id);
     let client_jar = safe_join_under(&version_dir(&root, jar_id)?, &format!("{jar_id}.jar"))?;
-    ensure_download(&client, &mirror, &client_jar, &doc["downloads"]["client"]).await?;
+    ensure_download(
+        ctx,
+        &client,
+        &mirror,
+        &client_jar,
+        &doc["downloads"]["client"],
+    )
+    .await?;
 
-    let libs_dir = safe_join_under(&root, "libraries")?;
+    let (mut classpath_entries, native_jars_to_extract) =
+        prepare_resources(ctx, &client, &root, &doc, &mirror, arch, emit_prog).await?;
     let native_base = safe_join_under(&ver_dir, &format!("natives/{arch}"))?;
     fs::create_dir_all(&native_base)?;
     let native_stage = StagingDir::create(&native_base)?;
     let natives_dir = native_stage.0.clone();
-    let mut classpath_entries: Vec<PathBuf> = Vec::new();
-    let mut seen_cp: HashSet<String> = HashSet::new();
-    let mut missing_downloads = Vec::new();
-    let mut native_jars_to_extract = Vec::new();
-    let mut seen_natives = HashSet::new();
-    let os = current_os_name();
-    for lib in doc["libraries"].as_array().into_iter().flatten() {
-        let name = lib["name"].as_str().unwrap_or("");
-        let artifact = &lib["downloads"]["artifact"];
-        if let Some(cls) = name.split(':').nth(3).filter(|s| s.starts_with("natives-")) {
-            let required = if cls.ends_with("-arm64") || cls.ends_with("-aarch64") {
-                Some("arm64")
-            } else if cls.ends_with("-x86") {
-                Some("x86")
-            } else if matches!(cls, "natives-windows" | "natives-macos" | "natives-linux")
-                && name.starts_with("org.lwjgl:")
-            {
-                Some("x64")
-            } else {
-                None
-            };
-            if required.is_some_and(|a| a != arch) {
-                continue;
-            }
-        }
-        if lib.get("natives").is_none() || !artifact.is_null() {
-            let coord = maven_name_to_rel_path(name);
-            let rel = artifact["path"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| coord.as_ref().map(|m| m.0.clone()))
-                .ok_or_else(|| AppError::InvalidInput(format!("无效的依赖坐标：{name}")))?;
-            let path = safe_join_under(&libs_dir, &rel)?;
-            let key = coord.map(|m| m.1).unwrap_or_else(|| rel.clone());
-            if seen_cp.insert(key) {
-                if !verified_cached(&path, artifact)? {
-                    missing_downloads.push((
-                        path.clone(),
-                        candidate_library_urls(lib, &rel, &mirror),
-                        artifact.clone(),
-                    ));
-                }
-                if name.contains(&format!("natives-{os}"))
-                    || (os == "osx" && name.contains("natives-macos"))
-                {
-                    native_jars_to_extract.push(path.clone());
-                }
-                classpath_entries.push(path);
-            }
-        }
-        if let Some(raw) = lib["natives"][os].as_str() {
-            let cls = raw.replace("${arch}", arch_bits(arch));
-            let meta = &lib["downloads"]["classifiers"][&cls];
-            let coord = maven_name_to_rel_path(&format!("{name}:{cls}"));
-            let rel = meta["path"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| coord.as_ref().map(|m| m.0.clone()))
-                .ok_or_else(|| AppError::InvalidInput(format!("无效的原生库：{name} {cls}")))?;
-            let dest = safe_join_under(&libs_dir, &rel)?;
-            if seen_natives.insert(coord.map(|m| m.1).unwrap_or_else(|| rel.clone())) {
-                if !verified_cached(&dest, meta)? {
-                    let urls = if let Some(url) = meta["url"].as_str().filter(|s| !s.is_empty()) {
-                        urls_for(url, &mirror)
-                    } else {
-                        let mut classifier = lib.clone();
-                        if let Some(obj) = classifier.as_object_mut() {
-                            obj.remove("downloads");
-                        }
-                        candidate_library_urls(&classifier, &rel, &mirror)
-                    };
-                    missing_downloads.push((dest.clone(), urls, meta.clone()));
-                }
-                native_jars_to_extract.push(dest);
-            }
-        }
-    }
-
-    if !missing_downloads.is_empty() {
-        let total = missing_downloads.len();
-        let done = Arc::new(AtomicUsize::new(0));
-        emit_prog(0, total, format!("正在补全运行库 (0 / {total})..."));
-        let client_ref = &client;
-        let app_ref = &app;
-        let results: Vec<AppResult<()>> =
-            stream::iter(missing_downloads.into_iter().map(|(dest, urls, meta)| {
-                let done_c = done.clone();
-                async move {
-                    let r = download(client_ref, &urls, &dest, &meta, "", "", &|_| {}).await;
-                    let cur = done_c.fetch_add(1, Ordering::Relaxed) + 1;
-                    if cur == total || cur % 3 == 0 {
-                        let _ = app_ref.emit(
-                            "task-progress",
-                            ProgressEvent::new(
-                                "launch-game",
-                                cur,
-                                total,
-                                format!("正在补全运行库 ({cur} / {total})..."),
-                            ),
-                        );
-                    }
-                    r
-                }
-            }))
-            .buffer_unordered(8)
-            .collect()
-            .await;
-
-        let failed_libs: Vec<String> = results
-            .into_iter()
-            .filter_map(|r| r.err().map(|e| e.to_string()))
-            .collect();
-        if !failed_libs.is_empty() {
-            // Only abort if critical libraries failed AND aren't present on disk
-            let preview = failed_libs
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("；");
-            return Err(AppError::Other(format!(
-                "有 {} 个运行库补全失败：{preview}",
-                failed_libs.len()
-            )));
-        }
-    }
-
     for njar in native_jars_to_extract {
+        ctx.checkpoint().await?;
         extract_natives_jar(&njar, &natives_dir)?;
-    }
-
-    if let Some(index) = doc.get("assetIndex") {
-        let id = index["id"].as_str().unwrap_or("legacy");
-        validate_version_id(id)?;
-        let path = safe_join_under(&root, &format!("assets/indexes/{id}.json"))?;
-        ensure_download(&client, &mirror, &path, index).await?;
-        let data: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let objects = data["objects"]
-            .as_object()
-            .ok_or_else(|| AppError::Other("资源索引无效".into()))?;
-        let mut unique_objects: Vec<(&str, &Value)> = Vec::with_capacity(objects.len());
-        let mut hashes = HashSet::with_capacity(objects.len());
-        let base = safe_join_under(&root, "assets/objects")?;
-        for obj in objects.values() {
-            let hash = obj["hash"]
-                .as_str()
-                .filter(|s| installer::valid_hash(s))
-                .ok_or_else(|| AppError::InvalidInput("资源索引包含非法 SHA-1".into()))?;
-            if hashes.insert(hash) {
-                unique_objects.push((hash, obj));
-            }
-        }
-        let mirror_ref = &mirror;
-        let pending: Vec<(PathBuf, Vec<String>, Value)> = unique_objects
-            .into_par_iter()
-            .filter_map(|(hash, obj)| {
-                let prefix = &hash[..2];
-                let rel = format!("{prefix}/{hash}");
-                let dest = match safe_join_under(&base, &rel) {
-                    Ok(d) => d,
-                    Err(e) => return Some(Err(e)),
-                };
-                match verified_cached(&dest, obj) {
-                    Ok(true) => None,
-                    Ok(false) => {
-                        let urls = installer::ordered_urls(
-                            format!("https://resources.download.minecraft.net/{rel}"),
-                            format!("{BMCLAPI_BASE}/assets/{rel}"),
-                            mirror_ref,
-                        );
-                        Some(Ok((dest, urls, obj.clone())))
-                    }
-                    Err(e) => Some(Err(e)),
-                }
-            })
-            .collect::<AppResult<Vec<_>>>()?;
-        let total = pending.len();
-        let client_ref = &client;
-        let mut work = stream::iter(pending.into_iter().map(|(path, urls, meta)| async move {
-            download(client_ref, &urls, &path, &meta, "", "", &|_| {}).await
-        }))
-        .buffer_unordered(16);
-        let mut done = 0;
-        let mut failed = vec![];
-        let mut last = Instant::now();
-        while let Some(result) = work.next().await {
-            if let Err(e) = result {
-                failed.push(e.to_string());
-            }
-            done += 1;
-            if done == total || last.elapsed() >= Duration::from_millis(250) {
-                emit_prog(
-                    done,
-                    total,
-                    format!("正在补全游戏资源文件 ({done} / {total})"),
-                );
-                last = Instant::now();
-            }
-        }
-        if let Some(first) = failed.first() {
-            return Err(AppError::Other(format!(
-                "{} 个游戏资源下载失败，首个错误：{first}",
-                failed.len()
-            )));
-        }
     }
 
     // 8. Assemble Classpath + Arguments
@@ -2609,11 +2639,7 @@ pub async fn launch_game(
         .stderr(Stdio::piped());
     // Always clean up stale launch argfiles from previous abnormal exits on every launch.
     let args_dir = std::env::temp_dir().join("craftshelf-launch");
-    let active_ids: HashSet<String> = registry
-        .list()
-        .into_iter()
-        .map(|g| g.instance_id)
-        .collect();
+    let active_ids: HashSet<String> = registry.list().into_iter().map(|g| g.instance_id).collect();
     cleanup_stale_launch_argfiles(&args_dir, &active_ids, STALE_ARGFILE_MAX_AGE);
 
     let mut classpath_jar_file: Option<TempFile> = None;
@@ -2633,10 +2659,8 @@ pub async fn launch_game(
             {
                 fs::create_dir_all(&args_dir)?;
             }
-            let argfile_path = safe_join_under(
-                &args_dir,
-                &format!(".craftshelf-{instance_id}.args"),
-            )?;
+            let argfile_path =
+                safe_join_under(&args_dir, &format!(".craftshelf-{instance_id}.args"))?;
             let content = args
                 .iter()
                 .map(|s| quote_java_argfile_token(s))
@@ -2669,6 +2693,7 @@ pub async fn launch_game(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    ctx.begin_commit().await?;
     // Apply the preset only after all launch inputs and downloads are ready.
     let mods_dir = safe_join_under(&game_dir, "mods")?;
     fs::create_dir_all(&mods_dir)?;
@@ -2969,8 +2994,12 @@ mod launcher_regressions {
 
         let mut tracker = ForgeInstallerProgressTracker::new("neoforge", "21.1.137", libs, procs);
         assert!(tracker.on_line("   ").is_none());
-        assert!(tracker.on_line("==========================================").is_none());
-        assert!(tracker.on_line("File exists: Checksum validated.").is_none());
+        assert!(tracker
+            .on_line("==========================================")
+            .is_none());
+        assert!(tracker
+            .on_line("File exists: Checksum validated.")
+            .is_none());
 
         let mut last_pct = 0usize;
         let sample_lines = [
@@ -3115,7 +3144,8 @@ mod launcher_regressions {
         active.insert("active-1".to_string());
 
         // With large max_age, fresh stale file is preserved to avoid racing concurrent spawns
-        let removed_none = cleanup_stale_launch_argfiles(dir.path(), &active, Duration::from_secs(3600));
+        let removed_none =
+            cleanup_stale_launch_argfiles(dir.path(), &active, Duration::from_secs(3600));
         assert_eq!(removed_none, 0);
         assert!(stale_path.is_file());
 
@@ -3127,7 +3157,9 @@ mod launcher_regressions {
         assert!(other_path.is_file());
 
         // Safe no-op on non-existent directory/file and directories
-        assert!(!remove_regular_file(&dir.path().join("does-not-exist.args")));
+        assert!(!remove_regular_file(
+            &dir.path().join("does-not-exist.args")
+        ));
         assert!(!remove_regular_file(dir.path()));
         assert_eq!(
             cleanup_stale_launch_argfiles(&dir.path().join("missing-dir"), &active, Duration::ZERO),
@@ -3148,7 +3180,10 @@ mod launcher_regressions {
             let link = dir.path().join(".craftshelf-symlink.args");
             fs::write(&target, b"keep-target")?;
             std::os::unix::fs::symlink(&target, &link)?;
-            assert_eq!(cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO), 0);
+            assert_eq!(
+                cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO),
+                0
+            );
             assert!(target.is_file());
             assert_eq!(fs::read(&target)?, b"keep-target");
             assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
@@ -3160,7 +3195,10 @@ mod launcher_regressions {
             let link = dir.path().join(".craftshelf-symlink.args");
             fs::write(&target, b"keep-target")?;
             if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
-                assert_eq!(cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO), 0);
+                assert_eq!(
+                    cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO),
+                    0
+                );
                 assert!(target.is_file());
                 assert_eq!(fs::read(&target)?, b"keep-target");
                 assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
@@ -3247,9 +3285,15 @@ mod launcher_regressions {
             out.status.success(),
             "java @argfile failed while LaunchArgFile held handle open: stderr={stderr}"
         );
-        assert!(argfile_path.exists(), "argfile should persist until guard drops");
+        assert!(
+            argfile_path.exists(),
+            "argfile should persist until guard drops"
+        );
         drop(guard);
-        assert!(!argfile_path.exists(), "argfile must be removed when guard drops");
+        assert!(
+            !argfile_path.exists(),
+            "argfile must be removed when guard drops"
+        );
         Ok(())
     }
 }

@@ -489,17 +489,18 @@ mod registry {
                 .as_deref()
                 .and_then(|cmd| classify(cmd, exe).1)
                 .or_else(|| {
-                    self.progid.as_deref().map(|pid| {
-                        detect_launcher_label(pid)
-                            .unwrap_or(pid)
-                            .to_string()
-                    })
+                    self.progid
+                        .as_deref()
+                        .map(|pid| detect_launcher_label(pid).unwrap_or(pid).to_string())
                 })
         }
     }
 
     fn is_craftshelf_command(cmd: &str, exe: &str) -> bool {
-        matches!(classify(cmd, exe).0, "registered_current" | "registered_stale")
+        matches!(
+            classify(cmd, exe).0,
+            "registered_current" | "registered_stale"
+        )
     }
 
     fn should_restore_progid(
@@ -552,7 +553,10 @@ mod registry {
         true
     }
 
-    fn inspect_mrpack(root: &RegKey, exe: &str) -> AppResult<(MrpackBackup, &'static str, Option<String>)> {
+    fn inspect_mrpack(
+        root: &RegKey,
+        exe: &str,
+    ) -> AppResult<(MrpackBackup, &'static str, Option<String>)> {
         let Some(ext_key) = optional(root.open_subkey(MRPACK_EXT_KEY))? else {
             return Ok((MrpackBackup::default(), "unregistered", None));
         };
@@ -573,7 +577,11 @@ mod registry {
                 } else {
                     cls
                 };
-                (pid_cmd, effective_state, owner.or_else(|| Some("CraftShelf".into())))
+                (
+                    pid_cmd,
+                    effective_state,
+                    owner.or_else(|| Some("CraftShelf".into())),
+                )
             } else if let Some(cmd) = pid_cmd.as_deref().filter(|s| !s.trim().is_empty()) {
                 let (_, owner) = classify(cmd, exe);
                 (pid_cmd, "owned_by_other", owner)
@@ -626,13 +634,9 @@ mod registry {
             Action::Unregister => {
                 if matches!(state, "registered_current" | "registered_stale") {
                     let backup = MrpackBackup::load(db)?;
-                    let restore_pid = backup
-                        .progid
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|pid| {
-                            is_safe_restore_progid(&root, pid, backup.command.as_deref(), &exe)
-                        });
+                    let restore_pid = backup.progid.as_deref().map(str::trim).filter(|pid| {
+                        is_safe_restore_progid(&root, pid, backup.command.as_deref(), &exe)
+                    });
                     if let Some(prev_pid) = restore_pid {
                         let (ext_key, _) = root.create_subkey(MRPACK_EXT_KEY)?;
                         ext_key.set_value("", &prev_pid)?;
@@ -781,12 +785,7 @@ mod registry {
             None,
             exe
         ));
-        assert!(!should_restore_progid(
-            "craftshelf.mrpack",
-            None,
-            None,
-            exe
-        ));
+        assert!(!should_restore_progid("craftshelf.mrpack", None, None, exe));
         assert!(!should_restore_progid(
             "Alias.Mrpack",
             Some(r#""C:\Apps\CraftShelf.exe" "%1""#),
@@ -942,7 +941,12 @@ MimeType={mime_line}\n",
         }
         let owner = detect_launcher_label(trimmed)
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| trimmed.strip_suffix(".desktop").unwrap_or(trimmed).to_string());
+            .unwrap_or_else(|| {
+                trimmed
+                    .strip_suffix(".desktop")
+                    .unwrap_or(trimmed)
+                    .to_string()
+            });
         ("owned_by_other", Some(owner))
     }
 
@@ -983,7 +987,10 @@ MimeType={mime_line}\n",
         }
     }
 
-    pub(super) fn resolve_linux_executable(appimage_env: Option<&str>, current_exe: &Path) -> String {
+    pub(super) fn resolve_linux_executable(
+        appimage_env: Option<&str>,
+        current_exe: &Path,
+    ) -> String {
         if let Some(candidate) = appimage_env.map(str::trim).filter(|s| !s.is_empty()) {
             if !candidate.contains(['\n', '\r', '\0']) {
                 let path = Path::new(candidate);
@@ -1091,7 +1098,9 @@ MimeType={mime_line}\n",
                     mime_types.push(mime.to_string());
                 }
                 fs::write(&desktop_path, render_desktop_entry(&exe, &mime_types))?;
-                let _ = Command::new("update-desktop-database").arg(&apps_dir).output();
+                let _ = Command::new("update-desktop-database")
+                    .arg(&apps_dir)
+                    .output();
                 set_default_desktop(DESKTOP_ID, mime)?;
             }
             Action::Unregister => {
@@ -1109,7 +1118,9 @@ MimeType={mime_line}\n",
                         let _ = Command::new("update-mime-database").arg(mime_root).output();
                     }
                 }
-                let _ = Command::new("update-desktop-database").arg(&apps_dir).output();
+                let _ = Command::new("update-desktop-database")
+                    .arg(&apps_dir)
+                    .output();
                 if matches!(state, "registered_current" | "registered_stale") {
                     if let Some(prev) = db.get_setting(&backup_key)? {
                         let prev = prev.trim();
@@ -1231,10 +1242,7 @@ mod tests {
         let from_url = extract_modpack_file_from_args([encoded_url])
             .expect("should resolve percent-encoded local file:// .mrpack URL");
         assert!(is_mrpack_extension(&from_url));
-        let localhost_url = format!(
-            "file://localhost{}",
-            url_path.replace(' ', "%20")
-        );
+        let localhost_url = format!("file://localhost{}", url_path.replace(' ', "%20"));
         assert!(extract_modpack_file_from_args([localhost_url]).is_some());
         assert!(decode_local_file_url("file://remote.example/share/pack.mrpack").is_none());
         assert!(decode_local_file_url("file:///tmp/%00bad.mrpack").is_none());
@@ -1262,19 +1270,30 @@ mod tests {
         }
 
         // Case-insensitive ASCII prefix helper safely rejects mid-char boundaries.
-        assert_eq!(strip_ascii_prefix_ignore_case("FILE:///tmp/a", "file://"), Some("/tmp/a"));
-        assert_eq!(strip_ascii_prefix_ignore_case("/tmp/中.mrpack", "file://"), None);
+        assert_eq!(
+            strip_ascii_prefix_ignore_case("FILE:///tmp/a", "file://"),
+            Some("/tmp/a")
+        );
+        assert_eq!(
+            strip_ascii_prefix_ignore_case("/tmp/中.mrpack", "file://"),
+            None
+        );
         assert_eq!(
             strip_ascii_prefix_ignore_case("LocalHost/tmp/中.mrpack", "localhost"),
             Some("/tmp/中.mrpack")
         );
-        assert_eq!(strip_ascii_prefix_ignore_case("中文路径.mrpack", "localhost"), None);
+        assert_eq!(
+            strip_ascii_prefix_ignore_case("中文路径.mrpack", "localhost"),
+            None
+        );
 
         // Actual Chinese-named .mrpack resolves both via raw path and percent-encoded file:// URL.
         let tmp = tempfile::tempdir().unwrap();
         let cjk_pack = tmp.path().join("中文整合包.mrpack");
         std::fs::write(&cjk_pack, b"dummy").unwrap();
-        assert!(extract_modpack_file_from_args([cjk_pack.to_string_lossy().into_owned()]).is_some());
+        assert!(
+            extract_modpack_file_from_args([cjk_pack.to_string_lossy().into_owned()]).is_some()
+        );
         let raw_cjk = display_path(&cjk_pack).replace('\\', "/");
         let url_path = if raw_cjk.starts_with('/') {
             raw_cjk
@@ -1307,8 +1326,13 @@ mod tests {
     fn linux_query_failure_errors_and_appimage_env_is_validated() {
         assert!(linux_xdg::parse_xdg_query_default_output(false, Some(4), b"", b"boom").is_err());
         assert_eq!(
-            linux_xdg::parse_xdg_query_default_output(true, Some(0), b"modrinth-app.desktop\n", b"")
-                .unwrap(),
+            linux_xdg::parse_xdg_query_default_output(
+                true,
+                Some(0),
+                b"modrinth-app.desktop\n",
+                b""
+            )
+            .unwrap(),
             "modrinth-app.desktop"
         );
         assert_eq!(
@@ -1350,7 +1374,10 @@ mod tests {
             display_path(&mount_exe)
         );
         assert_eq!(
-            linux_xdg::resolve_linux_executable(Some("/nonexistent/CraftShelf.AppImage"), &mount_exe),
+            linux_xdg::resolve_linux_executable(
+                Some("/nonexistent/CraftShelf.AppImage"),
+                &mount_exe
+            ),
             display_path(&mount_exe)
         );
         assert_eq!(
@@ -1393,7 +1420,10 @@ mod tests {
                 "application/x-modrinth-modpack+zip".into(),
             ],
         );
-        assert_eq!(linux_xdg::parse_desktop_exec(&rendered).as_deref(), Some(exe));
+        assert_eq!(
+            linux_xdg::parse_desktop_exec(&rendered).as_deref(),
+            Some(exe)
+        );
         assert_eq!(
             linux_xdg::parse_desktop_mime_types(&rendered),
             vec![

@@ -24,14 +24,34 @@ pub async fn launch_game(
     req: LaunchGameRequest,
 ) -> AppResult<RunningGameInfo> {
     crate::core::version_scanner::validate_version_id(&req.version_id)?;
-    game_launcher::launch_game(
+    let key = format!(
+        "launch-game:{}:{}",
+        crate::core::storage::normalize_path_for_compare(std::path::Path::new(
+            req.root_path.trim()
+        ))
+        .display(),
+        req.version_id.trim().to_lowercase()
+    );
+    let task = super::versions::start_task(
+        &state.task_manager,
+        Some(app.clone()),
+        "launch-game",
+        format!("准备启动 {}", req.version_id),
+        &key,
+    )?;
+    let ctx =
+        crate::core::version_installer::DownloadContext::managed(&state.download_scheduler, &task);
+    let result = game_launcher::launch_game(
         app,
         &state.db,
         &state.storage,
         state.running_games.clone(),
         req,
+        &ctx,
+        &task,
     )
-    .await
+    .await;
+    super::versions::finish_task(&task, result, "游戏已启动")
 }
 
 #[tauri::command]

@@ -1,6 +1,8 @@
 use crate::core::app_config;
+use crate::core::download_scheduler::{DownloadPolicy, DownloadRequest, ExpectedHash};
+use crate::core::version_installer::{with_download_proxy, DownloadContext};
 use crate::core::yggdrasil_auth::{
-    apply_system_proxy, is_any_loopback_host, normalize_api_url, read_response_bytes_limited,
+    is_any_loopback_host, normalize_api_url, read_response_bytes_limited,
 };
 use crate::error::{AppError, AppResult};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -196,7 +198,9 @@ pub fn validate_artifact_url(raw: &str) -> AppResult<Url> {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
-        return Err(AppError::InvalidInput("authlib-injector 下载地址无效".into()));
+        return Err(AppError::InvalidInput(
+            "authlib-injector 下载地址无效".into(),
+        ));
     }
     let parsed = Url::parse(trimmed)
         .map_err(|e| AppError::InvalidInput(format!("authlib-injector 下载 URL 格式无效: {e}")))?;
@@ -231,7 +235,9 @@ pub fn parse_latest_metadata(raw_json: &str, source: &str) -> AppResult<AuthlibA
         .map_err(|e| AppError::Other(format!("解析 authlib-injector 元数据失败: {e}")))?;
     meta.version = meta.version.trim().to_string();
     if meta.version.is_empty() {
-        return Err(AppError::Other("authlib-injector 元数据缺少 version".into()));
+        return Err(AppError::Other(
+            "authlib-injector 元数据缺少 version".into(),
+        ));
     }
     if meta.build_number == 0 {
         return Err(AppError::Other(
@@ -301,10 +307,7 @@ pub fn verify_and_write_jar_atomic(
 }
 
 /// Atomically write the companion metadata JSON next to `authlib-injector.jar`.
-pub fn write_local_metadata_atomic(
-    meta_path: &Path,
-    meta: &InstalledAuthlibMeta,
-) -> AppResult<()> {
+pub fn write_local_metadata_atomic(meta_path: &Path, meta: &InstalledAuthlibMeta) -> AppResult<()> {
     let json = serde_json::to_vec_pretty(meta)?;
     write_bytes_atomic(meta_path, &json)
 }
@@ -373,11 +376,13 @@ pub fn verify_installed_jar(data_dir: &Path) -> AppResult<Option<InstalledAuthli
     Ok(Some(meta))
 }
 
-fn build_download_client() -> AppResult<Client> {
+fn build_download_client(policy: &DownloadPolicy) -> AppResult<Client> {
     let builder = Client::builder()
         .user_agent(app_config::HTTP_USER_AGENT_LAUNCHER)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(60))
+        .gzip(false)
+        .referer(false)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let url = attempt.url();
             if attempt.previous().len() >= 5 || url.scheme() != "https" {
@@ -391,14 +396,14 @@ fn build_download_client() -> AppResult<Client> {
                 _ => attempt.error("已拒绝重定向至不安全主机"),
             }
         }));
-    apply_system_proxy(builder)
+    with_download_proxy(builder, policy)?
         .build()
         .map_err(|e| AppError::Other(format!("初始化 authlib-injector 下载客户端失败: {e}")))
 }
 
 /// Fetch the latest stable `authlib-injector` artifact metadata, falling back between official and BMCLAPI.
 pub async fn fetch_latest_metadata(prefer_mirror: bool) -> AppResult<AuthlibArtifactMetadata> {
-    let client = build_download_client()?;
+    let client = build_download_client(&DownloadPolicy::default())?;
     let sources = select_metadata_sources(prefer_mirror);
     let mut last_err: Option<AppError> = None;
 
@@ -418,42 +423,50 @@ async fn fetch_metadata_from_url(
     source_id: &str,
 ) -> AppResult<AuthlibArtifactMetadata> {
     let validated = validate_artifact_url(url)?;
-    let resp = client
-        .get(validated)
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("请求 {source_id} authlib-injector 元数据失败: {e}")))?;
+    let resp = client.get(validated).send().await.map_err(|e| {
+        AppError::Other(format!("请求 {source_id} authlib-injector 元数据失败: {e}"))
+    })?;
     let status = resp.status();
     if !status.is_success() {
         return Err(AppError::Other(format!(
             "获取 {source_id} authlib-injector 元数据失败（HTTP {status}）"
         )));
     }
-    let bytes = read_response_bytes_limited(
-        resp,
-        MAX_METADATA_JSON_BYTES,
-        "authlib-injector 元数据",
-    )
-    .await?;
+    let bytes =
+        read_response_bytes_limited(resp, MAX_METADATA_JSON_BYTES, "authlib-injector 元数据")
+            .await?;
     let raw = String::from_utf8(bytes)
         .map_err(|e| AppError::Other(format!("authlib-injector 元数据编码无效: {e}")))?;
     parse_latest_metadata(&raw, source_id)
 }
 
-async fn download_jar_bytes(client: &Client, url: &str) -> AppResult<Vec<u8>> {
-    let validated = validate_artifact_url(url)?;
-    let resp = client
-        .get(validated)
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("下载 authlib-injector.jar 失败: {e}")))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(AppError::Other(format!(
-            "下载 authlib-injector.jar 失败（HTTP {status}）"
-        )));
-    }
-    read_response_bytes_limited(resp, MAX_AUTHLIB_JAR_BYTES, "authlib-injector.jar").await
+async fn download_jar_bytes(
+    ctx: &DownloadContext,
+    client: &Client,
+    dir: &Path,
+    url: &str,
+    sha256: &str,
+) -> AppResult<Vec<u8>> {
+    let url = validate_artifact_url(url)?.to_string();
+    let (_lease, tmp) = ctx.stage(dir, &url).await?;
+    let request = DownloadRequest {
+        id: format!("authlib-injector:{sha256}"),
+        url,
+        dest_path: tmp.0.clone(),
+        expected_size: None,
+        expected_hash: Some(ExpectedHash::Sha256(validate_sha256_hex(sha256)?)),
+        label: AUTHLIB_INJECTOR_JAR_NAME.into(),
+        verify_zip: true,
+        headers: vec![],
+        mirror_urls: vec![],
+    };
+    ctx.transfer(client, request, Some(MAX_AUTHLIB_JAR_BYTES as u64), None)
+        .await?;
+    let mut bytes = Vec::new();
+    File::open(&tmp.0)?
+        .take(MAX_AUTHLIB_JAR_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Ensure `<data_dir>/runtime/authlib-injector.jar` is installed and SHA-256 verified.
@@ -461,24 +474,32 @@ async fn download_jar_bytes(client: &Client, url: &str) -> AppResult<Vec<u8>> {
 /// Reuses the existing verified JAR unless `force_update` is `true` or integrity verification fails.
 /// Tries both official and BMCLAPI sources (ordered by `prefer_mirror`) with strict SHA-256 checking
 /// before atomically replacing the JAR and companion metadata file.
-pub async fn ensure_authlib_injector(
+pub(crate) async fn ensure_authlib_injector(
+    ctx: &DownloadContext,
     data_dir: &Path,
     prefer_mirror: bool,
     force_update: bool,
 ) -> AppResult<InstalledAuthlibMeta> {
+    let jar_path = authlib_jar_path(data_dir);
+    let _lock = ctx.scheduler.acquire_target_lock(&jar_path).await;
+    ctx.checkpoint().await?;
     if !force_update {
         if let Some(existing) = verify_installed_jar(data_dir)? {
             return Ok(existing);
         }
     }
 
-    let client = build_download_client()?;
+    let client = build_download_client(&ctx.scheduler.policy())?;
     let sources = select_metadata_sources(prefer_mirror);
-    let jar_path = authlib_jar_path(data_dir);
     let meta_path = authlib_meta_path(data_dir);
     let mut last_err: Option<AppError> = None;
 
     for (source_id, meta_url) in sources {
+        ctx.checkpoint().await?;
+        let permit = ctx
+            .scheduler
+            .acquire_permit_cancellable(&ctx.cancel)
+            .await?;
         let artifact = match fetch_metadata_from_url(&client, meta_url, source_id).await {
             Ok(a) => a,
             Err(err) => {
@@ -487,8 +508,18 @@ pub async fn ensure_authlib_injector(
             }
         };
 
+        drop(permit);
         for jar_url in candidate_jar_urls(&artifact) {
-            let bytes = match download_jar_bytes(&client, &jar_url).await {
+            let bytes = match download_jar_bytes(
+                ctx,
+                &client,
+                &authlib_runtime_dir(data_dir),
+                &jar_url,
+                &artifact.checksums.sha256,
+            )
+            .await
+            {
+                Err(e @ AppError::Cancelled(_)) => return Err(e),
                 Ok(b) => b,
                 Err(err) => {
                     last_err = Some(err);
@@ -496,6 +527,7 @@ pub async fn ensure_authlib_injector(
                 }
             };
 
+            ctx.checkpoint().await?;
             let verified_sha256 =
                 match verify_and_write_jar_atomic(&jar_path, &bytes, &artifact.checksums.sha256) {
                     Ok(h) => h,
@@ -525,7 +557,9 @@ pub async fn ensure_authlib_injector(
 /// Validate a Base64-encoded prefetched metadata string for `-Dauthlibinjector.yggdrasil.prefetched`.
 fn validate_prefetched_b64(raw: &str) -> AppResult<String> {
     if raw.len() > MAX_PREFETCHED_B64_LEN {
-        return Err(AppError::InvalidInput("prefetched 元数据长度超出限制".into()));
+        return Err(AppError::InvalidInput(
+            "prefetched 元数据长度超出限制".into(),
+        ));
     }
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(AppError::InvalidInput(
@@ -606,7 +640,9 @@ pub fn build_authlib_jvm_args(
     if let Some(prefetched) = prefetched_meta_b64 {
         if !prefetched.is_empty() {
             let valid_b64 = validate_prefetched_b64(prefetched)?;
-            args.push(format!("-Dauthlibinjector.yggdrasil.prefetched={valid_b64}"));
+            args.push(format!(
+                "-Dauthlibinjector.yggdrasil.prefetched={valid_b64}"
+            ));
         }
     }
 
@@ -702,7 +738,10 @@ mod tests {
             installed_at: "2026-01-01T00:00:00Z".into(),
         };
         write_local_metadata_atomic(&authlib_meta_path(dir.path()), &meta).unwrap();
-        assert_eq!(verify_installed_jar(dir.path()).unwrap(), Some(meta.clone()));
+        assert_eq!(
+            verify_installed_jar(dir.path()).unwrap(),
+            Some(meta.clone())
+        );
 
         // Mismatched SHA-256 must fail and leave existing valid JAR untouched
         let mut tampered = good_bytes.clone();
@@ -752,8 +791,11 @@ mod tests {
             build_number: 52,
             version: "1.2.5".into(),
             release_time: None,
-            download_url: "https://authlib-injector.yushi.moe/artifact/52/authlib-injector-1.2.5.jar".into(),
-            checksums: AuthlibChecksums { sha256: valid_hash.clone() },
+            download_url:
+                "https://authlib-injector.yushi.moe/artifact/52/authlib-injector-1.2.5.jar".into(),
+            checksums: AuthlibChecksums {
+                sha256: valid_hash.clone(),
+            },
             source: "bmclapi".into(),
         };
         assert_eq!(
@@ -781,12 +823,9 @@ mod tests {
         fs::write(&jar_path, sample_jar_bytes()).unwrap();
 
         let meta_b64 = BASE64_STANDARD.encode(r#"{"meta":{"serverName":"LittleSkin"}}"#);
-        let args = build_authlib_jvm_args(
-            &jar_path,
-            "littleskin.cn/api/yggdrasil",
-            Some(&meta_b64),
-        )
-        .unwrap();
+        let args =
+            build_authlib_jvm_args(&jar_path, "littleskin.cn/api/yggdrasil", Some(&meta_b64))
+                .unwrap();
         assert_eq!(args.len(), 3);
         assert_eq!(
             args[0],
@@ -796,15 +835,14 @@ mod tests {
             )
         );
         assert_eq!(args[1], "-Dauthlibinjector.side=client");
-        assert_eq!(args[2], format!("-Dauthlibinjector.yggdrasil.prefetched={meta_b64}"));
+        assert_eq!(
+            args[2],
+            format!("-Dauthlibinjector.yggdrasil.prefetched={meta_b64}")
+        );
 
         // Without prefetched metadata
-        let args_no_meta = build_authlib_jvm_args(
-            &jar_path,
-            "http://127.0.0.1:8080/api",
-            None,
-        )
-        .unwrap();
+        let args_no_meta =
+            build_authlib_jvm_args(&jar_path, "http://127.0.0.1:8080/api", None).unwrap();
         assert_eq!(args_no_meta.len(), 2);
         assert_eq!(
             args_no_meta[0],
@@ -825,23 +863,44 @@ mod tests {
 
         // Reject missing JAR file
         let missing = dir.path().join("missing.jar");
-        assert!(build_authlib_jvm_args(&missing, "https://littleskin.cn/api/yggdrasil", None).is_err());
+        assert!(
+            build_authlib_jvm_args(&missing, "https://littleskin.cn/api/yggdrasil", None).is_err()
+        );
 
         // Reject non-.jar extension
         let txt_path = dir.path().join("agent.txt");
         fs::write(&txt_path, b"not jar").unwrap();
-        assert!(build_authlib_jvm_args(&txt_path, "https://littleskin.cn/api/yggdrasil", None).is_err());
+        assert!(
+            build_authlib_jvm_args(&txt_path, "https://littleskin.cn/api/yggdrasil", None).is_err()
+        );
 
         // Reject '=' in JAR path (prevents -javaagent option injection)
         let eq_path = dir.path().join("bad=agent.jar");
         fs::write(&eq_path, sample_jar_bytes()).unwrap();
-        assert!(build_authlib_jvm_args(&eq_path, "https://littleskin.cn/api/yggdrasil", None).is_err());
+        assert!(
+            build_authlib_jvm_args(&eq_path, "https://littleskin.cn/api/yggdrasil", None).is_err()
+        );
 
         // Reject invalid base64 / non-JSON / whitespace-containing prefetched metadata
-        assert!(build_authlib_jvm_args(&jar_path, "https://littleskin.cn/api/yggdrasil", Some("!!!not-b64!!!")).is_err());
+        assert!(build_authlib_jvm_args(
+            &jar_path,
+            "https://littleskin.cn/api/yggdrasil",
+            Some("!!!not-b64!!!")
+        )
+        .is_err());
         let bad_json_b64 = BASE64_STANDARD.encode("not-json");
-        assert!(build_authlib_jvm_args(&jar_path, "https://littleskin.cn/api/yggdrasil", Some(&bad_json_b64)).is_err());
+        assert!(build_authlib_jvm_args(
+            &jar_path,
+            "https://littleskin.cn/api/yggdrasil",
+            Some(&bad_json_b64)
+        )
+        .is_err());
         let with_newline = format!("{meta_b64}\n-Xmx1G");
-        assert!(build_authlib_jvm_args(&jar_path, "https://littleskin.cn/api/yggdrasil", Some(&with_newline)).is_err());
+        assert!(build_authlib_jvm_args(
+            &jar_path,
+            "https://littleskin.cn/api/yggdrasil",
+            Some(&with_newline)
+        )
+        .is_err());
     }
 }

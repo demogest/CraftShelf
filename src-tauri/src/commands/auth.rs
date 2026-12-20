@@ -1,4 +1,6 @@
 use crate::core::storage::CasStorage;
+use crate::core::task_manager::{TaskHandle, TaskStatus};
+use crate::core::version_installer::DownloadContext;
 use crate::core::yggdrasil_auth::{self, YggdrasilProfile, YggdrasilServerMetadata};
 use crate::core::{auth_crypto, authlib_injector, game_launcher, ms_auth};
 use crate::db::Database;
@@ -7,24 +9,52 @@ use crate::models::{
     AccountRecord, AccountSummary, DeviceCodeStartInfo, MsAuthConfigStatus, StoredAccount,
 };
 use crate::AppState;
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, State};
+use std::sync::Arc;
+use std::task::Poll;
+use tauri::{AppHandle, Listener, State};
 
-struct CancelSlotGuard {
-    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    flag: Arc<AtomicBool>,
+const MS_LOGIN: &str = "ms-login";
+
+struct LoginListener<'a>(&'a AppHandle, tauri::EventId);
+impl Drop for LoginListener<'_> {
+    fn drop(&mut self) {
+        self.0.unlisten(self.1);
+    }
 }
 
-impl Drop for CancelSlotGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            if guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
-            {
-                *guard = None;
+// ms_auth emits "profile" immediately before the final profile request and
+// persists the account within that same future. Gate its next poll before
+// profile completion, and stop polling token exchanges while paused.
+async fn drive_login<T>(
+    task: &TaskHandle,
+    profile: &AtomicBool,
+    login: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    let mut login = std::pin::pin!(login);
+    let mut committing = false;
+    loop {
+        task.wait_if_paused().await?;
+        if !committing && profile.load(Ordering::Acquire) {
+            match task.try_set_status(TaskStatus::Committing, None) {
+                Err(AppError::InvalidInput(_)) if task.is_paused() => continue,
+                result => result?,
             }
+            committing = true;
+        }
+        let result = poll_fn(|cx| {
+            if task.is_cancelled()
+                || task.is_paused()
+                || (!committing && profile.load(Ordering::Acquire))
+            {
+                return Poll::Ready(None);
+            }
+            login.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        if let Some(result) = result {
+            return result;
         }
     }
 }
@@ -170,44 +200,54 @@ pub async fn poll_microsoft_login(
     interval: u64,
     expires_in: u64,
 ) -> AppResult<AccountSummary> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut slot = state
-            .ms_login_cancel
-            .lock()
-            .map_err(|_| AppError::Other("微软登录状态锁异常".into()))?;
-        if let Some(prev) = slot.replace(cancel_flag.clone()) {
-            prev.store(true, Ordering::Relaxed);
-        }
-    }
-    let _guard = CancelSlotGuard {
-        slot: state.ms_login_cancel.clone(),
-        flag: cancel_flag.clone(),
-    };
-
-    ms_auth::poll_and_complete_login(
+    let task = super::versions::start_task(
+        &state.task_manager,
+        Some(app.clone()),
+        MS_LOGIN,
+        "微软正版登录".into(),
+        MS_LOGIN,
+    )?;
+    let profile = Arc::new(AtomicBool::new(false));
+    let reached_profile = profile.clone();
+    let progress = task.clone();
+    let _listener = LoginListener(
+        &app,
+        app.listen("ms-auth-stage", move |event| {
+            if let Ok(stage) =
+                serde_json::from_str::<crate::models::MsAuthStageEvent>(event.payload())
+            {
+                let current = match stage.stage.as_str() {
+                    "polling" => 5,
+                    "xbl" => 25,
+                    "xsts" => 45,
+                    "minecraft" => 65,
+                    "profile" => {
+                        reached_profile.store(true, Ordering::Release);
+                        85
+                    }
+                    "done" => 100,
+                    _ => return,
+                };
+                progress.set_progress(current, 100, stage.label, Some(stage.stage), None, None);
+            }
+        }),
+    );
+    let login = ms_auth::poll_and_complete_login(
         &app,
         &state.db,
         &state.storage,
-        cancel_flag,
+        task.cancel_flag(),
         device_code.trim(),
         interval,
         expires_in,
-    )
-    .await
+    );
+    let result = drive_login(&task, &profile, login).await;
+    super::versions::finish_task(&task, result, "微软正版账号登录成功")
 }
 
 #[tauri::command]
 pub fn cancel_microsoft_login(state: State<'_, AppState>) -> AppResult<bool> {
-    let slot = state
-        .ms_login_cancel
-        .lock()
-        .map_err(|_| AppError::Other("微软登录状态锁异常".into()))?;
-    if let Some(flag) = slot.as_ref() {
-        flag.store(true, Ordering::Relaxed);
-        return Ok(true);
-    }
-    Ok(false)
+    state.task_manager.cancel_by_exclusive_key(MS_LOGIN)
 }
 
 #[tauri::command]
@@ -368,13 +408,56 @@ pub async fn ensure_authlib_injector_ready(
     state: State<'_, AppState>,
 ) -> AppResult<authlib_injector::InstalledAuthlibMeta> {
     state.storage.ensure_writable()?;
-    game_launcher::ensure_injector(&state.db, &state.storage).await
+    let ctx = DownloadContext::standalone(state.download_scheduler.clone(), Arc::default());
+    game_launcher::ensure_injector(&ctx, &state.db, &state.storage).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn login_honors_pause_cancel_and_protects_profile_commit() -> AppResult<()> {
+        let manager = crate::core::task_manager::TaskManager::new();
+        let start = || {
+            crate::commands::versions::start_task(&manager, None, MS_LOGIN, "登录".into(), MS_LOGIN)
+        };
+        let task = start()?;
+        let profile = AtomicBool::new(false);
+        manager.pause_task(task.task_id())?;
+        tauri::async_runtime::block_on(async {
+            let mut login = std::pin::pin!(drive_login::<()>(&task, &profile, async {
+                panic!("paused login was polled")
+            }));
+            assert!(futures_util::poll!(login.as_mut()).is_pending());
+            assert!(manager.cancel_by_exclusive_key(MS_LOGIN)?);
+            assert!(matches!(login.await, Err(AppError::Cancelled(_))));
+            Ok::<(), AppError>(())
+        })?;
+        let task = start()?;
+        let mut first = true;
+        let result = tauri::async_runtime::block_on(drive_login(
+            &task,
+            &profile,
+            poll_fn(|cx| {
+                if first {
+                    first = false;
+                    profile.store(true, Ordering::Release);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                assert_eq!(
+                    manager.get_task(task.task_id()).unwrap().status,
+                    TaskStatus::Committing
+                );
+                assert!(manager.cancel_by_exclusive_key(MS_LOGIN).is_err());
+                Poll::Ready(Ok(()))
+            }),
+        ));
+        task.finish_result(&result, "登录完成");
+        result
+    }
 
     #[test]
     fn yggdrasil_selection_rotation_and_cleanup() -> AppResult<()> {

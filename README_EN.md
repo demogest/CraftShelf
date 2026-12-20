@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/demogest/CraftShelf?style=flat-square&color=10b981)](https://github.com/demogest/CraftShelf/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078d6?style=flat-square)](#installation--usage)
+[![Platform](https://img.shields.io/badge/Official-Windows%20x64-0078d6?style=flat-square)](#installation--usage)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-FFC131?style=flat-square)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?style=flat-square)](https://react.dev/)
@@ -17,7 +17,7 @@
 
 ---
 
-**CraftShelf** is a native desktop Minecraft mod manager and launcher built with **Tauri v2 + a parallel Rust engine (Rayon) + SQLite (WAL) + Content-Addressable Storage (CAS) + React 19 / Tailwind CSS v4** (currently targeting **Windows x64**).
+**CraftShelf** is a native desktop Minecraft mod manager and launcher built with **Tauri v2 + a parallel Rust engine (Rayon) + SQLite (WAL) + Content-Addressable Storage (CAS) + React 19 / Tailwind CSS v4** (primarily targeting **Windows x64**).
 
 It is designed to eliminate the friction of juggling multiple modpacks and Minecraft versions—duplicate `.jar` copies eating disk space, error-prone manual toggling, missing dependencies, loader mismatches, and slow downloads—delivering a **low-memory, zero-telemetry, local-first** workspace for mod libraries, preset switching, version installation, Java environment diagnostics, and direct game launching.
 
@@ -51,7 +51,7 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 - **In-App Link Import (Including Datapacks)**: Paste Modrinth or CurseForge web/protocol links to resolve and install **mods, modpacks, shaders, resource packs, and datapacks** (into a specific world's `saves/<world>/datapacks/` or version-global `datapacks/`), guarded by host allowlists and cryptographic hash/size verification.
 - **Cross-Search & Cross-Page Batch Install Queue**: Queue multiple mods across different queries and pages. CraftShelf automatically matches the target preset's Minecraft version and mod loader, allows per-item version overrides, resolves and deduplicates required dependencies, installs with unified progress and graceful cancellation, and runs a single directory sync at the end.
 - **Mod updates and preset rollback** — Match installed files by Modrinth SHA-512 or CurseForge fingerprint and filter updates by game version and loader. Install missing dependencies in bulk, take a preset snapshot before updating and review added, removed, changed or toggled mods before restoring it.
-- **Download scheduler** — The Rust scheduler supports concurrency and bandwidth limits, resumable transfers, hash verification and a retry queue. The options available depend on the download workflow.
+- **Unified download scheduler and Task Center (planned for v1.1.0)** — The Rust scheduler already supports bandwidth and concurrency limits, resuming transfers and hash checks. The [v1.1.0 plan](ROADMAP.md) adds per-task progress, pause and resume controls, and structured error handling that identifies which failed files can be retried individually.
 
 ### 3. Parallel Multi-Loader `.jar` Parser & Smart Diagnostics
 - **Rayon Multi-Threaded Parsing**: Natively parses **Fabric** (`fabric.mod.json`), **Quilt** (`quilt.mod.json`), **NeoForge** (`META-INF/neoforge.mods.toml`), **Forge 1.13+** (`META-INF/mods.toml`, including `${file.jarVersion}` resolution), **Legacy Forge** (`mcmod.info`), and **Jar-in-Jar primary mods** (inspecting `META-INF/jarjar/metadata.json` for `GAMELIBRARY` wrappers so modern NeoForge libraries are not misclassified as legacy Forge), with safe fallback heuristics and background metadata cache upgrades on startup.
@@ -63,7 +63,7 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 - **Multi-Launcher Directory Discovery**: Automatically detects game roots from **PCL2, HMCL, Official `.minecraft`, PrismLauncher / MultiMC, and Modrinth App**, allowing seamless switching between multiple roots.
 - **Version & Component Stack Management**: Inspects installed game versions, component stacks (**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**), and version isolation; supports **BMCLAPI / Official** mirror switching, installing fresh Minecraft versions, attaching/upgrading/removing loaders and OptiFine (including offline local `.jar` installers), and deduplicated linking with mod presets.
 - **Live Installer Stage Stepper & Cancellation**: Displays real-time installation stages, granular progress, expandable raw logs, and graceful cancellation across modpack, version, and Forge / NeoForge processor installations.
-- **Java Discovery & Managed Auto-Install**: Scans all local Java runtimes (`JAVA_HOME`, `PATH`, Windows Registry, vendor directories, and PCL2-bundled Java), recommends JVM memory settings, diagnoses MC–Java compatibility, and supports one-click download, cancellation, and removal of managed Java runtimes from **Adoptium / Tsinghua TUNA mirror**.
+- **Java Discovery & Managed Auto-Install**: Scans all local Java runtimes (`JAVA_HOME`, `PATH`, Windows Registry, vendor directories, and PCL2-bundled Java), recommends JVM memory settings, diagnoses MC–Java compatibility, and on Windows supports one-click download, cancellation, and removal of managed Java runtimes from **Adoptium / Tsinghua TUNA mirror**.
 
 ### 5. Account Management & Direct Game Launching
 - **Yggdrasil / Authlib-Injector sign-in** — In Accounts, choose external sign-in, connect to LittleSkin or your own provider and select a player profile. CraftShelf validates the session at launch, refreshes tokens as needed and starts the game with Authlib-Injector. Only enter your password for a provider you trust.
@@ -97,24 +97,31 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 
 ## Installation & Usage
 
-Download the latest Windows x64 release from [GitHub Releases](https://github.com/demogest/CraftShelf/releases):
+### Platform Support Matrix
+
+| Platform | Status | Distribution and limits |
+|---|---|---|
+| Windows x64 | **Official** | NSIS and portable ZIP with Ed25519-verified updates, DPAPI, protocol handlers and `.mrpack` association. Currently unsigned for Authenticode. |
+| Linux x64 | **Preview** | DEB and AppImage are [CI artifacts](.github/workflows/cross-platform.yml) only. Headless Secret Service tests pass. Credential storage requires `secret-tool`. Install Java and update the app manually. |
+| macOS Apple Silicon | **Verified Build** | Compilation and tests only (`--no-bundle`). Pending work includes `icon.icns`, file and URL opening, native Java installation, Developer ID signing and notarization. |
+
+### Windows downloads
+
+Choose a published build from [GitHub Releases](https://github.com/demogest/CraftShelf/releases). The filenames below use v1.1.0 as an example.
 
 | Distribution | Example Filename | Best For | Data Directory | Auto-Update Behavior |
 |---|---|---|---|---|
-| **Windows Installer (NSIS)** | `CraftShelf_0.5.0_x64-setup.exe` | Standard desktop installation with Start Menu shortcuts & uninstaller | `%APPDATA%\CraftShelf` (migratable in Settings) | Downloads and launches the verified installer |
-| **Portable Archive (ZIP)** | `CraftShelf-Portable-v0.5.0-win-x64.zip` | USB drives, multi-PC setups, zero system-drive footprint | Local `CraftShelfData/` (via `craftshelf_data_dir.txt`) | Atomic in-place binary replacement & auto-restart |
+| **Windows Installer (NSIS)** | `CraftShelf_1.1.0_x64-setup.exe` | Standard desktop installation with Start Menu shortcuts & uninstaller | `%APPDATA%\CraftShelf` (migratable in Settings) | Downloads and launches the verified installer |
+| **Portable Archive (ZIP)** | `CraftShelf-Portable-v1.1.0-win-x64.zip` | USB drives, multi-PC setups, zero system-drive footprint | Local `CraftShelfData/` (via `craftshelf_data_dir.txt`) | Atomic in-place binary replacement & auto-restart |
 
 > **System Requirements**: Windows 10 / 11 (x64) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11; available as Evergreen WebView2 Runtime for Windows 10).
 
-### Cross-platform builds
+### Windows SmartScreen
 
-[Cross-platform CI](.github/workflows/cross-platform.yml) targets macOS Apple Silicon (App, DMG) and Linux x64 (DEB, AppImage) for builds and tests. Linux uses XDG for protocol and file associations and requires Secret Service and `secret-tool` for credential storage. The NSIS, in-place portable update and SmartScreen instructions apply to Windows.
-
-### Windows SmartScreen Notice
-Because CraftShelf is still a small project with low visibility, SignPath Foundation declined our application for free open-source code signing. As a result, Windows executables published on GitHub Releases are currently **unsigned** (no Windows Authenticode signature), and Windows Defender SmartScreen may display a "Windows protected your PC" prompt on first launch. Click **More info**, verify the file source, and choose **Run anyway**. All official releases are built publicly from source via GitHub Actions, in-app updates remain protected by **Ed25519 signatures + SHA-256 checksums**, and you can independently verify binary integrity against `SHA256SUMS.txt` on the release page:
+SignPath Foundation declined the previous application. Windows builds currently lack Authenticode signatures and may trigger SmartScreen. Check the download source and compare the result below with `SHA256SUMS.txt` on the matching release page. Stop if the hashes differ.
 
 ```powershell
-Get-FileHash .\CraftShelf_0.5.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\CraftShelf_1.1.0_x64-setup.exe -Algorithm SHA256
 ```
 
 ---
@@ -150,7 +157,7 @@ Get-FileHash .\CraftShelf_0.5.0_x64-setup.exe -Algorithm SHA256
 │               modpack/ (7 import / 5 export) · link_resolver         │
 │               protocol_handler · version_installer (BMCLAPI)         │
 │               java_installer (TUNA) · game_launcher · ms_auth        │
-│               auth_crypto (DPAPI) · app_updater (Ed25519 + SHA-256)  │
+│               auth_crypto (OS)    · app_updater (Ed25519 + SHA-256)  │
 └───────────────────┬───────────────────────────────┬──────────────────┘
                     │                               │
        ┌────────────▼────────────┐     ┌────────────▼────────────┐
@@ -203,7 +210,8 @@ CraftShelf/
 ├── LICENSE                            # MIT License
 ├── README.md                          # Chinese documentation
 ├── README_EN.md                       # English documentation (this file)
-├── ROADMAP.md                         # 5-phase evolution roadmap
+├── ROADMAP.md                         # Project roadmap
+├── SECURITY.md                        # Vulnerability reporting, key rotation and audit scope
 ├── scripts/
 │   ├── common.ps1                     # Toolchain discovery (MSVC / Windows SDK / Rust) & env loader
 │   ├── dev.ps1                        # Local development hot-reload entry point
@@ -212,6 +220,7 @@ CraftShelf/
 │   ├── bump-version.mjs               # Atomic 5-file version updater (UTF-8 no BOM + auto-rollback)
 │   ├── check-ci-release-trigger.mjs   # Rolling CI pre-release (ci-latest) trigger evaluator
 │   ├── check-version.ps1              # Multi-file version, tag & Cargo --locked consistency checker
+│   ├── generate-sbom.mjs              # CycloneDX 1.5 inventory from npm and Cargo lockfiles
 │   ├── generate-updater-keypair.mjs   # Ed25519 updater keypair generator
 │   ├── generate-changelog.mjs         # Conventional Commits changelog generator
 │   ├── generate-update-manifest.mjs   # Signed update-manifest.json builder & self-verifier
@@ -311,12 +320,11 @@ pwsh -File scripts/bump-version.ps1 minor -Commit -Tag
 pwsh -File scripts/bump-version.ps1 minor -Push
 ```
 
-Pushing a `v*` tag or pushing to `master` / `main` triggers [`.github/workflows/windows.yml`](.github/workflows/windows.yml), which runs:
-- Version consistency checks and rolling `ci-latest` release trigger evaluation;
-- Frontend type-checking & production build (`npm run build`), plus utility and locale tests (`npm test`);
-- Rust formatting check (`cargo fmt --check`, currently non-blocking), `cargo clippy --locked --all-targets`, and `cargo test --locked`;
-- NSIS installer and whitelist-only Portable ZIP packaging (verifying Authenticode signature and `Status -eq 'Valid'` when SignPath is enabled), release notes generation, Ed25519-signed `update-manifest.json`, and `SHA256SUMS.txt`;
-- Tag-isolated publishing: tag pushes publish GitHub Releases with per-tag concurrency groups, while qualifying branch pushes update the `ci-latest` pre-release serially (uploading binaries before the manifest with non-cancelling concurrency to reduce partial-update windows; GitHub Release asset API calls are not cross-file atomic).
+The [Windows workflow](.github/workflows/windows.yml) runs on pull requests, `v*` tag pushes, updates to `master` or `main`, and manual dispatches.
+
+- **Checks** include version consistency, the frontend build, `npm test`, Rust formatting, Clippy and Rust tests. Both `npm audit --omit=dev --audit-level=high` and `cargo audit` block the build on failure.
+- **Packaging and signing** are skipped on pull requests. Release builds produce an NSIS installer. A separate job packages the portable ZIP, signs the update manifest and includes the CycloneDX 1.5 inventory (`*-sbom.cdx.json`) in `SHA256SUMS.txt` alongside the other assets.
+- **Publishing** uses tags for stable releases. Qualifying main branch pushes update the rolling `ci-latest` prerelease, uploading the installer, portable ZIP and SBOM before the signed manifest and checksums.
 
 ---
 
@@ -325,7 +333,7 @@ Pushing a `v*` tag or pushing to `master` / `main` triggers [`.github/workflows/
 - **Zero Telemetry & Local-First**: CraftShelf collects no telemetry, analytics, crash reports, or usage metrics and operates no first-party backend server. All libraries, presets, and databases remain strictly on your local machine.
 - **Explicit Network Access Only**: Outbound requests are made exclusively to user-initiated or user-enabled services (Modrinth, CurseForge, Mojang/BMCLAPI, Adoptium/TUNA, your Yggdrasil provider, Authlib-Injector downloads, optional Microsoft Auth, and GitHub Releases or your chosen update mirror).
 - **Credential storage** — Windows DPAPI, macOS Keychain or Linux Secret Service protects CurseForge API keys, Microsoft OAuth tokens and Yggdrasil tokens. CraftShelf refuses plaintext storage when the required service is unavailable.
-- **Code Signing Status & Build Provenance**: Official Windows binaries are currently **unsigned** because SignPath Foundation declined our free open-source code signing application due to low project visibility (we may re-apply once the project grows). Every official release is built from public source on GitHub Actions and ships with `SHA256SUMS.txt` plus an Ed25519-signed `update-manifest.json` for independent verification. See [docs/code-signing-policy.md](docs/code-signing-policy.md) for full provenance and privacy details.
+- **Security reports** — Follow the [security policy](SECURITY.md) to report vulnerabilities privately. See the [signing and privacy policy](docs/code-signing-policy.md) for mirror controls and update verification.
 
 ---
 

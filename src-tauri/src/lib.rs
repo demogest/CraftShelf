@@ -7,12 +7,20 @@ pub mod models;
 #[cfg(test)]
 mod tests;
 
+use crate::core::download_scheduler::{
+    cleanup_expired_resume_artifacts, load_download_policy, DownloadScheduler, ResumeStore,
+    DEFAULT_RESUME_TTL,
+};
 use crate::core::env_detector::display_path;
 use crate::core::game_launcher::RunningGameRegistry;
 use crate::core::protocol_handler::{
     extract_launch_payload_from_args, extract_launch_payload_from_args_with_cwd, LaunchPayload,
 };
-use crate::core::storage::{resolve_effective_data_dir, CasStorage};
+use crate::core::storage::{
+    resolve_data_dir_detailed, validate_existing_or_creatable_custom_data_dir, CasStorage,
+    DataDirRecoveryState, DataDirSource,
+};
+use crate::core::task_manager::TaskManager;
 use crate::db::Database;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -24,17 +32,14 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub storage: Arc<CasStorage>,
     pub running_games: Arc<RunningGameRegistry>,
-    pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub download_scheduler: Arc<DownloadScheduler>,
+    pub task_manager: Arc<TaskManager>,
+    pub data_dir_recovery: Arc<Mutex<Option<DataDirRecoveryState>>>,
+    pub default_app_data_dir: std::path::PathBuf,
     pub pending_deep_links: Arc<Mutex<VecDeque<String>>>,
     pub pending_modpack_files: Arc<Mutex<VecDeque<String>>>,
     pub frontend_ready: Arc<AtomicBool>,
     pub modpack_frontend_ready: Arc<AtomicBool>,
-    pub market_modpack_download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    pub version_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    pub addon_attach_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    pub modpack_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -51,46 +56,41 @@ pub fn run() {
         let pending_packs = pending_modpack_files.clone();
         let ready = frontend_ready.clone();
         let packs_ready = modpack_frontend_ready.clone();
-        builder.plugin(tauri_plugin_single_instance::init(
-            move |app, argv, cwd| {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                let cwd_path = (!cwd.trim().is_empty()).then(|| Path::new(cwd.as_str()));
-                match extract_launch_payload_from_args_with_cwd(
-                    argv.into_iter().skip(1),
-                    cwd_path,
-                ) {
-                    Some(LaunchPayload::DeepLink(url)) => {
-                        // Serialize the readiness check with the initial drain.
-                        let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-                        if ready.load(std::sync::atomic::Ordering::Acquire) {
-                            drop(queue);
-                            if let Err(err) = app.emit("deep-link-received", url) {
-                                eprintln!("发送深链事件失败: {err}");
-                            }
-                        } else {
-                            queue.push_back(url);
+        builder.plugin(tauri_plugin_single_instance::init(move |app, argv, cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let cwd_path = (!cwd.trim().is_empty()).then(|| Path::new(cwd.as_str()));
+            match extract_launch_payload_from_args_with_cwd(argv.into_iter().skip(1), cwd_path) {
+                Some(LaunchPayload::DeepLink(url)) => {
+                    // Serialize the readiness check with the initial drain.
+                    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if ready.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(queue);
+                        if let Err(err) = app.emit("deep-link-received", url) {
+                            eprintln!("发送深链事件失败: {err}");
                         }
+                    } else {
+                        queue.push_back(url);
                     }
-                    Some(LaunchPayload::ModpackFile(path)) => {
-                        let file_path = display_path(&path);
-                        let mut queue = pending_packs.lock().unwrap_or_else(|e| e.into_inner());
-                        if packs_ready.load(std::sync::atomic::Ordering::Acquire) {
-                            drop(queue);
-                            if let Err(err) = app.emit("modpack-file-received", file_path) {
-                                eprintln!("发送整合包文件事件失败: {err}");
-                            }
-                        } else {
-                            queue.push_back(file_path);
-                        }
-                    }
-                    None => {}
                 }
-            },
-        ))
+                Some(LaunchPayload::ModpackFile(path)) => {
+                    let file_path = display_path(&path);
+                    let mut queue = pending_packs.lock().unwrap_or_else(|e| e.into_inner());
+                    if packs_ready.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(queue);
+                        if let Err(err) = app.emit("modpack-file-received", file_path) {
+                            eprintln!("发送整合包文件事件失败: {err}");
+                        }
+                    } else {
+                        queue.push_back(file_path);
+                    }
+                }
+                None => {}
+            }
+        }))
     };
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -115,18 +115,45 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
-            let preferred_dir = resolve_effective_data_dir(&default_app_data);
+            let resolved_dir = resolve_data_dir_detailed(&default_app_data);
+            let preferred_dir = resolved_dir.path.clone();
 
-            let (storage, db) = match CasStorage::new(&preferred_dir)
-                .and_then(|s| Database::open(&s.db_path()).map(|d| (s, d)))
-            {
+            let init_preferred = || -> crate::error::AppResult<(CasStorage, Database)> {
+                if resolved_dir.source != DataDirSource::Default {
+                    validate_existing_or_creatable_custom_data_dir(&preferred_dir)?;
+                }
+                let s = CasStorage::new(&preferred_dir)?;
+                let d = Database::open(&s.db_path())?;
+                Ok((s, d))
+            };
+
+            let mut recovery_state: Option<DataDirRecoveryState> = None;
+            let (storage, db) = match init_preferred() {
                 Ok(pair) => pair,
-                Err(err) if preferred_dir != default_app_data => {
+                Err(err) if resolved_dir.source != DataDirSource::Default => {
+                    let source_label = match resolved_dir.source {
+                        DataDirSource::ExePointer => "exe_pointer",
+                        DataDirSource::AppDataPointer => "appdata_pointer",
+                        DataDirSource::PortableAuto => "portable_auto",
+                        DataDirSource::Default => "default",
+                    };
                     eprintln!(
-                        "[CraftShelf] 无法初始化自定义数据目录 ({}): {err}，已回退至默认数据目录 ({})",
+                        "[CraftShelf] 无法初始化自定义数据目录 ({}): {err}，已暂时回退至默认数据目录 ({})",
                         preferred_dir.display(),
                         default_app_data.display()
                     );
+                    recovery_state = Some(DataDirRecoveryState {
+                        needs_recovery: true,
+                        configured_dir: display_path(&preferred_dir),
+                        default_dir: display_path(&default_app_data),
+                        active_dir: display_path(&default_app_data),
+                        source: source_label.to_string(),
+                        error_message: err.to_string(),
+                        pointer_file: resolved_dir
+                            .pointer_file
+                            .as_ref()
+                            .map(|p| display_path(p)),
+                    });
                     let fallback_storage = CasStorage::new(&default_app_data)?;
                     let fallback_db = Database::open(&fallback_storage.db_path())?;
                     (fallback_storage, fallback_db)
@@ -136,6 +163,16 @@ pub fn run() {
 
             let db_arc = Arc::new(db);
             let storage_arc = Arc::new(storage);
+            let downloads_resume_dir = storage_arc.data_dir().join("downloads");
+            let _ = cleanup_expired_resume_artifacts(&downloads_resume_dir, DEFAULT_RESUME_TTL);
+            let download_policy = load_download_policy(&db_arc);
+            let download_scheduler = Arc::new(
+                DownloadScheduler::new(download_policy)
+                    .with_resume_store(ResumeStore::new(&downloads_resume_dir)),
+            );
+            let task_manager = Arc::new(TaskManager::new());
+            let tasks_state_path = storage_arc.data_dir().join("tasks_state.json");
+            let _ = task_manager.load_resumable_state(&tasks_state_path, 7 * 86_400);
             crate::core::marketplace::cleanup_stale_tmp_modpacks(&storage_arc);
             // Clean up any leftover portable self-update temporary / backup binaries from a prior update
             crate::core::app_updater::cleanup_stale_update_artifacts();
@@ -164,17 +201,14 @@ pub fn run() {
                 db: db_arc,
                 storage: storage_arc,
                 running_games: Arc::new(RunningGameRegistry::default()),
-                java_install_cancel: Arc::new(Mutex::new(None)),
-                ms_login_cancel: Arc::new(Mutex::new(None)),
-                app_update_cancel: Arc::new(Mutex::new(None)),
+                download_scheduler,
+                task_manager,
+                data_dir_recovery: Arc::new(Mutex::new(recovery_state)),
+                default_app_data_dir: default_app_data,
                 pending_deep_links,
                 pending_modpack_files,
                 frontend_ready,
                 modpack_frontend_ready,
-                market_modpack_download_cancel: Arc::new(Mutex::new(None)),
-                version_install_cancel: Arc::new(Mutex::new(None)),
-                addon_attach_cancel: Arc::new(Mutex::new(None)),
-                modpack_install_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -260,6 +294,21 @@ pub fn run() {
             commands::config::get_exe_dir,
             commands::config::migrate_data_dir,
             commands::config::restart_app,
+            commands::config::get_platform_capabilities,
+            commands::config::get_data_dir_recovery_state,
+            commands::config::resolve_data_dir_recovery,
+            commands::downloads::get_download_policy,
+            commands::downloads::save_download_policy,
+            commands::downloads::list_failed_downloads,
+            commands::downloads::retry_failed_download,
+            commands::downloads::clear_failed_downloads,
+            commands::tasks::list_tasks,
+            commands::tasks::cancel_task,
+            commands::tasks::pause_task,
+            commands::tasks::resume_task,
+            commands::tasks::dismiss_task,
+            commands::tasks::clear_completed_tasks,
+            commands::tasks::retry_task_failed_item,
             commands::launch::get_launch_profile,
             commands::launch::save_launch_profile,
             commands::launch::launch_game,

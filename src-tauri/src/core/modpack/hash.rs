@@ -29,7 +29,10 @@ pub fn curseforge_murmur2_bytes(data: &[u8]) -> u32 {
             normalized_len = normalized_len.wrapping_add(1);
         }
     }
-    curseforge_murmur2_with_len(data.iter().copied().filter(|&b| !is_cf_whitespace(b)), normalized_len)
+    curseforge_murmur2_with_len(
+        data.iter().copied().filter(|&b| !is_cf_whitespace(b)),
+        normalized_len,
+    )
 }
 
 fn curseforge_murmur2_with_len<I: Iterator<Item = u8>>(iter: I, normalized_len: u32) -> u32 {

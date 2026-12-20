@@ -421,10 +421,7 @@ impl Instance {
             let name = name_of(src)?;
             for parent in src.ancestors().skip(1) {
                 #[cfg(target_os = "macos")]
-                if matches!(
-                    parent.to_str(),
-                    Some("/var") | Some("/tmp") | Some("/etc")
-                ) {
+                if matches!(parent.to_str(), Some("/var") | Some("/tmp") | Some("/etc")) {
                     continue;
                 }
                 required(parent)?;

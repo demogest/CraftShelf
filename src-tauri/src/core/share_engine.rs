@@ -183,7 +183,8 @@ where
         let file = File::create(&tmp_path)?;
         let mut zip = ZipWriter::new(file);
 
-        let text_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let text_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
         // 1. Write manifest.json
         zip.start_file("manifest.json", text_opts)?;
@@ -349,42 +350,43 @@ where
             CasStorage::validate_hash(&item.hash)?;
             let zip_key = format!("mods/{safe_file_name}");
 
-            let final_hash =
-                if db.mod_exists(&item.hash)? && storage.blob_path(&item.hash)?.is_file() {
-                    reused_existing += 1;
-                    item.hash.clone()
-                } else if let Some(&entry_idx) = entry_index_by_name.get(&zip_key) {
-                    let remaining_budget =
-                        MAX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
-                    let entry_limit = MAX_MOD_BYTES.min(remaining_budget);
+            let final_hash = if db.mod_exists(&item.hash)?
+                && storage.blob_path(&item.hash)?.is_file()
+            {
+                reused_existing += 1;
+                item.hash.clone()
+            } else if let Some(&entry_idx) = entry_index_by_name.get(&zip_key) {
+                let remaining_budget =
+                    MAX_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+                let entry_limit = MAX_MOD_BYTES.min(remaining_budget);
 
-                    let mut entry = archive.by_index(entry_idx)?;
-                    let (actual_hash, actual_size, newly_stored) =
-                        storage.store_blob_from_reader(&mut entry, entry_limit, Some(&item.hash))?;
-                    total_uncompressed = total_uncompressed.saturating_add(actual_size);
+                let mut entry = archive.by_index(entry_idx)?;
+                let (actual_hash, actual_size, newly_stored) =
+                    storage.store_blob_from_reader(&mut entry, entry_limit, Some(&item.hash))?;
+                total_uncompressed = total_uncompressed.saturating_add(actual_size);
 
-                    let existed_in_db = db.mod_exists(&actual_hash)?;
-                    if !existed_in_db {
-                        let blob_path = storage.blob_path(&actual_hash)?;
-                        let mut parsed =
-                            parse_mod_from_file(&blob_path, actual_hash.clone(), actual_size);
-                        parsed.info.default_file_name = safe_file_name.clone();
-                        if let Some(icon) = &parsed.icon_bytes {
-                            let _ = storage.store_icon(&actual_hash, icon);
-                        }
-                        db.upsert_mod(&parsed.info)?;
+                let existed_in_db = db.mod_exists(&actual_hash)?;
+                if !existed_in_db {
+                    let blob_path = storage.blob_path(&actual_hash)?;
+                    let mut parsed =
+                        parse_mod_from_file(&blob_path, actual_hash.clone(), actual_size);
+                    parsed.info.default_file_name = safe_file_name.clone();
+                    if let Some(icon) = &parsed.icon_bytes {
+                        let _ = storage.store_icon(&actual_hash, icon);
                     }
-                    if newly_stored || !existed_in_db {
-                        imported_new += 1;
-                    } else {
-                        reused_existing += 1;
-                    }
-                    actual_hash
+                    db.upsert_mod(&parsed.info)?;
+                }
+                if newly_stored || !existed_in_db {
+                    imported_new += 1;
                 } else {
-                    return Err(AppError::NotFound(format!(
-                        "分享包缺少模组文件且本地库中不存在: {safe_file_name}"
-                    )));
-                };
+                    reused_existing += 1;
+                }
+                actual_hash
+            } else {
+                return Err(AppError::NotFound(format!(
+                    "分享包缺少模组文件且本地库中不存在: {safe_file_name}"
+                )));
+            };
 
             db.add_mod_to_preset(&preset.id, &final_hash, &safe_file_name, item.enabled)?;
 
@@ -487,7 +489,11 @@ pub fn export_preset_text(db: &Database, preset_id: &str, format: &str) -> AppRe
         out.push_str("| 状态 | 模组名称 | 版本 | 加载器 | 文件名 |\n");
         out.push_str("| :---: | :--- | :--- | :---: | :--- |\n");
         for m in &mods {
-            let status = if m.enabled { "✅ 启用" } else { "⏸️ 禁用" };
+            let status = if m.enabled {
+                "✅ 启用"
+            } else {
+                "⏸️ 禁用"
+            };
             let safe_name = escape_markdown_text(&m.mod_info.name);
             let title = m
                 .mod_info

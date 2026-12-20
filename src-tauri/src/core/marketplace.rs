@@ -2,24 +2,27 @@ use crate::core::cn_mod_dict::expand_cn_query;
 use crate::core::mod_parser::parse_mod_from_file;
 use crate::core::storage::CasStorage;
 use crate::core::sync_engine;
+use crate::core::{
+    download_scheduler::DownloadScheduler,
+    modpack::remote::{self, DownloadJob, DownloadVerifySpec},
+};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ApplyUpdateItem, ApplyUpdatesResult, DownloadMarketModpackRequest, InstallMarketItemRequest,
     InstallMarketItemResult, MarketDependency, MarketProject, MarketSearchRequest,
     MarketSearchResult, MarketVersionFile, ModInfo, ModLoader, ModUpdateItem, ModpackPreview,
-    PresetModItem, PresetSummary, ProgressEvent, WorldSaveInfo,
+    PresetModItem, PresetSummary, WorldSaveInfo,
 };
-use futures_util::StreamExt;
 use rayon::prelude::*;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha512};
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -226,6 +229,34 @@ pub fn detect_windows_system_proxy() -> Option<String> {
     proxy_for(&server, "https")
 }
 
+fn market_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        // Never forward API credentials across hosts. Recheck every CDN redirect.
+        let url = attempt.url();
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == url.origin());
+        if attempt.previous().len() >= 5
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || (!same_origin
+                && !(attempt.previous().first().is_some_and(trusted_download)
+                    && trusted_download(url)
+                    && attempt.previous()[0].host_str() != Some("api.curseforge.com")))
+        {
+            attempt.error("不安全的重定向")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+pub(crate) fn scheduled_client(scheduler: &DownloadScheduler) -> AppResult<Client> {
+    remote::scoped_client(scheduler, market_redirects(), true)
+}
+
 pub(crate) fn build_client() -> AppResult<Client> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -235,24 +266,7 @@ pub(crate) fn build_client() -> AppResult<Client> {
         .user_agent(crate::core::app_config::HTTP_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            // Never forward API credentials across hosts. Recheck every CDN redirect.
-            let url = attempt.url();
-            let same_origin = attempt
-                .previous()
-                .first()
-                .is_some_and(|first| first.origin() == url.origin());
-            if attempt.previous().len() >= 5
-                || (!same_origin
-                    && !(attempt.previous().first().is_some_and(trusted_download)
-                        && trusted_download(url)
-                        && attempt.previous()[0].host_str() != Some("api.curseforge.com")))
-            {
-                attempt.error("不安全的重定向")
-            } else {
-                attempt.follow()
-            }
-        }));
+        .redirect(market_redirects());
     if let Some((server, rules)) =
         proxy_settings().filter(|(_, rules)| !rules.split(';').any(|r| r.trim() == "*"))
     {
@@ -808,10 +822,25 @@ fn merge_page(
 }
 
 pub async fn search_market(
+    scheduler: &DownloadScheduler,
     req: &MarketSearchRequest,
     cf_api_key: Option<&str>,
 ) -> AppResult<MarketSearchResult> {
-    let client = build_client()?;
+    search_with_client(
+        &scheduled_client(scheduler)?,
+        req,
+        cf_api_key,
+        Some(scheduler),
+    )
+    .await
+}
+
+pub(crate) async fn search_with_client(
+    client: &Client,
+    req: &MarketSearchRequest,
+    cf_api_key: Option<&str>,
+    scheduler: Option<&DownloadScheduler>,
+) -> AppResult<MarketSearchResult> {
     let cf_key = cf_api_key.map(str::trim).filter(|s| !s.is_empty());
     let curseforge_enabled = cf_key.is_some();
 
@@ -843,7 +872,12 @@ pub async fn search_market(
     let combined_end = combined.then_some(offset + size);
     let modrinth_fut = async {
         if want_modrinth {
-            Some(search_source(&client, req, effective_query, None, combined_end).await)
+            let _permit = if let Some(s) = scheduler {
+                Some(s.acquire_permit().await)
+            } else {
+                None
+            };
+            Some(search_source(client, req, effective_query, None, combined_end).await)
         } else {
             None
         }
@@ -851,7 +885,12 @@ pub async fn search_market(
     let cf_fut = async {
         if want_cf {
             if let Some(key) = cf_key {
-                Some(search_source(&client, req, effective_query, Some(key), combined_end).await)
+                let _permit = if let Some(s) = scheduler {
+                    Some(s.acquire_permit().await)
+                } else {
+                    None
+                };
+                Some(search_source(client, req, effective_query, Some(key), combined_end).await)
             } else {
                 None
             }
@@ -860,7 +899,12 @@ pub async fn search_market(
         }
     };
 
-    let (mr_res, cf_res) = futures_util::join!(modrinth_fut, cf_fut);
+    // Dependency resolution owns one scheduler permit across both lookups.
+    let (mr_res, cf_res) = if scheduler.is_some() {
+        futures_util::join!(modrinth_fut, cf_fut)
+    } else {
+        (modrinth_fut.await, cf_fut.await)
+    };
 
     let mut mr_items = Vec::new();
     let mut cf_items = Vec::new();
@@ -906,6 +950,7 @@ pub async fn search_market(
 }
 
 pub async fn get_project_versions(
+    scheduler: &DownloadScheduler,
     db: &Database,
     source: &str,
     project_id: &str,
@@ -914,7 +959,7 @@ pub async fn get_project_versions(
     target_preset_id: Option<&str>,
     cf_api_key: Option<&str>,
 ) -> AppResult<Vec<MarketVersionFile>> {
-    let client = build_client()?;
+    let client = scheduled_client(scheduler)?;
 
     // Collect installed mod IDs & names in target preset to badge dependencies as `already_installed`
     let mut installed_tokens: HashSet<String> = HashSet::new();
@@ -958,6 +1003,7 @@ pub async fn get_project_versions(
         }
     }
 
+    let _permit = scheduler.acquire_permit().await;
     if source == "curseforge" {
         let key = cf_api_key
             .map(str::trim)
@@ -1889,141 +1935,57 @@ fn format_download_size(bytes: u64) -> String {
 }
 
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
-async fn download_to_temp_file<F: Fn(ProgressEvent)>(
-    client: &Client,
+async fn download_to_temp_file(
+    job: &DownloadJob,
     url: &str,
     dest: &Path,
     expected: Expected,
     (idx, total): (usize, usize),
-    cancel: Option<&AtomicBool>,
-    progress: &F,
-) -> AppResult<()> {
-    check_download_cancel(cancel)?;
+) -> AppResult<String> {
     validate_url(url)?;
     if expected.size == 0 || expected.size > MAX_DOWNLOAD {
         return Err(AppError::InvalidInput("文件大小无效或超过 512 MiB".into()));
     }
-    let resp = checked_response(
-        client.get(url).send().await.map_err(network_error)?,
-        "下载服务器",
-    )
-    .await?;
-    if !trusted_download(resp.url())
-        || resp.content_length().is_some_and(|n| n != expected.size)
-        || resp
-            .headers()
-            .get("Content-Type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().contains("html"))
-    {
-        return Err(AppError::Other("下载响应地址、类型或长度异常".into()));
-    }
-    write_verified_archive(resp, dest, expected, idx, total, cancel, progress).await
-}
-
-async fn write_verified_archive<F: Fn(ProgressEvent)>(
-    resp: reqwest::Response,
-    dest: &Path,
-    expected: Expected,
-    idx: usize,
-    total: usize,
-    cancel: Option<&AtomicBool>,
-    progress: &F,
-) -> AppResult<()> {
-    let mut file = File::create_new(dest)?;
-    let mut stream = resp.bytes_stream();
-    let mut sha512 = Sha512::new();
-    let mut sha1 = expected.sha1.as_ref().map(|_| LegacyDigest::new(true));
-    let mut md5 = expected.md5.as_ref().map(|_| LegacyDigest::new(false));
-    let mut size = 0u64;
-    let file_name = dest
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    let total_units = total.max(1).saturating_mul(100);
-    let base_units = idx.saturating_sub(1).saturating_mul(100);
-    let format_dl_label = |downloaded: u64| {
-        if total <= 1 {
-            format!(
-                "正在下载 {file_name} ({} / {})",
-                format_download_size(downloaded),
-                format_download_size(expected.size)
-            )
-        } else {
-            format!(
-                "[{idx}/{total}] 正在下载 {file_name} ({} / {})",
-                format_download_size(downloaded),
-                format_download_size(expected.size)
-            )
+    let client = remote::scoped_client(&job.scheduler, market_redirects(), false)?;
+    let spec = DownloadVerifySpec {
+        sha512: expected.sha512,
+        sha1: expected.sha1,
+        md5: expected.md5,
+        expected_size: Some(expected.size),
+        require_zip_magic: true,
+    };
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let last = std::sync::Mutex::new(Instant::now());
+    let report = |size: u64, _| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        if size == 0 || size == expected.size || last.elapsed() >= Duration::from_millis(120) {
+            let pct = (size.saturating_mul(100) / expected.size).min(100) as usize;
+            job.task.set_progress(
+                (idx - 1) * 100 + pct,
+                total * 100,
+                format!(
+                    "[{idx}/{total}] 正在下载 {name} ({} / {})",
+                    format_download_size(size),
+                    format_download_size(expected.size)
+                ),
+                Some("download".into()),
+                None,
+                None,
+            );
+            *last = Instant::now();
         }
     };
-    progress(ProgressEvent::new(
-        "market-download",
-        base_units,
-        total_units,
-        format_dl_label(0),
-    ));
-    let mut last_emit = Instant::now();
-    while let Some(chunk) = stream.next().await {
-        check_download_cancel(cancel)?;
-        let bytes = chunk.map_err(network_error)?;
-        size += bytes.len() as u64;
-        if size > expected.size || size > MAX_DOWNLOAD {
-            return Err(AppError::Other("下载超出预期大小".into()));
-        }
-        sha512.update(&bytes);
-        for digest in [&mut sha1, &mut md5].into_iter().flatten() {
-            digest.update(&bytes);
-        }
-        file.write_all(&bytes)?;
-        if last_emit.elapsed() >= Duration::from_millis(120) {
-            let file_pct = ((size.saturating_mul(100)) / expected.size).min(99) as usize;
-            progress(ProgressEvent::new(
-                "market-download",
-                base_units + file_pct,
-                total_units,
-                format_dl_label(size),
-            ));
-            last_emit = Instant::now();
-        }
-    }
-    check_download_cancel(cancel)?;
-    file.flush()?;
-    drop(file);
-    progress(ProgressEvent::new(
-        "market-download",
-        base_units + 100,
-        total_units,
-        if total <= 1 {
-            format!("正在校验 {file_name}...")
-        } else {
-            format!("[{idx}/{total}] 正在校验 {file_name}...")
-        },
-    ));
-    let actual = hex::encode(sha512.finalize());
-    if size == 0
-        || size != expected.size
-        || expected
-            .sha512
-            .is_some_and(|s| !s.eq_ignore_ascii_case(&actual))
-        || expected
-            .sha1
-            .zip(sha1)
-            .is_some_and(|(s, h)| !s.eq_ignore_ascii_case(&h.finish()))
-        || expected
-            .md5
-            .zip(md5)
-            .is_some_and(|(s, h)| !s.eq_ignore_ascii_case(&h.finish()))
-    {
-        return Err(AppError::Other("文件大小或哈希校验失败".into()));
-    }
-    let mut header = [0u8; 4];
-    File::open(dest)?.read_exact(&mut header)?;
-    if header != *b"PK\x03\x04" || zip::ZipArchive::new(File::open(dest)?)?.is_empty() {
-        return Err(AppError::Other("下载的 JAR/ZIP 无效或为空".into()));
-    }
-    Ok(())
+    let out = remote::scheduled_file(
+        job,
+        &client,
+        vec![url.to_owned()],
+        dest,
+        &name,
+        &spec,
+        Some(&report),
+    )
+    .await?;
+    Ok(out.sha256)
 }
 
 pub(crate) fn validate_install(req: &InstallMarketItemRequest) -> AppResult<()> {
@@ -2062,9 +2024,11 @@ pub(crate) fn sync_active(db: &Database, storage: &CasStorage, pid: &str) -> App
     Ok(false)
 }
 
-async fn fetch_market_icon(client: &Client, icon_url: &str) -> Option<Vec<u8>> {
+async fn fetch_market_icon(job: &DownloadJob, client: &Client, icon_url: &str) -> Option<Vec<u8>> {
     const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
     validate_url(icon_url).ok()?;
+    let mut permit = job.permit().await.ok()?;
+    let cancel = job.task.cancel_flag();
     let mut resp = client
         .get(icon_url)
         .timeout(Duration::from_secs(6))
@@ -2085,18 +2049,26 @@ async fn fetch_market_icon(client: &Client, icon_url: &str) -> Option<Vec<u8>> {
         if bytes.len().saturating_add(chunk.len()) > MAX_ICON_BYTES {
             return None;
         }
+        if job.task.is_paused() {
+            drop(permit);
+            permit = job.permit().await.ok()?;
+        }
+        job.scheduler
+            .rate_limiter()
+            .acquire(chunk.len(), Some(&cancel))
+            .await
+            .ok()?;
         bytes.extend_from_slice(&chunk);
     }
     crate::core::mod_parser::detect_image_mime(&bytes).map(|_| bytes)
 }
 
-fn ingest(
-    storage: &CasStorage,
+fn parse_download(
     path: &Path,
     required: Option<&str>,
     loader: Option<&str>,
-) -> AppResult<ModInfo> {
-    let mut parsed = parse_mod_from_file(path, String::new(), path.metadata()?.len());
+) -> AppResult<(ModInfo, Option<Vec<u8>>)> {
+    let parsed = parse_mod_from_file(path, String::new(), path.metadata()?.len());
     if let Some(id) = required {
         if !crate::core::dep_resolver::provides_id(&parsed.info, id)
             || !crate::core::analyzer::mod_compatible_with_target(
@@ -2110,106 +2082,140 @@ fn ingest(
             )));
         }
     }
-    let (hash, _, _) = storage.store_blob_from_file(path)?;
-    if let Some(bytes) = parsed.icon_bytes {
-        storage.store_icon(&hash, &bytes)?;
-    }
-    parsed.info.hash = hash;
-    Ok(parsed.info)
+    Ok((parsed.info, parsed.icon_bytes))
 }
 
-pub(crate) async fn install_single<F: Fn(ProgressEvent)>(
-    db: &Database,
-    storage: &CasStorage,
+pub(crate) struct StagedInstall {
+    source: Option<TaskDir>,
+    info: Option<ModInfo>,
+    name: String,
+    icon: Option<Vec<u8>>,
+}
+
+impl StagedInstall {
+    pub(crate) fn commit(
+        mut self,
+        db: &Database,
+        storage: &CasStorage,
+        req: &InstallMarketItemRequest,
+    ) -> AppResult<Option<ModInfo>> {
+        let _guard = storage.begin_write()?;
+        let Some(mut info) = self.info.take() else {
+            let dir = self
+                .source
+                .as_ref()
+                .ok_or_else(|| AppError::Other("缺少资源暂存文件".into()))?;
+            install_resource(req, &dir.path.join(&self.name))?;
+            return Ok(None);
+        };
+        if let Some(dir) = self.source {
+            storage.store_blob_from_reader(
+                &mut File::open(dir.path.join(&self.name))?,
+                MAX_DOWNLOAD,
+                Some(&info.hash),
+            )?;
+            if let Some(icon) = self.icon {
+                if info.has_icon {
+                    storage.store_icon(&info.hash, &icon)?;
+                } else {
+                    info.has_icon = storage.store_icon(&info.hash, &icon).is_ok();
+                }
+            }
+            db.upsert_mod(&info)?;
+        } else {
+            storage.verify_blob(&info.hash)?;
+        }
+        if req.target_kind == "preset" {
+            db.add_mod_to_preset(
+                req.target_preset_id.as_deref().unwrap_or_default(),
+                &info.hash,
+                &self.name,
+                true,
+            )?;
+        } else if req.target_kind == "version" {
+            storage.materialize_blob(
+                &info.hash,
+                &valid_dir(req.target_mods_dir.as_deref())?.join(&self.name),
+            )?;
+        }
+        Ok(Some(info))
+    }
+}
+
+pub(crate) async fn stage_single(
+    job: &DownloadJob,
     req: &InstallMarketItemRequest,
     key: Option<&str>,
     required: Option<&str>,
-    (idx, total, progress): (usize, usize, &F),
-) -> AppResult<Option<ModInfo>> {
+    position: (usize, usize),
+) -> AppResult<StagedInstall> {
     validate_install(req)?;
-    let client = build_client()?;
+    let client = scheduled_client(&job.scheduler)?;
     let name = &req.file_name;
-    let expected = expected_file(
-        &client,
-        &req.source,
-        &req.project_id,
-        &req.version_id,
-        key,
-        (name, &req.download_url),
-        validate_filename,
-    )
-    .await?;
+    let expected = {
+        let _permit = job.permit().await?;
+        expected_file(
+            &client,
+            &req.source,
+            &req.project_id,
+            &req.version_id,
+            key,
+            (name, &req.download_url),
+            validate_filename,
+        )
+        .await?
+    };
     let temp = TaskDir::create(std::env::temp_dir().join("craftshelf-downloads"))?;
     let path = temp.path.join(name);
-    download_to_temp_file(
-        &client,
-        &req.download_url,
-        &path,
-        expected,
-        (idx, total),
-        None,
-        progress,
-    )
-    .await?;
-    let icon = match req
-        .icon_url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty() && req.project_type == "mod")
-    {
-        Some(url) => fetch_market_icon(&client, url).await,
-        None => None,
-    };
-    let _guard = storage.begin_write()?;
-    if req.project_type != "mod" {
-        install_resource(req, &path)?;
-        return Ok(None);
-    }
-    let mut info = ingest(storage, &path, required, req.loader.as_deref())?;
-    if !info.has_icon {
-        if let Some(bytes) = icon {
-            info.has_icon = storage.store_icon(&info.hash, &bytes).is_ok();
+    let sha256 = download_to_temp_file(job, &req.download_url, &path, expected, position).await?;
+    job.task.wait_if_paused().await?;
+    let (info, icon) = if req.project_type == "mod" {
+        let (mut info, mut icon) = parse_download(&path, required, req.loader.as_deref())?;
+        info.hash = sha256;
+        if icon.is_none() {
+            if let Some(url) = req.icon_url.as_deref() {
+                icon = fetch_market_icon(job, &client, url).await;
+            }
         }
-    }
-    db.upsert_mod(&info)?;
-    if req.target_kind == "preset" {
-        db.add_mod_to_preset(
-            req.target_preset_id.as_deref().unwrap_or_default(),
-            &info.hash,
-            name,
-            true,
-        )?;
-    } else if req.target_kind == "version" {
-        storage.materialize_blob(
-            &info.hash,
-            &valid_dir(req.target_mods_dir.as_deref())?.join(name),
-        )?;
-    }
-    Ok(Some(info))
+        (Some(info), icon)
+    } else {
+        (None, None)
+    };
+    Ok(StagedInstall {
+        source: Some(temp),
+        info,
+        name: name.clone(),
+        icon,
+    })
 }
 
-async fn install_dependency<F: Fn(ProgressEvent)>(
+async fn stage_dependency(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     req: &InstallMarketItemRequest,
     dep: &crate::models::ResolvedDependencyItem,
     key: Option<&str>,
     required: Option<&str>,
-    (idx, total, progress): (usize, usize, &F),
-) -> AppResult<ModInfo> {
+    position: (usize, usize),
+) -> AppResult<StagedInstall> {
+    job.task.wait_if_paused().await?;
     let missing = || AppError::InvalidInput(format!("依赖 {} 缺少安装信息", dep.name));
     if dep.status == "in_library" {
         let hash = dep.local_mod_hash.as_deref().ok_or_else(missing)?;
-        let _guard = storage.begin_write()?;
-        return crate::core::dep_resolver::reuse_checked(
+        let info = crate::core::dep_resolver::check_reuse(
             db,
             storage,
             hash,
-            &req.target_kind,
-            req.target_preset_id.as_deref(),
-            req.target_mods_dir.as_deref(),
             required,
             req.loader.as_deref(),
-        );
+        )?;
+        return Ok(StagedInstall {
+            source: None,
+            name: info.default_file_name.clone(),
+            info: Some(info),
+            icon: None,
+        });
     }
     let sub = InstallMarketItemRequest {
         source: dep.source.clone(),
@@ -2230,33 +2236,28 @@ async fn install_dependency<F: Fn(ProgressEvent)>(
         loader: req.loader.clone(),
         mc_version: req.mc_version.clone(),
     };
-    install_single(db, storage, &sub, key, required, (idx, total, progress))
-        .await?
-        .ok_or_else(missing)
+    stage_single(job, &sub, key, required, position).await
 }
 
-pub async fn install_market_item<F>(
+pub(crate) async fn install_market_item(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     req: &InstallMarketItemRequest,
     cf_api_key: Option<&str>,
-    on_progress: F,
-) -> AppResult<InstallMarketItemResult>
-where
-    F: Fn(ProgressEvent),
-{
+) -> AppResult<InstallMarketItemResult> {
     use crate::core::dep_resolver::{
         is_builtin_mod_id, resolve_market_dependencies, try_search_by_mod_id, LocalInstallIndex,
     };
     use crate::models::ResolveDependenciesRequest;
     let start = Instant::now();
     validate_install(req)?;
-    let mut installed_files = Vec::new();
+    let mut installed_files: Vec<String> = Vec::new();
     let mut skipped_existing = 0;
     let mut reused_from_library = 0;
     let mut auto_discovered_from_jar = Vec::new();
     let mut unresolved_dependencies = Vec::new();
-    let mut parsed = Vec::new();
+    let mut staged = Vec::new();
     let audit = req.install_dependencies && req.project_type == "mod";
     let deps = if !audit {
         Vec::new()
@@ -2264,6 +2265,8 @@ where
         selected.clone()
     } else {
         resolve_market_dependencies(
+            &job.scheduler,
+            Some(&job.task),
             db,
             &ResolveDependenciesRequest {
                 source: req.source.clone(),
@@ -2294,12 +2297,11 @@ where
     }
     let mut seen = HashSet::from([req.download_url.clone()]);
     let total = deps.len() + 1;
-    if let Some(info) =
-        install_single(db, storage, req, cf_api_key, None, (1, total, &on_progress)).await?
-    {
-        parsed.push(info);
-    }
-    installed_files.push(req.file_name.clone());
+    staged.push((
+        stage_single(job, req, cf_api_key, None, (1, total)).await?,
+        None,
+    ));
+
     for (i, dep) in deps.iter().enumerate() {
         if dep.status == "installed"
             || dep
@@ -2314,21 +2316,12 @@ where
             unresolved_dependencies.push(dep.name.clone());
             continue;
         }
-        let info = install_dependency(
-            db,
-            storage,
-            req,
-            dep,
-            cf_api_key,
-            None,
-            (i + 2, total, &on_progress),
-        )
-        .await?;
-        reused_from_library += usize::from(dep.status == "in_library");
-        installed_files.push(info.default_file_name.clone());
-        parsed.push(info);
+        let item =
+            stage_dependency(job, db, storage, req, dep, cf_api_key, None, (i + 2, total)).await?;
+        staged.push((item, None));
     }
     if audit {
+        let parsed: Vec<_> = staged.iter().filter_map(|(s, _)| s.info.clone()).collect();
         let mut index = LocalInstallIndex::try_build(
             db,
             &req.target_kind,
@@ -2358,7 +2351,10 @@ where
                 {
                     continue;
                 }
+                job.task.wait_if_paused().await?;
                 let result = try_search_by_mod_id(
+                    &job.scheduler,
+                    Some(&job.task),
                     id,
                     &parent.name,
                     req.mc_version.as_deref(),
@@ -2378,27 +2374,38 @@ where
                         continue;
                     }
                 };
-                match install_dependency(
-                    db,
-                    storage,
-                    req,
-                    &dep,
-                    cf_api_key,
-                    Some(id),
-                    (1, 1, &on_progress),
-                )
-                .await
+                match stage_dependency(job, db, storage, req, &dep, cf_api_key, Some(id), (1, 1))
+                    .await
                 {
-                    Ok(info) => {
-                        index.mark_info(&info, req.loader.as_deref());
-                        reused_from_library += usize::from(dep.status == "in_library");
-                        auto_discovered_from_jar.push(dep.name);
-                        installed_files.push(info.default_file_name);
+                    Ok(item) => {
+                        if let Some(info) = &item.info {
+                            index.mark_info(info, req.loader.as_deref());
+                        }
+                        staged.push((item, Some(dep.name)));
                     }
                     Err(err) => unresolved_dependencies.push(format!("{id} ({err})")),
                 }
             }
         }
+    }
+    job.commit().await?;
+    for (item, optional) in staged {
+        let name = item.name.clone();
+        let reused = item.source.is_none();
+        match item.commit(db, storage, req) {
+            Ok(_) => {
+                reused_from_library += usize::from(reused);
+                installed_files.push(name);
+                if let Some(dep) = optional {
+                    auto_discovered_from_jar.push(dep);
+                }
+            }
+            Err(e) if optional.is_some() => unresolved_dependencies.push(format!("{name} ({e})")),
+            Err(e) => return Err(e),
+        }
+    }
+    for msg in &unresolved_dependencies {
+        job.failure(msg);
     }
     let dependencies_installed = installed_files.len() - 1;
     let synced_to_game =
@@ -2682,18 +2689,14 @@ fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult
     })
 }
 
-pub async fn apply_preset_updates<F>(
+pub(crate) async fn apply_preset_updates(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     preset_id: &str,
     items: &[ApplyUpdateItem],
-    on_progress: F,
-) -> AppResult<ApplyUpdatesResult>
-where
-    F: Fn(ProgressEvent),
-{
+) -> AppResult<ApplyUpdatesResult> {
     let start = Instant::now();
-    let client = build_client()?;
     let selected: HashSet<_> = items
         .iter()
         .filter(|i| {
@@ -2712,8 +2715,10 @@ where
         verified.insert(item.mod_hash.as_str(), (old_sha, doc));
     }
     let mut updated_count = 0;
+    let mut staged = Vec::new();
     let mut failed_items = Vec::new();
     for (idx, item) in items.iter().enumerate() {
+        job.task.wait_if_paused().await?;
         let result: AppResult<()> = async {
             validate_filename(&item.file_name)?;
             validate_url(&item.download_url)?;
@@ -2740,21 +2745,37 @@ where
             }
             let temp = TaskDir::create(std::env::temp_dir().join("craftshelf-updates"))?;
             let path = temp.path.join(&item.file_name);
-            download_to_temp_file(
-                &client,
+            let sha256 = download_to_temp_file(
+                job,
                 &item.download_url,
                 &path,
                 expected,
                 (idx + 1, items.len()),
-                None,
-                &on_progress,
             )
             .await?;
-            let _guard = storage.begin_write()?;
-            let info = ingest(storage, &path, None, None)?;
-            swap_update(db, preset_id, &item.old_mod_hash, &info)
+            staged.push((item, temp, sha256));
+            Ok(())
         }
         .await;
+        if let Err(e) = result {
+            failed_items.push(format!("{}: {e}", item.file_name));
+        }
+    }
+    job.commit().await?;
+    for (item, temp, sha256) in staged {
+        let result = (|| -> AppResult<()> {
+            let _guard = storage.begin_write()?;
+            let path = temp.path.join(&item.file_name);
+            let (mut info, icon) = parse_download(&path, None, None)?;
+            info.hash = storage
+                .store_blob_from_reader(&mut File::open(path)?, MAX_DOWNLOAD, Some(&sha256))?
+                .0;
+            if let Some(icon) = icon {
+                storage.store_icon(&info.hash, &icon)?;
+            }
+            db.upsert_mod(&info)?;
+            swap_update(db, preset_id, &item.old_mod_hash, &info)
+        })();
         match result {
             Ok(()) => updated_count += 1,
             Err(e) => failed_items.push(format!("{}: {e}", item.file_name)),
@@ -2766,6 +2787,9 @@ where
         }
     }
 
+    for msg in &failed_items {
+        job.failure(msg);
+    }
     Ok(ApplyUpdatesResult {
         updated_count,
         failed_items,
@@ -2875,24 +2899,15 @@ fn install_resource(req: &InstallMarketItemRequest, path: &Path) -> AppResult<()
     Ok(())
 }
 
-fn check_download_cancel(cancel: Option<&AtomicBool>) -> AppResult<()> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(AppError::Cancelled("整合包下载已取消".into()));
-    }
-    Ok(())
-}
-
-pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
+pub(crate) async fn download_market_modpack(
+    job: &DownloadJob,
     db: Arc<Database>,
     storage: Arc<CasStorage>,
-    cancel_flag: Arc<AtomicBool>,
     req: DownloadMarketModpackRequest,
     cf_key: Option<&str>,
-    progress: F,
 ) -> AppResult<ModpackPreview> {
-    let cancel = Some(cancel_flag.as_ref());
-    check_download_cancel(cancel)?;
-    let client = build_client()?;
+    let permit = job.permit().await?;
+    let client = scheduled_client(&job.scheduler)?;
     let expected = expected_file(
         &client,
         &req.source,
@@ -2903,7 +2918,8 @@ pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
         validate_modpack_filename,
     )
     .await?;
-    check_download_cancel(cancel)?;
+    drop(permit);
+    job.task.wait_if_paused().await?;
     storage.ensure_writable()?;
     let root = storage.data_dir().join("tmp_modpacks");
     fs::create_dir_all(&root)?;
@@ -2914,24 +2930,15 @@ pub async fn download_market_modpack<F: Fn(ProgressEvent)>(
     let marker = temp.path.join(".partial");
     File::create_new(&marker)?;
     let path = temp.path.join(&req.file_name);
-    download_to_temp_file(
-        &client,
-        &req.download_url,
-        &path,
-        expected,
-        (1, 1),
-        cancel,
-        &progress,
-    )
-    .await?;
-    check_download_cancel(cancel)?;
+    download_to_temp_file(job, &req.download_url, &path, expected, (1, 1)).await?;
+    job.task.wait_if_paused().await?;
     let preview = tauri::async_runtime::spawn_blocking(move || {
         let _guard = storage.begin_write()?;
         super::modpack::installer::preview_modpack(&db, &storage, &path)
     })
     .await
     .map_err(|err| AppError::Other(format!("预览整合包异常: {err}")))??;
-    check_download_cancel(cancel)?;
+    job.commit().await?;
     fs::remove_file(marker)?;
     // Keep verified market identity with the temporary archive through the preview dialog.
     fs::write(temp.path.join(".origin.json"), serde_json::to_vec(&req)?)?;
@@ -3217,52 +3224,31 @@ mod link_install_tests {
     }
 
     #[test]
-    fn streamed_archive_requires_size_hash_zip_and_checks_cancellation() {
-        let tmp = tempdir().unwrap();
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        writer
-            .start_file(
-                "modrinth.index.json",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-        writer.write_all(b"{}").unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
-        let digest = |data: &[u8]| hex::encode(Sha512::digest(data));
-        let verify = |data: &[u8], size, hash, cancel: bool| {
-            let dir = TaskDir::create(tmp.path().to_owned()).unwrap();
-            let dest = dir.path.join("test.mrpack");
-            let response = tauri::http::Response::new(data.to_vec()).into();
+    fn market_rejects_oversize_and_pack_only_hosts_before_scheduling() {
+        let dir = tempdir().unwrap();
+        let job = DownloadJob::test(dir.path());
+        let dest = dir.path().join("pack.zip");
+        let valid = "https://cdn.modrinth.com/pack.zip";
+        for (url, size) in [
+            (valid, 0),
+            (valid, MAX_DOWNLOAD + 1),
+            ("https://github.com/example/pack.zip", 1),
+        ] {
             let expected = Expected {
                 size,
-                sha512: Some(hash),
-                ..Expected::default()
+                ..Default::default()
             };
-            let flag = AtomicBool::new(false);
-            let result = tauri::async_runtime::block_on(write_verified_archive(
-                response,
+            let result = tauri::async_runtime::block_on(download_to_temp_file(
+                &job,
+                url,
                 &dest,
                 expected,
-                1,
-                1,
-                Some(&flag),
-                &|_| flag.store(cancel, Ordering::Relaxed),
+                (1, 1),
             ));
-            if result.is_ok() {
-                assert_eq!(fs::read(dest).unwrap(), data);
-            }
-            result
-        };
-        let size = bytes.len() as u64;
-        verify(&bytes, size, digest(&bytes), false).unwrap();
-        assert!(verify(&bytes, size + 1, digest(&bytes), false).is_err());
-        assert!(verify(&bytes, size - 1, digest(&bytes), false).is_err());
-        assert!(verify(&bytes, size, digest(b"wrong"), false).is_err());
-        assert!(verify(b"html", 4, digest(b"html"), false).is_err());
-        assert!(matches!(
-            verify(&bytes, size, digest(&bytes), true),
-            Err(AppError::Cancelled(_))
-        ));
+            assert!(matches!(result, Err(AppError::InvalidInput(_))));
+        }
+        assert_eq!(job.scheduler.peak_active_count(), 0);
+        assert!(!dest.exists());
     }
 
     #[test]
@@ -3275,14 +3261,10 @@ mod link_install_tests {
             "downloadUrl":"https://cdn.modrinth.com/p.mrpack"
         }))
         .unwrap();
-        let result = tauri::async_runtime::block_on(download_market_modpack(
-            db,
-            storage,
-            Arc::new(AtomicBool::new(true)),
-            req,
-            None,
-            |_| panic!("unexpected progress"),
-        ));
+        let job = DownloadJob::test(tmp.path());
+        job.cancel_for_test();
+        let result =
+            tauri::async_runtime::block_on(download_market_modpack(&job, db, storage, req, None));
         assert!(matches!(result, Err(AppError::Cancelled(_))));
         assert!(!tmp.path().join("tmp_modpacks").exists());
     }

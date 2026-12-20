@@ -1,4 +1,9 @@
+use super::download_scheduler::{
+    DownloadOutcome, DownloadPolicy, DownloadRequest, DownloadScheduler, ExpectedHash,
+    ProgressCallback, ProxyMode, TargetLockGuard,
+};
 use super::game_launcher::maven_name_to_rel_path;
+use super::task_manager::{TaskHandle, TaskStatus};
 use super::version_scanner::{safe_join_under, validate_version_id, version_dir};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -11,7 +16,9 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,30 +37,44 @@ const MAX_INSTALLER_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHECKSUM_BODY_BYTES: usize = 1024;
 const INSTALLER_CHECKSUM_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn build_client() -> AppResult<Client> {
-    build_client_with_redirect(None)
+fn catalog_client(scheduler: Option<&DownloadScheduler>) -> AppResult<Client> {
+    let policy = scheduler.map(DownloadScheduler::policy).unwrap_or_default();
+    Ok(policy.build_client(crate::core::app_config::HTTP_USER_AGENT)?)
 }
 
-pub(crate) fn build_installer_client() -> AppResult<Client> {
-    build_client_with_redirect(Some(build_installer_redirect_policy()))
+// Business-specific redirect policies must also respect the scheduler proxy settings.
+pub(crate) fn with_download_proxy(
+    builder: reqwest::ClientBuilder,
+    policy: &DownloadPolicy,
+) -> AppResult<reqwest::ClientBuilder> {
+    policy.validate()?;
+    Ok(match policy.proxy_mode {
+        ProxyMode::Direct => builder.no_proxy(),
+        ProxyMode::System => super::yggdrasil_auth::apply_system_proxy(builder),
+        ProxyMode::Custom => {
+            let url = super::download_scheduler::validate_proxy_url(
+                policy.custom_proxy_url.as_deref().unwrap_or_default(),
+            )?;
+            builder.proxy(
+                reqwest::Proxy::all(url)
+                    .map_err(|_| AppError::ProxyError("代理地址无效".into()))?
+                    .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,[::1]")),
+            )
+        }
+    })
 }
 
-fn build_client_with_redirect(redirect: Option<reqwest::redirect::Policy>) -> AppResult<Client> {
-    let mut builder = Client::builder()
+fn build_installer_client(policy: &DownloadPolicy, official_only: bool) -> AppResult<Client> {
+    let builder = Client::builder()
         .user_agent(crate::core::app_config::HTTP_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120));
-    if let Some(policy) = redirect {
-        builder = builder.redirect(policy);
-    }
-    if let Some(proxy_url) = crate::core::marketplace::detect_windows_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder
+        .read_timeout(Duration::from_secs(60))
+        .gzip(false)
+        .referer(false)
+        .redirect(build_installer_redirect_policy(official_only));
+    with_download_proxy(builder, policy)?
         .build()
-        .map_err(|e| AppError::Other(format!("初始化 HTTP 客户端失败: {e}")))
+        .map_err(|e| AppError::Other(format!("初始化安装器客户端失败: {e}")))
 }
 
 /// Validate a single redirect hop for installer downloads:
@@ -70,8 +91,19 @@ pub(crate) fn installer_redirect_action(
     validate_installer_final_url(target_url)
 }
 
-pub(crate) fn build_installer_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+fn official_maven_url(url: &reqwest::Url) -> bool {
+    validate_installer_final_url(url).is_ok()
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| OFFICIAL_MAVEN_CHECKSUM_HOSTS.contains(&host))
+}
+
+fn build_installer_redirect_policy(official_only: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if official_only && !official_maven_url(attempt.url()) {
+            return attempt.error("无官方摘要时禁止跨至第三方安装器源");
+        }
         if let Err(err) = installer_redirect_action(attempt.url(), attempt.previous().len()) {
             return attempt.error(err);
         }
@@ -251,6 +283,12 @@ fn file_sha256(path: &Path) -> AppResult<String> {
 }
 
 pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
+    verify_file(path, meta, None)
+}
+
+// Scheduled downloads already hash every byte, including any resumed prefix.
+// Reuse those digests to avoid rereading every asset and the entire client JAR.
+fn verify_file(path: &Path, meta: &Value, outcome: Option<&DownloadOutcome>) -> AppResult<bool> {
     let size = meta
         .get("size")
         .map(|v| {
@@ -279,16 +317,27 @@ pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
         return Ok(false);
     }
     let len = fs::metadata(path)?.len();
-    if size.is_some_and(|s| s != len) || (len == 0 && size != Some(0)) {
+    if outcome.is_some_and(|o| o.bytes_written != len)
+        || size.is_some_and(|s| s != len)
+        || (len == 0 && size != Some(0))
+    {
         return Ok(false);
     }
     if let Some(hash) = sha256 {
-        if !file_sha256(path)?.eq_ignore_ascii_case(hash) {
+        let actual = match outcome {
+            Some(o) => o.sha256.as_str(),
+            None => &file_sha256(path)?,
+        };
+        if !actual.eq_ignore_ascii_case(hash) {
             return Ok(false);
         }
     }
     if let Some(hash) = sha {
-        if !file_sha1(path)?.eq_ignore_ascii_case(hash) {
+        let actual = match outcome {
+            Some(o) => o.sha1.as_str(),
+            None => &file_sha1(path)?,
+        };
+        if !actual.eq_ignore_ascii_case(hash) {
             return Ok(false);
         }
     }
@@ -357,46 +406,222 @@ pub(crate) fn urls_for(url: &str, mirror: &str) -> Vec<String> {
     ordered_urls(url.into(), rewrite_url_for_mirror(url, "bmclapi"), mirror)
 }
 
-pub(crate) async fn download<F: Fn(ProgressEvent)>(
-    client: &Client,
-    urls: &[String],
-    dest: &Path,
-    meta: &Value,
-    task: &str,
-    label: &str,
-    on_progress: &F,
-) -> AppResult<()> {
-    download_cancellable(client, urls, dest, meta, task, label, None, on_progress).await
+/// A single scheduler and control signals follow a job across all its downloads.
+pub(crate) struct DownloadContext {
+    pub scheduler: Arc<DownloadScheduler>,
+    pub cancel: Arc<AtomicBool>,
+    pub pause: Option<Arc<AtomicBool>>,
+    task: Option<Arc<TaskHandle>>,
 }
 
-pub(crate) async fn download_cancellable<F: Fn(ProgressEvent)>(
-    client: &Client,
-    urls: &[String],
-    dest: &Path,
-    meta: &Value,
-    task: &str,
-    label: &str,
-    cancel_flag: Option<&AtomicBool>,
-    on_progress: &F,
-) -> AppResult<()> {
-    let mut errors = Vec::new();
-    for url in urls.iter().filter(|u| !u.is_empty()) {
-        check_cancelled(cancel_flag)?;
-        match download_file_stream(client, url, dest, meta, task, label, cancel_flag, on_progress)
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                check_cancelled(cancel_flag)?;
-                errors.push(err.to_string());
+impl DownloadContext {
+    pub fn managed(scheduler: &Arc<DownloadScheduler>, task: &Arc<TaskHandle>) -> Self {
+        Self {
+            scheduler: scheduler.clone(),
+            cancel: task.cancel_flag(),
+            pause: Some(task.pause_flag()),
+            task: Some(task.clone()),
+        }
+    }
+
+    pub fn standalone(scheduler: Arc<DownloadScheduler>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            scheduler,
+            cancel,
+            pause: None,
+            task: None,
+        }
+    }
+
+    pub async fn checkpoint(&self) -> AppResult<()> {
+        if let Some(task) = &self.task {
+            task.wait_if_paused().await?;
+        }
+        check_cancelled(Some(&self.cancel))
+    }
+
+    pub async fn begin_commit(&self) -> AppResult<()> {
+        loop {
+            self.checkpoint().await?;
+            let Some(task) = &self.task else {
+                return Ok(());
+            };
+            match task.try_set_status(TaskStatus::Committing, None) {
+                Err(AppError::InvalidInput(_)) if task.is_paused() => continue,
+                Err(_) if task.is_cancelled() => {
+                    return Err(AppError::Cancelled("任务已取消".into()))
+                }
+                result => return result,
             }
         }
     }
-    Err(AppError::Other(format!(
-        "下载失败 {}：{}",
-        dest.display(),
-        errors.join("；")
-    )))
+
+    // Keep the partial path stable across fresh staging directories. The lease
+    // covers validation and consumption after the scheduler releases its own lock.
+    pub async fn stage(&self, dir: &Path, scope: &str) -> AppResult<(TargetLockGuard, TempFile)> {
+        self.checkpoint().await?;
+        let key = hex::encode(Sha256::digest(scope.as_bytes()));
+        let path = safe_join_under(dir, &format!(".craftshelf-{key}.download"))?;
+        let lease_path = safe_join_under(dir, &format!(".craftshelf-{key}.lease"))?;
+        let lease = self.scheduler.acquire_target_lock(&lease_path).await;
+        self.checkpoint().await?;
+        Ok((lease, TempFile(path)))
+    }
+
+    pub async fn transfer(
+        &self,
+        client: &Client,
+        request: DownloadRequest,
+        limit: Option<u64>,
+        progress: Option<&ProgressCallback<'_>>,
+    ) -> AppResult<DownloadOutcome> {
+        self.checkpoint().await?;
+        let outcome = if let Some(limit) = limit {
+            // Abort only this source on overflow. TaskManager owns the shared cancel flag.
+            use std::future::{poll_fn, Future};
+            let stop = AtomicBool::new(false);
+            let report = |done: u64, total: Option<u64>| {
+                if done > limit || total.is_some_and(|size| size > limit) {
+                    stop.store(true, Ordering::Release);
+                } else if let Some(cb) = progress {
+                    cb(done, total);
+                }
+            };
+            let mut transfer = std::pin::pin!(self.scheduler.download_with_pause(
+                client,
+                request,
+                &stop,
+                self.pause.as_deref(),
+                Some(&report)
+            ));
+            let result = poll_fn(|cx| {
+                if self.cancel.load(Ordering::Acquire) {
+                    stop.store(true, Ordering::Release);
+                }
+                transfer.as_mut().poll(cx)
+            })
+            .await;
+            check_cancelled(Some(&self.cancel))?;
+            if stop.load(Ordering::Acquire) {
+                return Err(AppError::InvalidInput(format!(
+                    "下载文件超出安全上限 ({limit} 字节)"
+                )));
+            }
+            result?
+        } else {
+            self.scheduler
+                .download_with_pause(
+                    client,
+                    request,
+                    &self.cancel,
+                    self.pause.as_deref(),
+                    progress,
+                )
+                .await?
+        };
+        self.checkpoint().await?;
+        Ok(outcome)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download<F: Fn(ProgressEvent) + Sync>(
+    ctx: &DownloadContext,
+    client: &Client,
+    urls: &[String],
+    dest: &Path,
+    meta: &Value,
+    task: &str,
+    label: &str,
+    on_progress: &F,
+    stage_dir: Option<&Path>,
+) -> AppResult<()> {
+    let mut urls = urls.iter().filter(|url| !url.is_empty()).cloned();
+    let url = urls
+        .next()
+        .ok_or_else(|| AppError::InvalidInput("缺少下载地址".into()))?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("缺少下载目录".into()))?;
+    fs::create_dir_all(parent)?;
+    let expected_hash = meta
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(|h| ExpectedHash::Sha256(h.into()))
+        .or_else(|| {
+            meta.get("sha1")
+                .or_else(|| meta.get("hash"))
+                .and_then(Value::as_str)
+                .map(|h| ExpectedHash::Sha1(h.into()))
+        });
+    let installer = meta["installer"] == true;
+    // Never reuse partial bytes fetched under the less restrictive mirror
+    // redirect policy for an official-only, structure-checked installer.
+    let scope = if installer && expected_hash.is_none() {
+        format!("official-only:{url}")
+    } else {
+        url.clone()
+    };
+    let (_lease, tmp) = ctx.stage(stage_dir.unwrap_or(parent), &scope).await?;
+    let request = DownloadRequest {
+        id: tmp.0.to_string_lossy().into_owned(),
+        url,
+        dest_path: tmp.0.clone(),
+        expected_hash,
+        expected_size: meta.get("size").and_then(Value::as_u64),
+        label: if label.is_empty() {
+            dest.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            label.into()
+        },
+        verify_zip: installer
+            || meta["verifyZip"] == true
+            || dest
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar")),
+        headers: vec![],
+        mirror_urls: urls.collect(),
+    };
+    let last = std::sync::Mutex::new(Instant::now());
+    let progress = |done: u64, total: Option<u64>| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        if done != 0 && Some(done) != total && last.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        *last = Instant::now();
+        let total = total.unwrap_or(0) as usize;
+        on_progress(ProgressEvent::new(
+            task,
+            done as usize / 1024,
+            (total.max(done as usize) / 1024).max(1),
+            format_download_progress_label(label, done as usize, total),
+        ));
+    };
+    let outcome = ctx
+        .transfer(
+            client,
+            request,
+            installer.then_some(MAX_INSTALLER_DOWNLOAD_BYTES),
+            if task.is_empty() {
+                None
+            } else {
+                Some(&progress)
+            },
+        )
+        .await?;
+    // Also enforce combined SHA-1/SHA-256, non-empty files and loader target metadata.
+    if !verify_file(&tmp.0, meta, Some(&outcome))? {
+        return Err(AppError::HashMismatch(format!(
+            "下载内容校验失败：{}",
+            dest.display()
+        )));
+    }
+    ctx.checkpoint().await?;
+    fs::rename(&tmp.0, dest)?;
+    Ok(())
 }
 
 fn format_download_progress_label(label: &str, downloaded: usize, total: usize) -> String {
@@ -422,136 +647,48 @@ fn format_download_progress_label(label: &str, downloaded: usize, total: usize) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_file_stream<F>(
-    client: &Client,
-    url: &str,
-    dest: &Path,
-    meta: &Value,
-    task: &str,
-    label: &str,
-    cancel_flag: Option<&AtomicBool>,
-    on_progress: &F,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent),
-{
-    check_cancelled(cancel_flag)?;
-    if meta["installer"] == true {
-        validate_installer_url(url)?;
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let resp = client.get(url).send().await.map_err(|e| {
-        let detail = std::error::Error::source(&e)
-            .map(|s| format!("{e}: {s}"))
-            .unwrap_or_else(|| e.to_string());
-        AppError::Other(format!("下载失败 ({url}): {detail}"))
-    })?;
-    if meta["installer"] == true {
-        validate_installer_final_url(resp.url())?;
-    }
-    if !resp.status().is_success() {
-        return Err(AppError::Other(format!(
-            "下载响应异常 HTTP {} ({url})",
-            resp.status()
-        )));
-    }
-    let total = resp.content_length().unwrap_or(0) as usize;
-    if meta["installer"] == true && resp.content_length().is_some_and(|cl| cl > MAX_INSTALLER_DOWNLOAD_BYTES) {
-        return Err(AppError::InvalidInput(format!(
-            "加载器安装包体积超出安全上限 ({MAX_INSTALLER_DOWNLOAD_BYTES} 字节)"
-        )));
-    }
-    let tmp = TempFile(dest.with_file_name(format!("{}.dl.tmp", Uuid::new_v4())));
-    let mut file = File::create_new(&tmp.0)?;
-    let mut downloaded = 0usize;
-    let mut stream = resp.bytes_stream();
-    let mut last_emit = Instant::now();
-
-    if !task.is_empty() {
-        on_progress(ProgressEvent::new(
-            task,
-            0,
-            if total > 0 { (total / 1024).max(1) } else { 100 },
-            format_download_progress_label(label, 0, total),
-        ));
-    }
-
-    while let Some(chunk) = stream.next().await {
-        check_cancelled(cancel_flag)?;
-        let bytes = chunk.map_err(|e| AppError::Other(format!("读取下载流失败: {e}")))?;
-        downloaded = downloaded.saturating_add(bytes.len());
-        if meta["installer"] == true && downloaded as u64 > MAX_INSTALLER_DOWNLOAD_BYTES {
-            return Err(AppError::InvalidInput(format!(
-                "加载器安装包体积超出安全上限 ({MAX_INSTALLER_DOWNLOAD_BYTES} 字节)"
-            )));
-        }
-        file.write_all(&bytes)?;
-        if !task.is_empty() && last_emit.elapsed() >= Duration::from_millis(120) {
-            on_progress(ProgressEvent::new(
-                task,
-                downloaded / 1024,
-                if total > 0 {
-                    (total / 1024).max(1)
-                } else {
-                    (downloaded / 1024).max(1)
-                },
-                format_download_progress_label(label, downloaded, total),
-            ));
-            last_emit = Instant::now();
-        }
-    }
-    file.flush()?;
-    drop(file);
-    if !task.is_empty() {
-        let final_units = if total > 0 {
-            (total / 1024).max(1)
-        } else {
-            (downloaded / 1024).max(1)
-        };
-        on_progress(ProgressEvent::new(
-            task,
-            final_units,
-            final_units,
-            format_download_progress_label(label, downloaded, total),
-        ));
-    }
-    check_cancelled(cancel_flag)?;
-    if !verified(&tmp.0, meta)? {
-        return Err(AppError::Other(format!("下载内容校验失败：{url}")));
-    }
-    fs::rename(&tmp.0, dest)?;
-    Ok(())
-}
-
-pub(crate) async fn fetch_json(client: &Client, urls: &[String]) -> AppResult<Value> {
-    fetch_json_cancellable(client, urls, None).await
-}
-
-async fn fetch_json_cancellable(
+// Installation metadata is a downloadable artifact too. Validate JSON before
+// accepting a mirror response and keep the transfer eligible for resume.
+pub(crate) async fn fetch_json_cancellable(
     client: &Client,
     urls: &[String],
-    cancel: Option<&AtomicBool>,
+    job: Option<(&DownloadContext, &Path)>,
 ) -> AppResult<Value> {
-    let mut errors = vec![];
+    let mut errors = Vec::new();
     for url in urls {
-        check_cancelled(cancel)?;
-        let result = async {
-            client
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
+        let result: AppResult<Value> = async {
+            if let Some((ctx, root)) = job {
+                ctx.checkpoint().await?;
+                let (_lease, tmp) = ctx.stage(root, url).await?;
+                let request = DownloadRequest {
+                    id: tmp.0.to_string_lossy().into_owned(),
+                    url: url.clone(),
+                    dest_path: tmp.0.clone(),
+                    label: "版本元数据".into(),
+                    ..Default::default()
+                };
+                ctx.transfer(client, request, Some(MAX_INSTALLER_JSON_BYTES), None)
+                    .await?;
+                Ok(serde_json::from_reader(std::io::BufReader::new(
+                    File::open(&tmp.0)?,
+                ))?)
+            } else {
+                client
+                    .get(url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| AppError::Other(e.to_string()))?
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| AppError::Other(e.to_string()))
+            }
         }
         .await;
-        check_cancelled(cancel)?;
         match result {
-            Ok(v) => return Ok(v),
-            Err(e) => errors.push(format!("{url}：{e}")),
+            Ok(doc) => return Ok(doc),
+            Err(e @ AppError::Cancelled(_)) => return Err(e),
+            Err(err) => errors.push(err.to_string()),
         }
     }
     Err(AppError::Other(format!(
@@ -560,14 +697,19 @@ async fn fetch_json_cancellable(
     )))
 }
 
-pub async fn fetch_remote_mc_versions(mirror: &str) -> AppResult<Vec<RemoteMcVersion>> {
-    fetch_mc_versions(&build_client()?, mirror, None).await
+pub async fn fetch_remote_mc_versions(
+    mirror: &str,
+    scheduler: &DownloadScheduler,
+) -> AppResult<Vec<RemoteMcVersion>> {
+    let client = catalog_client(Some(scheduler))?;
+    let _permit = scheduler.acquire_permit().await;
+    fetch_mc_versions(&client, mirror, None).await
 }
 
-async fn fetch_mc_versions(
+pub(crate) async fn fetch_mc_versions(
     client: &Client,
     mirror: &str,
-    cancel: Option<&AtomicBool>,
+    job: Option<(&DownloadContext, &Path)>,
 ) -> AppResult<Vec<RemoteMcVersion>> {
     let doc = fetch_json_cancellable(
         client,
@@ -575,7 +717,7 @@ async fn fetch_mc_versions(
             "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
             mirror,
         ),
-        cancel,
+        job,
     )
     .await?;
     if !doc["versions"].is_array() {
@@ -614,14 +756,22 @@ async fn fetch_mc_versions(
 }
 
 pub async fn fetch_remote_addons(mirror: &str, mc_version: &str) -> AppResult<RemoteAddonsBundle> {
-    let client = build_client()?;
+    fetch_addon_catalog(mirror, mc_version, None).await
+}
+
+pub(crate) async fn fetch_addon_catalog(
+    mirror: &str,
+    mc_version: &str,
+    scheduler: Option<&DownloadScheduler>,
+) -> AppResult<RemoteAddonsBundle> {
+    let client = catalog_client(scheduler)?;
     validate_version_id(mc_version)?;
     let (fabric, quilt, forge, neoforge, optifine) = futures_util::try_join!(
-        fetch_options(&client, mirror, mc_version, "fabric"),
-        fetch_options(&client, mirror, mc_version, "quilt"),
-        fetch_options(&client, mirror, mc_version, "forge"),
-        fetch_options(&client, mirror, mc_version, "neoforge"),
-        fetch_options(&client, mirror, mc_version, "optifine")
+        fetch_options(scheduler, &client, mirror, mc_version, "fabric"),
+        fetch_options(scheduler, &client, mirror, mc_version, "quilt"),
+        fetch_options(scheduler, &client, mirror, mc_version, "forge"),
+        fetch_options(scheduler, &client, mirror, mc_version, "neoforge"),
+        fetch_options(scheduler, &client, mirror, mc_version, "optifine")
     )?;
     Ok(RemoteAddonsBundle {
         mc_version: mc_version.into(),
@@ -775,17 +925,18 @@ fn optifine_sort_key(item: &Value) -> (Vec<NatToken>, bool, u64) {
     } else {
         format!("{t}_{p}")
     };
-    if let Some((base, suffix)) = combined
-        .rsplit_once('_')
-        .filter(|(_, r)| r.get(..3).is_some_and(|pre| pre.eq_ignore_ascii_case("pre")))
-    {
-        let preview_num = suffix[3..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .fold(0u64, |acc, c| {
-                acc.saturating_mul(10)
-                    .saturating_add(c.to_digit(10).unwrap_or(0) as u64)
-            });
+    if let Some((base, suffix)) = combined.rsplit_once('_').filter(|(_, r)| {
+        r.get(..3)
+            .is_some_and(|pre| pre.eq_ignore_ascii_case("pre"))
+    }) {
+        let preview_num =
+            suffix[3..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .fold(0u64, |acc, c| {
+                    acc.saturating_mul(10)
+                        .saturating_add(c.to_digit(10).unwrap_or(0) as u64)
+                });
         (natural_tokens(base), false, preview_num)
     } else {
         (natural_tokens(&combined), true, 0)
@@ -797,11 +948,16 @@ fn sort_optifine_items(list: &mut [Value]) {
 }
 
 async fn fetch_options(
+    scheduler: Option<&DownloadScheduler>,
     client: &Client,
     mirror: &str,
     mc: &str,
     kind: &str,
 ) -> AppResult<Vec<RemoteAddonOption>> {
+    let _permit = match scheduler {
+        Some(scheduler) => Some(scheduler.acquire_permit().await),
+        None => None,
+    };
     let bmcl = match kind {
         "forge" => format!("{BMCLAPI_BASE}/forge/minecraft/{mc}"),
         "neoforge" => format!("{BMCLAPI_BASE}/neoforge/list/{mc}"),
@@ -809,7 +965,7 @@ async fn fetch_options(
         _ => loader_url(kind, mc),
     };
     let api = async {
-        let data = fetch_json(client, &urls_for(&bmcl, mirror)).await?;
+        let data = fetch_json_cancellable(client, &urls_for(&bmcl, mirror), None).await?;
         let mut list = data
             .as_array()
             .cloned()
@@ -1352,10 +1508,7 @@ const TRUSTED_INSTALLER_HOSTS: &[&str] = &[
     "bmclapi2.bangbang93.com",
 ];
 
-const OFFICIAL_MAVEN_CHECKSUM_HOSTS: &[&str] = &[
-    "maven.minecraftforge.net",
-    "maven.neoforged.net",
-];
+const OFFICIAL_MAVEN_CHECKSUM_HOSTS: &[&str] = &["maven.minecraftforge.net", "maven.neoforged.net"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InstallerChecksum {
@@ -1373,7 +1526,10 @@ pub(crate) fn parse_maven_checksum(body: &str, expected_hex_len: usize) -> Optio
 }
 
 async fn read_bounded_checksum_body(resp: reqwest::Response) -> Option<String> {
-    if resp.content_length().is_some_and(|cl| cl > MAX_CHECKSUM_BODY_BYTES as u64) {
+    if resp
+        .content_length()
+        .is_some_and(|cl| cl > MAX_CHECKSUM_BODY_BYTES as u64)
+    {
         return None;
     }
     let mut stream = resp.bytes_stream();
@@ -1395,7 +1551,10 @@ pub(crate) async fn fetch_official_installer_checksum(
     official_jar_url: &str,
 ) -> Option<InstallerChecksum> {
     let parsed = validate_installer_url(official_jar_url).ok()?;
-    let host = parsed.host_str().map(str::to_ascii_lowercase).unwrap_or_default();
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
     if !OFFICIAL_MAVEN_CHECKSUM_HOSTS.contains(&host.as_str()) {
         return None;
     }
@@ -1411,14 +1570,14 @@ pub(crate) async fn fetch_official_installer_checksum(
             Ok(r) => r,
             Err(err) => {
                 eprintln!(
-                    "[CraftShelf] 获取官方 Maven 校验文件失败 ({sidecar_url}): {err}；将继续执行 ZIP 结构与版本匹配校验"
+                    "[CraftShelf] 获取官方 Maven 校验文件失败 ({sidecar_url}): {err}；无官方摘要时仅允许官方源并校验结构和版本"
                 );
-                return None;
+                continue;
             }
         };
-        if validate_installer_final_url(resp.url()).is_err() {
+        if !official_maven_url(resp.url()) {
             eprintln!(
-                "[CraftShelf] 官方 Maven 校验文件重定向不安全 ({sidecar_url})；已忽略 sidecar 并保留 ZIP 结构与版本匹配校验"
+                "[CraftShelf] 官方 Maven 校验文件重定向不安全 ({sidecar_url})；拒绝使用第三方摘要"
             );
             return None;
         }
@@ -1437,13 +1596,39 @@ pub(crate) async fn fetch_official_installer_checksum(
     }
 
     eprintln!(
-        "[CraftShelf] 未找到官方 Maven 校验文件 ({official_jar_url}.sha256/.sha1)；将继续执行 ZIP 结构与版本匹配校验"
+        "[CraftShelf] 未找到官方 Maven 校验文件 ({official_jar_url}.sha256/.sha1)；无官方摘要时仅允许官方源并校验结构和版本"
     );
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InstallerVerification {
+    OfficialDigest(InstallerChecksum),
+    OfficialSourceStructureOnly,
+}
+
+impl InstallerVerification {
+    fn sources(&self, kind: &str, mc: &str, version: &str, mirror: &str) -> AppResult<Vec<String>> {
+        let urls = match self {
+            Self::OfficialDigest(_) => installer_urls(kind, mc, version, mirror),
+            Self::OfficialSourceStructureOnly => vec![official_installer_url(kind, mc, version)],
+        };
+        for url in &urls {
+            let parsed = validate_installer_url(url)?;
+            if matches!(self, Self::OfficialSourceStructureOnly) && !official_maven_url(&parsed) {
+                return Err(AppError::InvalidInput(
+                    "缺少官方摘要，拒绝第三方安装器".into(),
+                ));
+            }
+        }
+        Ok(urls)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent)>(
+pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent) + Sync>(
+    ctx: &DownloadContext,
+    root: &Path,
     kind: &str,
     mc: &str,
     version: &str,
@@ -1451,33 +1636,57 @@ pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent)>(
     dest: &Path,
     task: &str,
     label: &str,
-    cancel_flag: Option<&AtomicBool>,
     on_progress: &F,
 ) -> AppResult<()> {
-    check_cancelled(cancel_flag)?;
-    let installer_client = build_installer_client()?;
+    ctx.checkpoint().await?;
+    let policy = ctx.scheduler.policy();
+    let official_client = build_installer_client(&policy, true)?;
     let official_url = official_installer_url(kind, mc, version);
+    let verification = {
+        let _permit = ctx
+            .scheduler
+            .acquire_permit_cancellable(&ctx.cancel)
+            .await?;
+        fetch_official_installer_checksum(&official_client, &official_url)
+            .await
+            .map(InstallerVerification::OfficialDigest)
+            .unwrap_or(InstallerVerification::OfficialSourceStructureOnly)
+    };
+    let urls = verification.sources(kind, mc, version, mirror)?;
     let mut meta = json!({
-        "installer": true,
-        "expectedLoaderKind": kind,
-        "expectedMcVersion": mc,
-        "expectedLoaderVersion": version,
+        "installer":true,
+        "expectedLoaderKind":kind,
+        "expectedMcVersion":mc,
+        "expectedLoaderVersion":version
     });
-    if let Some(checksum) = fetch_official_installer_checksum(&installer_client, &official_url).await {
-        match checksum {
-            InstallerChecksum::Sha256(h) => meta["sha256"] = json!(h),
-            InstallerChecksum::Sha1(h) => meta["sha1"] = json!(h),
+    let client = match verification {
+        InstallerVerification::OfficialDigest(hash) => {
+            match hash {
+                InstallerChecksum::Sha256(h) => meta["sha256"] = json!(h),
+                InstallerChecksum::Sha1(h) => meta["sha1"] = json!(h),
+            }
+            build_installer_client(&policy, false)?
         }
-    }
-    download_cancellable(
-        &installer_client,
-        &installer_urls(kind, mc, version, mirror),
+        InstallerVerification::OfficialSourceStructureOnly => {
+            on_progress(ProgressEvent::new(
+                task,
+                0,
+                100,
+                "未获取官方摘要，仅从官方源下载并校验安装器结构及版本",
+            ));
+            official_client
+        }
+    };
+    download(
+        ctx,
+        &client,
+        &urls,
         dest,
         &meta,
         task,
         label,
-        cancel_flag,
         on_progress,
+        Some(root),
     )
     .await
 }
@@ -1519,7 +1728,7 @@ pub(crate) fn validate_installer_url(raw: &str) -> AppResult<reqwest::Url> {
 
 /// Validate that a post-redirect installer response URL did not downgrade from HTTPS or attach credentials.
 /// Redirect hosts are intentionally not restricted to the initial allowlist because BMCLAPI 302-redirects
-/// to community OpenBMCLAPI edge nodes; payload integrity is enforced by `validate_downloaded_installer`.
+/// to community OpenBMCLAPI edge nodes. Such hops require an official digest.
 pub(crate) fn validate_installer_final_url(final_url: &reqwest::Url) -> AppResult<()> {
     if final_url.scheme() != "https" {
         return Err(AppError::InvalidInput(format!(
@@ -1616,7 +1825,9 @@ fn installer_metadata_from_zip(zip: &mut ZipArchive<File>) -> AppResult<(Value, 
         Some("加载器安装包缺少必需的 install_profile.json"),
     )?;
     if !ip.is_object() {
-        return Err(AppError::InvalidInput("无效的 install_profile.json 结构".into()));
+        return Err(AppError::InvalidInput(
+            "无效的 install_profile.json 结构".into(),
+        ));
     }
     let version: Value = if let Some(legacy) = ip.get("versionInfo") {
         legacy.clone()
@@ -1652,7 +1863,9 @@ pub(crate) fn validate_downloaded_installer(path: &Path) -> AppResult<(Value, Va
         .is_ok()
         && magic == *b"PK\x03\x04";
     if !magic_ok {
-        return Err(AppError::InvalidInput("加载器安装包不是有效的 ZIP/JAR 文件".into()));
+        return Err(AppError::InvalidInput(
+            "加载器安装包不是有效的 ZIP/JAR 文件".into(),
+        ));
     }
 
     let mut zip = ZipArchive::new(File::open(path)?)?;
@@ -2061,8 +2274,16 @@ fn extract_forge_installer_into_version(
     extract_forge_installer_into_version_with_expected(path, root, doc, mc, kind, None, None)
 }
 
+fn host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn add_loader<F: Fn(ProgressEvent)>(
+async fn add_loader<F: Fn(ProgressEvent) + Sync>(
     client: &Client,
     root: &Path,
     doc: &mut Value,
@@ -2071,10 +2292,11 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     version: &str,
     local: Option<&Path>,
     mirror: &str,
-    cancel_flag: Option<&AtomicBool>,
+    ctx: &DownloadContext,
     on_progress: &F,
 ) -> AppResult<(String, Option<TempFile>)> {
-    check_cancelled(cancel_flag)?;
+    ctx.checkpoint().await?;
+    let cancel_flag = Some(ctx.cancel.as_ref());
     validate_version_id(mc)?;
     if local.is_none() {
         validate_version_id(version)?;
@@ -2082,21 +2304,30 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     match kind {
         "fabric" | "quilt" if local.is_none() => {
             let url = format!("{}/{version}/profile/json", loader_url(kind, mc));
-            let profile = fetch_json_cancellable(client, &urls_for(&url, mirror), cancel_flag).await?;
+            let profile =
+                fetch_json_cancellable(client, &urls_for(&url, mirror), Some((ctx, root))).await?;
             if !profile["mainClass"].is_string() {
                 return Err(AppError::Other(format!("{kind} 配置无效")));
             }
             super::game_launcher::validate_metadata_paths(root, &profile)?;
+            super::game_launcher::prepare_resources(
+                ctx,
+                client,
+                root,
+                &profile,
+                mirror,
+                host_arch(),
+                |current, total, label| {
+                    on_progress(ProgressEvent::new("install-version", current, total, label));
+                },
+            )
+            .await?;
             merge_loader_profile_into_version(doc, mc, kind, version, &profile);
             Ok((version.into(), None))
         }
         "forge" | "neoforge" => {
             let mut downloaded_tmp: Option<TempFile> = None;
-            let expected_ver = if local.is_none() {
-                Some(version)
-            } else {
-                None
-            };
+            let expected_ver = if local.is_none() { Some(version) } else { None };
             let path_buf: PathBuf = if let Some(path) = local {
                 path.to_path_buf()
             } else {
@@ -2105,6 +2336,8 @@ async fn add_loader<F: Fn(ProgressEvent)>(
                     &format!("{}.installer.jar", Uuid::new_v4()),
                 )?);
                 download_verified_installer(
+                    ctx,
+                    root,
                     kind,
                     mc,
                     version,
@@ -2112,7 +2345,6 @@ async fn add_loader<F: Fn(ProgressEvent)>(
                     &tmp.0,
                     "install-version",
                     &format!("正在下载 {kind} {version} 安装包"),
-                    cancel_flag,
                     on_progress,
                 )
                 .await?;
@@ -2135,25 +2367,12 @@ async fn add_loader<F: Fn(ProgressEvent)>(
     }
 }
 
-pub async fn install_new_version<F>(
+pub(crate) async fn install_new_version<F>(
     db: &Database,
     data_dir: &Path,
     req: &InstallVersionRequest,
     mirror: &str,
-    on_progress: F,
-) -> AppResult<InstallVersionResult>
-where
-    F: Fn(ProgressEvent) + Send + Sync + 'static,
-{
-    install_new_version_cancellable(db, data_dir, req, mirror, None, on_progress).await
-}
-
-pub async fn install_new_version_cancellable<F>(
-    db: &Database,
-    data_dir: &Path,
-    req: &InstallVersionRequest,
-    mirror: &str,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    ctx: &DownloadContext,
     on_progress: F,
 ) -> AppResult<InstallVersionResult>
 where
@@ -2161,8 +2380,7 @@ where
 {
     let start = Instant::now();
     let on_progress = Arc::new(on_progress);
-    let check_cancel = || check_cancelled(cancel_flag.as_deref());
-    check_cancel()?;
+    ctx.checkpoint().await?;
 
     let vname = req.version_name.trim();
     validate_version_id(&req.mc_version)?;
@@ -2190,7 +2408,9 @@ where
     let stage = StagingDir::create(&versions)?;
     let ver_dir = &stage.0;
 
-    let client = build_client()?;
+    let client = ctx
+        .scheduler
+        .build_client(crate::core::app_config::HTTP_USER_AGENT)?;
     let mut notes = Vec::new();
 
     // 1. Fetch manifest and locate target MC version JSON (0..=5%)
@@ -2201,8 +2421,8 @@ where
         format!("正在获取 Minecraft {} 元数据...", req.mc_version),
     ));
 
-    let all_mc = fetch_mc_versions(&client, mirror, cancel_flag.as_deref()).await?;
-    check_cancel()?;
+    let all_mc = fetch_mc_versions(&client, mirror, Some((ctx, &root))).await?;
+    ctx.checkpoint().await?;
     let mc_entry = all_mc
         .into_iter()
         .find(|v| v.id == req.mc_version)
@@ -2211,7 +2431,7 @@ where
     let mut ver_doc = fetch_json_cancellable(
         &client,
         &urls_for(&mc_entry.url, mirror),
-        cancel_flag.as_deref(),
+        Some((ctx, &root)),
     )
     .await?;
     if !ver_doc.is_object() {
@@ -2227,21 +2447,42 @@ where
 
     // 2. Download Minecraft client core (5..=30%)
     let prog_client = on_progress.clone();
-    download_cancellable(
+    download(
+        ctx,
         &client,
         &urls_for(url, mirror),
         &safe_join_under(ver_dir, &format!("{vname}.jar"))?,
         meta,
         "install-version",
         "正在下载 Minecraft 客户端核心",
-        cancel_flag.as_deref(),
         &move |evt| {
             let scaled = 5 + ((evt.current.saturating_mul(25)) / evt.total.max(1)).min(25);
-            prog_client(ProgressEvent::new("install-version", scaled, 100, evt.label));
+            prog_client(ProgressEvent::new(
+                "install-version",
+                scaled,
+                100,
+                evt.label,
+            ));
+        },
+        Some(&versions),
+    )
+    .await?;
+    ctx.checkpoint().await?;
+
+    // Generated Forge coordinates may only become available at first launch.
+    // Resolve the base dependencies separately from the loader profile.
+    super::game_launcher::prepare_resources(
+        ctx,
+        &client,
+        &root,
+        &ver_doc,
+        mirror,
+        host_arch(),
+        |_, _, label| {
+            on_progress(ProgressEvent::new("install-version", 30, 100, label));
         },
     )
     .await?;
-    check_cancel()?;
 
     // 3. Loader integration + optional Forge/NeoForge processor patching (30..=90%)
     if !kind.is_empty() && kind != "none" {
@@ -2262,14 +2503,19 @@ where
             version,
             None,
             mirror,
-            cancel_flag.as_deref(),
+            ctx,
             &move |evt| {
                 let scaled = 31 + ((evt.current.saturating_mul(12)) / evt.total.max(1)).min(12);
-                prog_loader(ProgressEvent::new("install-version", scaled, 100, evt.label));
+                prog_loader(ProgressEvent::new(
+                    "install-version",
+                    scaled,
+                    100,
+                    evt.label,
+                ));
             },
         )
         .await?;
-        check_cancel()?;
+        ctx.checkpoint().await?;
         on_progress(ProgressEvent::new(
             "install-version",
             45,
@@ -2280,7 +2526,13 @@ where
         if let Some((lk, lv, _)) =
             super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
         {
-            match super::game_launcher::pick_best_java(db, data_dir, &req.mc_version, None, &ver_doc) {
+            match super::game_launcher::pick_best_java(
+                db,
+                data_dir,
+                &req.mc_version,
+                None,
+                &ver_doc,
+            ) {
                 Ok(java) => {
                     on_progress(ProgressEvent::new(
                         "install-version",
@@ -2290,7 +2542,7 @@ where
                     ));
                     let prog_patch = on_progress.clone();
                     super::game_launcher::run_forge_installer_headless(
-                        &client,
+                        ctx,
                         &java.path,
                         &root,
                         &lk,
@@ -2299,7 +2551,6 @@ where
                         mirror,
                         Some(vname),
                         installer_tmp.as_ref().map(|t| t.0.as_path()),
-                        cancel_flag.as_ref(),
                         move |pct, label, detail| {
                             let scaled = 46 + ((pct.saturating_mul(44)) / 100).min(44);
                             prog_patch(
@@ -2309,8 +2560,8 @@ where
                         },
                     )
                     .await
-                    .map_err(|err| check_cancel().err().unwrap_or(err))?;
-                    check_cancel()?;
+                    .map_err(|err| check_cancelled(Some(&ctx.cancel)).err().unwrap_or(err))?;
+                    ctx.checkpoint().await?;
                     if super::game_launcher::detect_missing_forge_processor(&ver_doc, &root)?
                         .is_some()
                     {
@@ -2327,12 +2578,12 @@ where
         drop(installer_tmp);
     }
 
-    check_cancel()?;
+    ctx.checkpoint().await?;
     let mods_dir = safe_join_under(if req.isolated { ver_dir } else { &root }, "mods")?;
     fs::create_dir_all(&mods_dir)?;
     let mut pending = None;
     if let Some(ver) = optifine {
-        check_cancel()?;
+        ctx.checkpoint().await?;
         let prog_of = on_progress.clone();
         pending = install_optifine(
             &client,
@@ -2344,10 +2595,15 @@ where
             ver,
             None,
             matches!(kind.as_str(), "forge" | "neoforge"),
-            cancel_flag.as_deref(),
+            ctx,
             &move |evt| {
                 let scaled = 90 + ((evt.current.saturating_mul(6)) / evt.total.max(1)).min(6);
-                prog_of(ProgressEvent::new("install-version", scaled, 100, evt.label));
+                prog_of(ProgressEvent::new(
+                    "install-version",
+                    scaled,
+                    100,
+                    evt.label,
+                ));
             },
         )
         .await?;
@@ -2360,15 +2616,16 @@ where
         100,
         format!("正在写入版本 {vname} 配置..."),
     ));
-    check_cancel()?;
+    ctx.checkpoint().await?;
     write_version_json(
         &safe_join_under(ver_dir, &format!("{vname}.json"))?,
         &ver_doc,
     )?;
+    ctx.begin_commit().await?;
     if target.exists() {
         return Err(AppError::InvalidInput(format!("版本 {vname} 已存在")));
     }
-    stage.commit(&target, cancel_flag.as_deref())?;
+    stage.commit(&target, Some(&ctx.cancel))?;
     if let Some(mut guard) = pending {
         guard.commit();
     }
@@ -2387,13 +2644,10 @@ where
             .filter(|s| !s.is_empty() && *s != "none")
             .unwrap_or("mixed")
             .to_string();
-        let existing_preset = db
-            .list_presets()
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(vname))
-            });
+        let existing_preset = db.list_presets().ok().and_then(|list| {
+            list.into_iter()
+                .find(|p| p.name.eq_ignore_ascii_case(vname))
+        });
         let preset = if let Some(existing) = existing_preset {
             Ok(existing)
         } else {
@@ -2454,8 +2708,11 @@ fn split_optifine_version(ver: &str) -> AppResult<(&str, &str)> {
     let (kind, patch) = ver
         .split_once('/')
         .or_else(|| {
-            ver.rsplit_once('_')
-                .filter(|(_, right)| right.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("pre")))
+            ver.rsplit_once('_').filter(|(_, right)| {
+                right
+                    .get(..3)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("pre"))
+            })
         })
         .or_else(|| ver.strip_prefix("HD_U_").map(|p| ("HD_U", p)))
         .or_else(|| ver.split_once('_'))
@@ -2480,7 +2737,7 @@ impl Drop for PendingMod {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn install_optifine<F: Fn(ProgressEvent)>(
+async fn install_optifine<F: Fn(ProgressEvent) + Sync>(
     client: &Client,
     root: &Path,
     mods: &Path,
@@ -2490,10 +2747,11 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     ver: &str,
     local: Option<&Path>,
     as_mod: bool,
-    cancel: Option<&AtomicBool>,
+    ctx: &DownloadContext,
     on_progress: &F,
 ) -> AppResult<Option<PendingMod>> {
-    check_cancelled(cancel)?;
+    ctx.checkpoint().await?;
+    let cancel = Some(ctx.cancel.as_ref());
     validate_version_id(mc)?;
     let (kind, patch) = split_optifine_version(ver)?;
     let version = format!("{kind}_{patch}");
@@ -2528,15 +2786,16 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     if let Some(path) = local {
         std::io::copy(&mut File::open(path)?, &mut File::create_new(&tmp.0)?)?;
     } else {
-        download_cancellable(
+        download(
+            ctx,
             client,
             &[format!("{BMCLAPI_BASE}/optifine/{mc}/{kind}/{patch}")],
             &tmp.0,
-            &Value::Null,
+            &json!({"verifyZip":true}),
             "install-version",
             "正在下载 OptiFine",
-            cancel,
             on_progress,
+            None,
         )
         .await?;
     }
@@ -2566,21 +2825,13 @@ async fn install_optifine<F: Fn(ProgressEvent)>(
     }
 }
 
-pub async fn attach_addon_to_version<F: Fn(ProgressEvent)>(
+pub(crate) async fn attach_addon_cancellable<F: Fn(ProgressEvent) + Sync>(
     req: &AttachAddonRequest,
     mirror: &str,
+    ctx: &DownloadContext,
     on_progress: F,
 ) -> AppResult<AddonOpResult> {
-    attach_addon_cancellable(req, mirror, None, on_progress).await
-}
-
-pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
-    req: &AttachAddonRequest,
-    mirror: &str,
-    cancel: Option<&AtomicBool>,
-    on_progress: F,
-) -> AppResult<AddonOpResult> {
-    check_cancelled(cancel)?;
+    ctx.checkpoint().await?;
     let root = PathBuf::from(req.root_path.trim());
     let dir = version_dir(&root, &req.version_id)?;
     let path = safe_join_under(&dir, &format!("{}.json", req.version_id))?;
@@ -2604,7 +2855,9 @@ pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let client = build_client()?;
+    let client = ctx
+        .scheduler
+        .build_client(crate::core::app_config::HTTP_USER_AGENT)?;
     let mut pending = None;
     let version = if kind == "optifine" {
         let mode = req.install_mode.as_deref().unwrap_or("auto");
@@ -2644,7 +2897,7 @@ pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
             version,
             local,
             as_mod,
-            cancel,
+            ctx,
             &on_progress,
         )
         .await?;
@@ -2666,13 +2919,13 @@ pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
             ver.unwrap_or(""),
             local,
             mirror,
-            cancel,
+            ctx,
             &on_progress,
         )
         .await?
         .0
     };
-    check_cancelled(cancel)?;
+    ctx.checkpoint().await?;
     // Keep the original in place until the atomic rename. Only this attempt's
     // backup can be discarded on cancellation, never a previous .orig.json.
     let tmp = prepare_version_json(&path, &doc)?;
@@ -2681,7 +2934,7 @@ pub async fn attach_addon_cancellable<F: Fn(ProgressEvent)>(
         ProgressEvent::new("attach-addon", 99, 100, format!("正在写入 {kind} 配置..."))
             .with_stage("commit"),
     );
-    if let Err(err) = check_cancelled(cancel) {
+    if let Err(err) = ctx.begin_commit().await {
         if let Some(backup) = backup {
             fs::remove_file(backup)?;
         }
@@ -2765,13 +3018,129 @@ mod installer_regressions {
     use super::*;
 
     #[test]
+    fn scheduled_download_validates_hashes_archive_and_limit_before_publication() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.jar");
+        build_test_zip(&source, &[("manifest", b"data")])?;
+        let dest = root.path().join("client.jar");
+        let bytes = fs::read(&source)?;
+        let valid =
+            json!({"sha1":file_sha1(&source)?,"sha256":file_sha256(&source)?,"size":bytes.len()});
+        let mut bad = valid.clone();
+        bad["sha1"] = json!("0".repeat(40));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/client.jar", listener.local_addr()?);
+        let worker = std::thread::spawn(move || {
+            for body in [
+                bytes.as_slice(),
+                bytes.as_slice(),
+                b"invalid archive",
+                bytes.as_slice(),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                let _ = socket.write_all(body);
+            }
+        });
+        let scheduler = Arc::new(
+            DownloadScheduler::new(DownloadPolicy {
+                max_retries: 0,
+                proxy_mode: ProxyMode::Direct,
+                ..Default::default()
+            })
+            .with_allow_http_loopback(true),
+        );
+        let client = scheduler.build_client("test")?;
+        let ctx = DownloadContext::standalone(scheduler.clone(), Arc::default());
+        tauri::async_runtime::block_on(async {
+            for (meta, ok) in [(valid, true), (bad, false), (Value::Null, false)] {
+                let result = download(
+                    &ctx,
+                    &client,
+                    std::slice::from_ref(&url),
+                    &dest,
+                    &meta,
+                    "",
+                    "",
+                    &|_| {},
+                    None,
+                )
+                .await;
+                assert_eq!(result.is_ok(), ok, "{result:?}");
+                assert_eq!(fs::read(&dest)?, fs::read(&source)?);
+            }
+            let request = DownloadRequest {
+                id: "limited".into(),
+                url,
+                dest_path: root.path().join("limited"),
+                ..Default::default()
+            };
+            assert!(matches!(
+                ctx.transfer(&client, request, Some(2), None).await,
+                Err(AppError::InvalidInput(_))
+            ));
+            assert!(!ctx.cancel.load(Ordering::Acquire));
+            assert!(!root.path().join("limited").exists());
+            Ok::<(), AppError>(())
+        })?;
+        worker.join().unwrap();
+        assert_eq!(scheduler.peak_active_count(), 1);
+        assert_eq!(scheduler.active_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn installer_mirror_requires_official_digest() -> AppResult<()> {
+        for kind in ["forge", "neoforge"] {
+            let only = InstallerVerification::OfficialSourceStructureOnly;
+            let official = official_installer_url(kind, "1.21.1", "21.1.72");
+            for preferred in ["official", "bmclapi"] {
+                assert_eq!(
+                    only.sources(kind, "1.21.1", "21.1.72", preferred)?,
+                    vec![official.clone()]
+                );
+            }
+            for checksum in [
+                InstallerChecksum::Sha1("a".repeat(40)),
+                InstallerChecksum::Sha256("b".repeat(64)),
+            ] {
+                let urls = InstallerVerification::OfficialDigest(checksum)
+                    .sources(kind, "1.21.1", "21.1.72", "bmclapi")?;
+                assert!(urls[0].starts_with(BMCLAPI_BASE));
+                assert_eq!(urls[1], official);
+            }
+            assert!(official_maven_url(&validate_installer_url(&official)?));
+        }
+        for url in [
+            BMCLAPI_BASE,
+            "https://edge.example.org/",
+            "https://maven.minecraftforge.net:8443/",
+            "https://maven.neoforged.net.evil.example/",
+        ] {
+            assert!(!official_maven_url(&reqwest::Url::parse(url).unwrap()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_metadata_fetch_skips_all_mirrors() -> AppResult<()> {
-        let cancel = AtomicBool::new(true);
-        let client = build_client()?;
+        let root = tempfile::tempdir()?;
+        let ctx = DownloadContext::standalone(
+            Arc::new(DownloadScheduler::new(Default::default())),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let client = catalog_client(Some(&ctx.scheduler))?;
         let result = tauri::async_runtime::block_on(fetch_json_cancellable(
             &client,
             &["invalid-url".into()],
-            Some(&cancel),
+            Some((&ctx, root.path())),
         ));
         assert!(matches!(result, Err(AppError::Cancelled(_))));
         Ok(())
@@ -2808,9 +3177,16 @@ mod installer_regressions {
             install_mode: Some("mod_jar".into()),
             local_installer_path: Some(jar.to_string_lossy().into_owned()),
         };
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = DownloadContext::standalone(
+            Arc::new(DownloadScheduler::new(DownloadPolicy::default())),
+            cancel.clone(),
+        );
         let result = tauri::async_runtime::block_on(attach_addon_cancellable(
-            &req, "official", Some(&cancel), |event| {
+            &req,
+            "official",
+            &ctx,
+            |event| {
                 if event.stage.as_deref() == Some("commit") {
                     assert!(root.path().join("mods/OptiFine_test.jar").is_file());
                     cancel.store(true, Ordering::Release);
@@ -2938,7 +3314,10 @@ mod installer_regressions {
         assert_eq!(split_optifine_version("HD_U_J1")?, ("HD_U", "J1"));
         assert_eq!(split_optifine_version("HD_U_J1/pre9")?, ("HD_U_J1", "pre9"));
         assert_eq!(split_optifine_version("HD_U_I6")?, ("HD_U", "I6"));
-        assert_eq!(split_optifine_version("HD_U_G9_PRE32")?, ("HD_U_G9", "PRE32"));
+        assert_eq!(
+            split_optifine_version("HD_U_G9_PRE32")?,
+            ("HD_U_G9", "PRE32")
+        );
 
         let mut list = vec![
             json!({"type": "HD_U_J1", "patch": "pre9"}),
@@ -2951,7 +3330,13 @@ mod installer_regressions {
         sort_optifine_items(&mut list);
         let ordered: Vec<String> = list
             .iter()
-            .map(|v| format!("{}/{}", v["type"].as_str().unwrap(), v["patch"].as_str().unwrap()))
+            .map(|v| {
+                format!(
+                    "{}/{}",
+                    v["type"].as_str().unwrap(),
+                    v["patch"].as_str().unwrap()
+                )
+            })
             .collect();
         assert_eq!(
             ordered,
@@ -3005,9 +3390,11 @@ mod installer_regressions {
         assert!(validate_installer_url("https://maven.neoforged.net/a\\b.jar").is_err());
 
         // Post-redirect final URLs allow HTTPS OpenBMCLAPI edge nodes, reject HTTP downgrade & credentials
-        let edge_https = reqwest::Url::parse("https://edge-01.openbmclapi.example/file.jar").unwrap();
+        let edge_https =
+            reqwest::Url::parse("https://edge-01.openbmclapi.example/file.jar").unwrap();
         let edge_http = reqwest::Url::parse("http://edge-01.openbmclapi.example/file.jar").unwrap();
-        let edge_creds = reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/file.jar").unwrap();
+        let edge_creds =
+            reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/file.jar").unwrap();
         assert!(validate_installer_final_url(&edge_https).is_ok());
         assert!(validate_installer_final_url(&edge_http).is_err());
         assert!(validate_installer_final_url(&edge_creds).is_err());
@@ -3080,7 +3467,8 @@ mod installer_regressions {
         // 6. Invalid mainClass rejected (spaces, leading/trailing whitespace, digit-leading segment)
         for bad_mc in [
             br#"{"mainClass":"bad class name","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
-            br#"{"mainClass":" net.minecraft.client.main.Main\n","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+            br#"{"mainClass":" net.minecraft.client.main.Main\n","libraries":[{"name":"a:b:1"}]}"#
+                .as_slice(),
             br#"{"mainClass":"123.Invalid","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
         ] {
             let bad_main = dir.path().join("bad_main.jar");
@@ -3125,8 +3513,14 @@ mod installer_regressions {
         build_test_zip(
             &bad_json_path,
             &[
-                ("install_profile.json", br#"{"processors":[],"json":"../evil.json"}"#),
-                ("version.json", br#"{"mainClass":"a.B","libraries":[{"name":"a:b:1"}]}"#),
+                (
+                    "install_profile.json",
+                    br#"{"processors":[],"json":"../evil.json"}"#,
+                ),
+                (
+                    "version.json",
+                    br#"{"mainClass":"a.B","libraries":[{"name":"a:b:1"}]}"#,
+                ),
             ],
         )?;
         assert!(validate_downloaded_installer(&bad_json_path).is_err());
@@ -3163,10 +3557,15 @@ mod installer_regressions {
 
     #[test]
     fn installer_redirect_policy_enforces_https_creds_and_hop_limit() -> AppResult<()> {
-        let https_url = reqwest::Url::parse("https://edge-01.openbmclapi.example/installer.jar").unwrap();
-        let http_url = reqwest::Url::parse("http://edge-01.openbmclapi.example/installer.jar").unwrap();
-        let ftp_url = reqwest::Url::parse("ftp://edge-01.openbmclapi.example/installer.jar").unwrap();
-        let creds_url = reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/installer.jar").unwrap();
+        let https_url =
+            reqwest::Url::parse("https://edge-01.openbmclapi.example/installer.jar").unwrap();
+        let http_url =
+            reqwest::Url::parse("http://edge-01.openbmclapi.example/installer.jar").unwrap();
+        let ftp_url =
+            reqwest::Url::parse("ftp://edge-01.openbmclapi.example/installer.jar").unwrap();
+        let creds_url =
+            reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/installer.jar")
+                .unwrap();
 
         // Up to MAX_INSTALLER_REDIRECTS HTTPS hops are allowed
         for hop in 1..=MAX_INSTALLER_REDIRECTS {
@@ -3181,7 +3580,7 @@ mod installer_regressions {
         assert!(installer_redirect_action(&creds_url, 1).is_err());
 
         // Building dedicated installer client succeeds
-        let _client = build_installer_client()?;
+        let _client = build_installer_client(&DownloadPolicy::default(), true)?;
 
         // Real reqwest redirect policy test against a local loopback listener:
         // verify non-HTTPS hop, credentialed hop, and hop limit abort before contacting target.
@@ -3217,7 +3616,7 @@ mod installer_regressions {
         let policy_client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
-            .redirect(build_installer_redirect_policy())
+            .redirect(build_installer_redirect_policy(false))
             .build()
             .map_err(|e| AppError::Other(e.to_string()))?;
 
@@ -3317,15 +3716,42 @@ mod installer_regressions {
         )?;
         let (ip, profile) = validate_downloaded_installer(&neo_jar)?;
         assert_eq!(
-            validate_installer_matches_target(&ip, &profile, "neoforge", "1.21.1", Some("21.1.72"))?,
+            validate_installer_matches_target(
+                &ip,
+                &profile,
+                "neoforge",
+                "1.21.1",
+                Some("21.1.72")
+            )?,
             "21.1.72"
         );
         // Wrong MC version
-        assert!(validate_installer_matches_target(&ip, &profile, "neoforge", "1.20.1", Some("21.1.72")).is_err());
+        assert!(validate_installer_matches_target(
+            &ip,
+            &profile,
+            "neoforge",
+            "1.20.1",
+            Some("21.1.72")
+        )
+        .is_err());
         // Wrong loader version
-        assert!(validate_installer_matches_target(&ip, &profile, "neoforge", "1.21.1", Some("21.1.99")).is_err());
+        assert!(validate_installer_matches_target(
+            &ip,
+            &profile,
+            "neoforge",
+            "1.21.1",
+            Some("21.1.99")
+        )
+        .is_err());
         // Wrong loader type
-        assert!(validate_installer_matches_target(&ip, &profile, "forge", "1.21.1", Some("21.1.72")).is_err());
+        assert!(validate_installer_matches_target(
+            &ip,
+            &profile,
+            "forge",
+            "1.21.1",
+            Some("21.1.72")
+        )
+        .is_err());
 
         // verified() enforces sha256 and expected loader metadata
         let good_sha256 = file_sha256(&neo_jar)?;
@@ -3398,14 +3824,10 @@ mod installer_regressions {
             ],
         )?;
         let (cl_ip, cl_profile) = validate_downloaded_installer(&cross_lib_jar)?;
-        assert!(validate_installer_matches_target(
-            &cl_ip,
-            &cl_profile,
-            "forge",
-            "1.21.1",
-            None
-        )
-        .is_err());
+        assert!(
+            validate_installer_matches_target(&cl_ip, &cl_profile, "forge", "1.21.1", None)
+                .is_err()
+        );
 
         // 6. Legacy install.filePath pointing to a directory entry is rejected
         let legacy_dir_fp = dir.path().join("legacy_dir_fp.jar");
@@ -3451,7 +3873,9 @@ mod installer_regressions {
                 .compression_method(zip::CompressionMethod::Deflated)
                 .large_file(true);
             zip.start_file("install_profile.json", options)?;
-            zip.write_all(br#"{"spec":1,"minecraft":"1.21.1","processors":[],"json":"/version.json"}"#)?;
+            zip.write_all(
+                br#"{"spec":1,"minecraft":"1.21.1","processors":[],"json":"/version.json"}"#,
+            )?;
             zip.start_file("version.json", options)?;
             zip.write_all(br#"{"id":"neoforge-21.1.72","inheritsFrom":"1.21.1","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#)?;
             zip.start_file("maven/bomb.bin", options)?;
@@ -3471,7 +3895,10 @@ mod installer_regressions {
         let sha256_sample = "a".repeat(64);
         let sha1_sample = "b".repeat(40);
         assert_eq!(
-            parse_maven_checksum(&format!("{sha256_sample}  neoforge-21.1.72-installer.jar\n"), 64),
+            parse_maven_checksum(
+                &format!("{sha256_sample}  neoforge-21.1.72-installer.jar\n"),
+                64
+            ),
             Some(sha256_sample.clone())
         );
         assert_eq!(

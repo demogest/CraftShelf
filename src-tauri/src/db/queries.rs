@@ -87,8 +87,7 @@ fn normalize_game_root_path(raw: &str) -> String {
 fn strip_disabled_suffix(file_name: &str) -> String {
     if file_name.len() >= 9 {
         let split = file_name.len() - 9;
-        if file_name.is_char_boundary(split)
-            && file_name[split..].eq_ignore_ascii_case(".disabled")
+        if file_name.is_char_boundary(split) && file_name[split..].eq_ignore_ascii_case(".disabled")
         {
             return file_name[..split].to_string();
         }
@@ -100,9 +99,11 @@ impl Database {
     pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
         self.with_conn(|conn| {
             let val = conn
-                .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
                 .optional()?;
             Ok(val)
         })
@@ -149,9 +150,8 @@ impl Database {
                 )",
             )?;
             let mut map: HashMap<String, String> = HashMap::new();
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (k, v) = row?;
                 map.insert(k, v);
@@ -358,8 +358,7 @@ impl Database {
 
     pub fn list_custom_javas(&self) -> AppResult<Vec<String>> {
         self.with_conn(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT path FROM custom_javas ORDER BY added_at ASC")?;
+            let mut stmt = conn.prepare("SELECT path FROM custom_javas ORDER BY added_at ASC")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
             for r in rows {
@@ -634,9 +633,8 @@ impl Database {
                      JOIN presets p ON p.id = pm.preset_id
                      ORDER BY p.name ASC",
                 )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 for row in rows {
                     let (hash, pname) = row?;
                     preset_map.entry(hash).or_default().push(pname);
@@ -895,9 +893,8 @@ impl Database {
                      JOIN presets p ON p.id = pm.preset_id
                      ORDER BY p.name ASC",
                 )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 for row in rows {
                     let (hash, pname) = row?;
                     preset_map.entry(hash).or_default().push(pname);
@@ -1191,11 +1188,7 @@ impl Database {
         })
     }
 
-    pub fn remove_mods_from_preset(
-        &self,
-        preset_id: &str,
-        mod_hashes: &[String],
-    ) -> AppResult<()> {
+    pub fn remove_mods_from_preset(&self, preset_id: &str, mod_hashes: &[String]) -> AppResult<()> {
         let now = Utc::now().to_rfc3339();
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
@@ -1255,8 +1248,9 @@ impl Database {
             {
                 let mut stmt = tx.prepare("DELETE FROM mods WHERE hash = ?1 RETURNING hash")?;
                 for h in hashes {
-                    if let Some(deleted_hash) =
-                        stmt.query_row(params![h], |r| r.get::<_, String>(0)).optional()?
+                    if let Some(deleted_hash) = stmt
+                        .query_row(params![h], |r| r.get::<_, String>(0))
+                        .optional()?
                     {
                         removed.push(deleted_hash);
                     }

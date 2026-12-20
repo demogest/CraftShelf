@@ -1,3 +1,4 @@
+use crate::core::download_scheduler::{DownloadRequest, DownloadScheduler, ExpectedHash};
 use crate::core::env_detector::{
     detect_java_runtimes_with_managed, display_path, probe_java_executable,
     resolve_default_java_path, resolve_managed_path, store_default_java_path,
@@ -7,14 +8,14 @@ use crate::core::game_launcher::RunningGameRegistry;
 use crate::core::java_config::{
     adoptium_latest_assets_url, candidate_arches_for_host, find_java_version_spec,
     managed_subdir_name, mc_hint_for_java, normalize_adoptium_arch_label, tuna_windows_dir_url,
-    validate_image_type, validate_major_version, DEFAULT_RUNTIMES_SUBDIR, DOWNLOAD_CONNECT_TIMEOUT,
-    DOWNLOAD_READ_TIMEOUT, HTTP_USER_AGENT, JAVA_VENDOR_ADOPTIUM, MANAGED_JAVA_MARKER,
-    MANAGED_JAVA_SOURCE, METADATA_CONNECT_TIMEOUT, METADATA_REQUEST_TIMEOUT, MIRROR_BMCLAPI,
-    PROGRESS_THROTTLE_MS, SETTING_DEFAULT_JAVA_PATH, SETTING_JAVA_INSTALL_DIR,
-    SOURCE_LABEL_ADOPTIUM, SOURCE_LABEL_TUNA, SUPPORTED_JAVA_SPECS, TASK_INSTALL_JAVA,
+    validate_image_type, validate_major_version, DEFAULT_RUNTIMES_SUBDIR, HTTP_USER_AGENT,
+    JAVA_VENDOR_ADOPTIUM, MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE, METADATA_CONNECT_TIMEOUT,
+    METADATA_REQUEST_TIMEOUT, MIRROR_BMCLAPI, PROGRESS_THROTTLE_MS, SETTING_DEFAULT_JAVA_PATH,
+    SETTING_JAVA_INSTALL_DIR, SOURCE_LABEL_ADOPTIUM, SOURCE_LABEL_TUNA, SUPPORTED_JAVA_SPECS,
+    TASK_INSTALL_JAVA,
 };
-use crate::core::marketplace::detect_windows_system_proxy;
-use crate::core::version_installer::{StagingDir, TempFile};
+use crate::core::platform_capabilities;
+use crate::core::version_installer::{with_download_proxy, DownloadContext, StagingDir};
 use crate::core::version_scanner::safe_join_under;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -25,7 +26,6 @@ use crate::models::{
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -51,36 +51,15 @@ fn source_order_for_mirror(mirror: &str) -> [JavaSourceKind; 2] {
     }
 }
 
-fn build_http_client(connect_timeout: Duration, total_timeout: Option<Duration>, read_timeout: Option<Duration>) -> AppResult<Client> {
-    let mut builder = Client::builder()
+fn build_metadata_client(scheduler: &DownloadScheduler) -> AppResult<Client> {
+    let builder = Client::builder()
         .user_agent(HTTP_USER_AGENT)
-        .connect_timeout(connect_timeout);
-    if let Some(t) = total_timeout {
-        builder = builder.timeout(t);
-    }
-    if let Some(rt) = read_timeout {
-        builder = builder.read_timeout(rt);
-    }
-    if let Some(proxy_url) = detect_windows_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder
+        .https_only(true)
+        .connect_timeout(METADATA_CONNECT_TIMEOUT)
+        .timeout(METADATA_REQUEST_TIMEOUT);
+    with_download_proxy(builder, &scheduler.policy())?
         .build()
-        .map_err(|e| AppError::Other(format!("初始化 Java 下载客户端失败: {e}")))
-}
-
-fn build_metadata_client() -> AppResult<Client> {
-    build_http_client(
-        METADATA_CONNECT_TIMEOUT,
-        Some(METADATA_REQUEST_TIMEOUT),
-        None,
-    )
-}
-
-fn build_download_client() -> AppResult<Client> {
-    build_http_client(DOWNLOAD_CONNECT_TIMEOUT, None, Some(DOWNLOAD_READ_TIMEOUT))
+        .map_err(|e| AppError::Other(format!("初始化 Java 元数据客户端失败: {e}")))
 }
 
 pub fn default_java_install_root(data_dir: &Path) -> PathBuf {
@@ -307,9 +286,7 @@ pub fn parse_adoptium_assets_json(
             .to_string();
         let file_size = pkg["size"].as_u64();
         let arch = normalize_adoptium_arch_label(
-            item["binary"]["architecture"]
-                .as_str()
-                .unwrap_or(api_arch),
+            item["binary"]["architecture"].as_str().unwrap_or(api_arch),
         )
         .to_string();
         let recommended = find_java_version_spec(major)
@@ -366,10 +343,10 @@ async fn resolve_from_tuna(
     check_cancelled(cancel_flag)?;
     let (file_name, full_version) = parse_tuna_directory_html(&html, major, image_type, api_arch)
         .ok_or_else(|| {
-            AppError::NotFound(format!(
-                "{SOURCE_LABEL_TUNA} 未收录 Java {major} ({image_type}/{api_arch}) ZIP 包"
-            ))
-        })?;
+        AppError::NotFound(format!(
+            "{SOURCE_LABEL_TUNA} 未收录 Java {major} ({image_type}/{api_arch}) ZIP 包"
+        ))
+    })?;
 
     let download_url = format!("{dir_url}{file_name}");
     let sha_url = format!("{download_url}.sha256.txt");
@@ -485,9 +462,11 @@ async fn resolve_from_source(
 pub async fn fetch_remote_java_releases(
     mirror: &str,
     image_type: &str,
+    scheduler: &DownloadScheduler,
 ) -> AppResult<Vec<RemoteJavaRelease>> {
+    platform_capabilities::ensure_java_auto_install_supported()?;
     let img = validate_image_type(image_type)?;
-    let client = build_metadata_client()?;
+    let client = build_metadata_client(scheduler)?;
     let order = source_order_for_mirror(mirror);
 
     let majors: Vec<(usize, u32)> = SUPPORTED_JAVA_SPECS
@@ -504,6 +483,7 @@ pub async fn fetch_remote_java_releases(
             let img_owned = img_owned.clone();
             let no_cancel = no_cancel.clone();
             async move {
+                let _permit = scheduler.acquire_permit().await;
                 let mut errs = Vec::new();
                 for src in order {
                     match resolve_from_source(&client, src, major, &img_owned, &no_cancel).await {
@@ -531,7 +511,10 @@ pub async fn fetch_remote_java_releases(
     if out.is_empty() {
         return Err(AppError::Other(format!(
             "获取在线 Java 版本清单失败：{}",
-            errors.into_iter().next().unwrap_or_else(|| "网络不可达".into())
+            errors
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "网络不可达".into())
         )));
     }
     Ok(out)
@@ -548,53 +531,48 @@ fn format_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-async fn download_and_verify_zip<F>(
+async fn download_and_verify_zip<F: Fn(ProgressEvent) + Sync>(
+    ctx: &DownloadContext,
     client: &Client,
     release: &RemoteJavaRelease,
     dest: &Path,
-    cancel_flag: &AtomicBool,
     on_progress: &F,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent),
-{
-    check_cancelled(cancel_flag)?;
+) -> AppResult<()> {
     if !is_valid_sha256(&release.sha256) {
-        return Err(AppError::InvalidInput("下载包缺少合法 SHA-256 校验值".into()));
+        return Err(AppError::InvalidInput(
+            "下载包缺少合法 SHA-256 校验值".into(),
+        ));
     }
-
-    let resp = client
-        .get(&release.download_url)
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("下载请求失败（{}）：{e}", release.source_label)))?;
-    if !resp.status().is_success() {
-        return Err(AppError::Other(format!(
-            "下载失败（{}）：HTTP {}",
-            release.source_label,
-            resp.status()
-        )));
+    let url = reqwest::Url::parse(&release.download_url)
+        .map_err(|_| AppError::InvalidInput("Java 下载地址无效".into()))?;
+    if !matches!(
+        url.host_str(),
+        Some("mirrors.tuna.tsinghua.edu.cn" | "github.com" | "api.adoptium.net")
+    ) || url.port().is_some()
+    {
+        return Err(AppError::InvalidInput(
+            "Java 下载地址不在受信任域名内".into(),
+        ));
     }
-
-    let total_bytes = resp.content_length().or(release.file_size).unwrap_or(0);
-    let mut file = File::create_new(dest)?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
-
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        check_cancelled(cancel_flag)?;
-        let chunk = chunk_res
-            .map_err(|e| AppError::Other(format!("下载数据流中断（{}）：{e}", release.source_label)))?;
-        file.write_all(&chunk)?;
-        hasher.update(&chunk);
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-
+    let request = DownloadRequest {
+        id: format!("java:{}", release.sha256),
+        url: url.to_string(),
+        dest_path: dest.to_owned(),
+        expected_size: release.file_size,
+        expected_hash: Some(ExpectedHash::Sha256(release.sha256.clone())),
+        label: format!("Java {}", release.major_version),
+        verify_zip: true,
+        headers: vec![],
+        mirror_urls: vec![],
+    };
+    let last_emit = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
+    let progress = |downloaded: u64, total: Option<u64>| {
+        let total_bytes = total.unwrap_or(0);
+        let mut last_emit = last_emit.lock().unwrap_or_else(|e| e.into_inner());
         if last_emit.elapsed() >= Duration::from_millis(PROGRESS_THROTTLE_MS) {
-            last_emit = Instant::now();
+            *last_emit = Instant::now();
             let pct = if total_bytes > 0 {
-                5 + ((downloaded.min(total_bytes) * 75) / total_bytes) as usize
+                5 + ((downloaded.min(total_bytes).saturating_mul(75)) / total_bytes) as usize
             } else {
                 40
             };
@@ -621,25 +599,14 @@ where
                 label,
             ));
         }
-    }
-    file.flush()?;
-    drop(file);
-
-    check_cancelled(cancel_flag)?;
+    };
+    ctx.transfer(client, request, None, Some(&progress)).await?;
     on_progress(ProgressEvent::new(
         TASK_INSTALL_JAVA,
         81,
         100,
-        format!("正在校验 Java {} SHA-256 完整性...", release.major_version),
+        format!("Java {} SHA-256 和 ZIP 校验通过", release.major_version),
     ));
-
-    let actual_sha = hex::encode(hasher.finalize());
-    if !actual_sha.eq_ignore_ascii_case(&release.sha256) {
-        return Err(AppError::InvalidInput(format!(
-            "Java {} 安装包 SHA-256 校验失败（期望 {}，实际 {}）",
-            release.major_version, release.sha256, actual_sha
-        )));
-    }
     Ok(())
 }
 
@@ -672,7 +639,23 @@ pub fn extract_java_zip_safely(
     staging_dir: &Path,
     cancel_flag: &AtomicBool,
 ) -> AppResult<()> {
-    check_cancelled(cancel_flag)?;
+    extract_java_zip_controlled(zip_path, staging_dir, cancel_flag, None)
+}
+
+fn extract_java_zip_controlled(
+    zip_path: &Path,
+    staging_dir: &Path,
+    cancel_flag: &AtomicBool,
+    pause: Option<&AtomicBool>,
+) -> AppResult<()> {
+    let checkpoint = || {
+        while pause.is_some_and(|p| p.load(Ordering::Acquire)) {
+            check_cancelled(cancel_flag)?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        check_cancelled(cancel_flag)
+    };
+    checkpoint()?;
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
     let total_entries = archive.len();
@@ -684,7 +667,7 @@ pub fn extract_java_zip_safely(
     let mut shared_top: Option<String> = None;
     let mut all_share_top = true;
     for i in 0..total_entries {
-        check_cancelled(cancel_flag)?;
+        checkpoint()?;
         let entry = archive.by_index(i)?;
         let entry_name = entry.name()?;
         if let Some(mode) = entry.unix_mode() {
@@ -712,7 +695,7 @@ pub fn extract_java_zip_safely(
 
     // Second pass: extract entries safely.
     for i in 0..total_entries {
-        check_cancelled(cancel_flag)?;
+        checkpoint()?;
         let mut entry = archive.by_index(i)?;
         let entry_name = entry.name()?;
         let mut parts = validate_and_split_zip_entry(entry_name.as_ref())?;
@@ -733,7 +716,7 @@ pub fn extract_java_zip_safely(
             let mut out = File::create(&dest)?;
             let mut buf = [0u8; 65536];
             loop {
-                check_cancelled(cancel_flag)?;
+                checkpoint()?;
                 let n = entry.read(&mut buf)?;
                 if n == 0 {
                     break;
@@ -762,9 +745,7 @@ pub fn atomic_swap_directory(staging_dir: &Path, target_dir: &Path) -> AppResult
     if target_dir.exists() {
         let backup = parent.join(format!(".craftshelf-java-bak-{}", Uuid::new_v4()));
         fs::rename(target_dir, &backup).map_err(|e| {
-            AppError::Other(format!(
-                "无法替换已有 Java 目录（可能有程序正在占用）：{e}"
-            ))
+            AppError::Other(format!("无法替换已有 Java 目录（可能有程序正在占用）：{e}"))
         })?;
         match fs::rename(staging_dir, target_dir) {
             Ok(()) => {
@@ -773,7 +754,9 @@ pub fn atomic_swap_directory(staging_dir: &Path, target_dir: &Path) -> AppResult
             }
             Err(e) => {
                 let _ = fs::rename(&backup, target_dir);
-                Err(AppError::Other(format!("切换 Java 目录失败，已回滚原版本：{e}")))
+                Err(AppError::Other(format!(
+                    "切换 Java 目录失败，已回滚原版本：{e}"
+                )))
             }
         }
     } else {
@@ -828,32 +811,33 @@ fn ensure_install_dir_not_in_use(
     Ok(())
 }
 
-pub async fn install_java_runtime<F>(
+pub(crate) async fn install_java_runtime<F>(
     db: &Database,
     data_dir: &Path,
     running_games: &RunningGameRegistry,
     mirror: &str,
     req: &InstallJavaRequest,
-    cancel_flag: Arc<AtomicBool>,
+    ctx: &DownloadContext,
     on_progress: F,
 ) -> AppResult<InstallJavaResult>
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
+    platform_capabilities::ensure_java_auto_install_supported()?;
+    let cancel_flag = ctx.cancel.clone();
     let started = Instant::now();
     let major = validate_major_version(req.major_version)?;
     let image_type = validate_image_type(&req.image_type)?;
-    let install_root =
-        effective_java_install_root(db, data_dir, req.install_root_dir.as_deref())?;
+    let install_root = effective_java_install_root(db, data_dir, req.install_root_dir.as_deref())?;
     ensure_writable_install_root(&install_root)?;
 
-    let meta_client = build_metadata_client()?;
-    let dl_client = build_download_client()?;
+    let meta_client = build_metadata_client(&ctx.scheduler)?;
+    let dl_client = ctx.scheduler.build_client(HTTP_USER_AGENT)?;
     let order = source_order_for_mirror(mirror);
 
     let mut source_errors = Vec::new();
     for source in order {
-        check_cancelled(&cancel_flag)?;
+        ctx.checkpoint().await?;
         let src_label = match source {
             JavaSourceKind::Tuna => SOURCE_LABEL_TUNA,
             JavaSourceKind::Adoptium => SOURCE_LABEL_ADOPTIUM,
@@ -865,28 +849,35 @@ where
             format!("正在从 {src_label} 解析 Java {major} 最新版本..."),
         ));
 
-        let release =
-            match resolve_from_source(&meta_client, source, major, image_type, &cancel_flag).await {
-                Ok(r) => r,
-                Err(e @ AppError::Cancelled(_)) => return Err(e),
-                Err(e) => {
-                    source_errors.push(format!("{src_label}: {e}"));
-                    continue;
-                }
-            };
+        let permit = ctx
+            .scheduler
+            .acquire_permit_cancellable(&ctx.cancel)
+            .await?;
+        let release = match resolve_from_source(
+            &meta_client,
+            source,
+            major,
+            image_type,
+            &cancel_flag,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e @ AppError::Cancelled(_)) => return Err(e),
+            Err(e) => {
+                source_errors.push(format!("{src_label}: {e}"));
+                continue;
+            }
+        };
 
+        drop(permit);
+        ctx.checkpoint().await?;
         let subdir = managed_subdir_name(major, image_type, &release.arch);
         let target_dir = install_root.join(&subdir);
         ensure_install_dir_not_in_use(running_games, &target_dir)?;
 
-        let tmp_zip = TempFile(install_root.join(format!(
-            ".craftshelf-java-{}.zip.tmp",
-            Uuid::new_v4()
-        )));
-
-        match download_and_verify_zip(&dl_client, &release, &tmp_zip.0, &cancel_flag, &on_progress)
-            .await
-        {
+        let (_lease, tmp_zip) = ctx.stage(&install_root, &release.download_url).await?;
+        match download_and_verify_zip(ctx, &dl_client, &release, &tmp_zip.0, &on_progress).await {
             Ok(()) => {}
             Err(e @ AppError::Cancelled(_)) => return Err(e),
             Err(e) => {
@@ -895,7 +886,7 @@ where
             }
         }
 
-        check_cancelled(&cancel_flag)?;
+        ctx.checkpoint().await?;
         on_progress(ProgressEvent::new(
             TASK_INSTALL_JAVA,
             85,
@@ -907,8 +898,14 @@ where
         let zip_path_for_extract = tmp_zip.0.clone();
         let stage_path = stage.0.clone();
         let cancel_clone = cancel_flag.clone();
+        let pause = ctx.pause.clone();
         let extract_res = tauri::async_runtime::spawn_blocking(move || {
-            extract_java_zip_safely(&zip_path_for_extract, &stage_path, &cancel_clone)
+            extract_java_zip_controlled(
+                &zip_path_for_extract,
+                &stage_path,
+                &cancel_clone,
+                pause.as_deref(),
+            )
         })
         .await
         .map_err(|e| AppError::Other(format!("解压线程异常：{e}")))?;
@@ -924,7 +921,7 @@ where
 
         // Release temp zip early now that extraction succeeded
         drop(tmp_zip);
-        check_cancelled(&cancel_flag)?;
+        ctx.checkpoint().await?;
 
         let managed_id = Uuid::new_v4().to_string();
         let installed_at = Utc::now().to_rfc3339();
@@ -957,6 +954,8 @@ where
             format!("正在完成 Java {} 安装与环境注册...", major),
         ));
 
+        ctx.begin_commit().await?;
+        ensure_install_dir_not_in_use(running_games, &target_dir)?;
         atomic_swap_directory(&stage.0, &target_dir)?;
 
         let final_java_exe = target_dir.join("bin").join(JAVA_BIN);
@@ -1006,7 +1005,10 @@ where
             TASK_INSTALL_JAVA,
             100,
             100,
-            format!("Java {} ({}) 安装完成", runtime.major_version, runtime.full_version),
+            format!(
+                "Java {} ({}) 安装完成",
+                runtime.major_version, runtime.full_version
+            ),
         ));
 
         return Ok(InstallJavaResult {
@@ -1073,9 +1075,7 @@ pub fn uninstall_managed_java(
             )));
         }
         fs::remove_dir_all(&target_dir).map_err(|e| {
-            AppError::Other(format!(
-                "删除 Java 目录失败（可能有进程正在占用文件）：{e}"
-            ))
+            AppError::Other(format!("删除 Java 目录失败（可能有进程正在占用文件）：{e}"))
         })?;
     }
 
@@ -1092,7 +1092,9 @@ pub fn uninstall_managed_java(
 
     let custom = db.list_custom_javas()?;
     let managed = db.list_managed_javas()?;
-    Ok(detect_java_runtimes_with_managed(&custom, &managed, data_dir))
+    Ok(detect_java_runtimes_with_managed(
+        &custom, &managed, data_dir,
+    ))
 }
 
 #[cfg(test)]
@@ -1265,7 +1267,9 @@ mod tests {
         fs::write(unmarked.join("keep.txt"), b"precious").unwrap();
 
         for root in [&dir_a, &dir_b] {
-            let rt = root.join(DEFAULT_RUNTIMES_SUBDIR).join("temurin-21-jre-x64");
+            let rt = root
+                .join(DEFAULT_RUNTIMES_SUBDIR)
+                .join("temurin-21-jre-x64");
             fs::create_dir_all(rt.join("bin")).unwrap();
             fs::write(rt.join("bin").join(JAVA_BIN), b"fake").unwrap();
             fs::write(
@@ -1372,7 +1376,7 @@ mod tests {
 
     #[test]
     fn test_resolve_from_source_aborts_immediately_when_cancelled() {
-        let client = build_metadata_client().unwrap();
+        let client = build_metadata_client(&DownloadScheduler::new(Default::default())).unwrap();
         let cancelled = AtomicBool::new(true);
         let err = tauri::async_runtime::block_on(resolve_from_source(
             &client,

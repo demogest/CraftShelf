@@ -242,11 +242,18 @@ fn test_security_rejects_zip_slip_and_untrusted_urls() {
             }
         ]
     }"#;
-    let evil_zip = build_zip(tmp.path(), "evil.mrpack", &[("modrinth.index.json", evil_mr.as_bytes())]);
+    let evil_zip = build_zip(
+        tmp.path(),
+        "evil.mrpack",
+        &[("modrinth.index.json", evil_mr.as_bytes())],
+    );
     assert!(detect_and_parse_modpack(&evil_zip).is_err());
 
     assert!(validate_modpack_download_url("https://cdn.modrinth.com/data/a/b.jar").is_ok());
-    assert!(validate_modpack_download_url("https://github.com/org/repo/releases/download/v1/a.jar").is_ok());
+    assert!(validate_modpack_download_url(
+        "https://github.com/org/repo/releases/download/v1/a.jar"
+    )
+    .is_ok());
     assert!(validate_modpack_download_url("http://cdn.modrinth.com/data/a/b.jar").is_err());
     assert!(validate_modpack_download_url("https://127.0.0.1/evil.jar").is_err());
     assert!(validate_modpack_download_url("https://evil.example.com/a.jar").is_err());
@@ -349,12 +356,24 @@ fn test_export_all_formats_round_trip_and_sensitive_file_exclusion() {
     fs::write(ver_dir.join("FabricPack.jar"), b"fake-client").unwrap();
     let jar_bytes = make_fabric_jar_bytes("sodium", "Sodium", "0.6.0", "1.21.1");
     fs::write(ver_dir.join("mods").join("sodium.jar"), &jar_bytes).unwrap();
-    fs::write(ver_dir.join("mods").join("disabled.jar.disabled"), &jar_bytes).unwrap();
-    fs::write(ver_dir.join("config").join("sodium.json"), b"{\"fps\":true}").unwrap();
+    fs::write(
+        ver_dir.join("mods").join("disabled.jar.disabled"),
+        &jar_bytes,
+    )
+    .unwrap();
+    fs::write(
+        ver_dir.join("config").join("sodium.json"),
+        b"{\"fps\":true}",
+    )
+    .unwrap();
     fs::write(ver_dir.join("shaderpacks").join("bsl.zip"), b"shader-data").unwrap();
     fs::write(ver_dir.join("logs").join("latest.log"), b"secret-log").unwrap();
     fs::write(ver_dir.join("usercache.json"), b"secret-user").unwrap();
-    fs::write(ver_dir.join("saves").join("world1").join("level.dat"), b"save").unwrap();
+    fs::write(
+        ver_dir.join("saves").join("world1").join("level.dat"),
+        b"save",
+    )
+    .unwrap();
 
     let inspect = inspect_version_for_export(&mc_root, "FabricPack").unwrap();
     assert_eq!(inspect.mc_version, "1.21.1");
@@ -362,9 +381,18 @@ fn test_export_all_formats_round_trip_and_sensitive_file_exclusion() {
     assert_eq!(inspect.loader_version, "0.16.5");
     assert_eq!(inspect.mod_count, 2);
     assert_eq!(inspect.enabled_mod_count, 1);
-    assert!(inspect.override_entries.iter().any(|e| e.rel_path == "config" && e.default_selected));
-    assert!(inspect.override_entries.iter().any(|e| e.rel_path == "saves" && !e.default_selected));
-    assert!(!inspect.override_entries.iter().any(|e| e.rel_path == "logs" || e.rel_path == "usercache.json"));
+    assert!(inspect
+        .override_entries
+        .iter()
+        .any(|e| e.rel_path == "config" && e.default_selected));
+    assert!(inspect
+        .override_entries
+        .iter()
+        .any(|e| e.rel_path == "saves" && !e.default_selected));
+    assert!(!inspect
+        .override_entries
+        .iter()
+        .any(|e| e.rel_path == "logs" || e.rel_path == "usercache.json"));
 
     let rt = tauri::async_runtime::handle();
     for (fmt_str, expected_fmt, ext) in [
@@ -435,8 +463,13 @@ fn test_export_all_formats_round_trip_and_sensitive_file_exclusion() {
         })
         .unwrap();
     let manual_jar = tmp.path().join("extra-mod.jar");
-    fs::write(&manual_jar, make_fabric_jar_bytes("extra", "Extra Mod", "1.0.0", "1.21.1")).unwrap();
-    let completed = complete_manual_mods(&db, &storage, &ver_dir, Some(&preset.id), &[manual_jar]).unwrap();
+    fs::write(
+        &manual_jar,
+        make_fabric_jar_bytes("extra", "Extra Mod", "1.0.0", "1.21.1"),
+    )
+    .unwrap();
+    let completed =
+        complete_manual_mods(&db, &storage, &ver_dir, Some(&preset.id), &[manual_jar]).unwrap();
     assert_eq!(completed.added_count, 1);
     assert!(ver_dir.join("mods").join("extra-mod.jar").is_file());
     assert_eq!(db.get_preset_mods(&preset.id).unwrap().len(), 1);

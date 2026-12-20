@@ -1,16 +1,16 @@
 use crate::core::app_config::{current_app_version, current_build_channel, current_build_commit};
+use crate::core::download_scheduler::DownloadScheduler;
 use crate::core::fs_safety::sanitize_single_filename;
-use crate::core::marketplace::detect_windows_system_proxy;
 use crate::core::storage::current_exe_dir;
+use crate::core::task_manager::{TaskHandle, TaskStatus};
 use crate::core::updater_config::{
     asset_rel_path, build_candidate_urls, canonical_asset_url, canonical_manifest_url_for_channel,
     commits_match, effective_commit_sha, format_custom_source_label, is_remote_build_newer,
     manifest_rel_path_for_channel, normalize_and_validate_custom_mirror, parse_semver_version,
     updater_public_key, updater_repo, validate_mirror_mode, validate_update_channel,
-    DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT, EVENT_APP_UPDATE_PROGRESS, HTTP_USER_AGENT,
-    MANIFEST_CONNECT_TIMEOUT, MANIFEST_REQUEST_TIMEOUT, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES,
-    MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM, PROGRESS_THROTTLE_MS, SETTING_UPDATE_CHANNEL,
-    SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
+    EVENT_APP_UPDATE_PROGRESS, HTTP_USER_AGENT, MANIFEST_REQUEST_TIMEOUT, MAX_ASSET_BYTES,
+    MAX_MANIFEST_BYTES, MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM, PROGRESS_THROTTLE_MS,
+    SETTING_UPDATE_CHANNEL, SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
     SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE, SOURCE_LABEL_CUSTOM,
     SOURCE_LABEL_OFFICIAL, STAGE_APPLYING, STAGE_DOWNLOADING, STAGE_EXTRACTING, STAGE_VERIFYING,
     UPDATE_CHANNEL_CI, UPDATE_CHANNEL_STABLE,
@@ -31,7 +31,6 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -219,8 +218,9 @@ pub fn verify_manifest_envelope(
             )
         })?;
 
-    let manifest: SignedUpdateManifest = serde_json::from_str(&envelope.payload)
-        .map_err(|e| AppError::InvalidInput(format!("已签名更新清单 payload JSON 解析失败: {e}")))?;
+    let manifest: SignedUpdateManifest = serde_json::from_str(&envelope.payload).map_err(|e| {
+        AppError::InvalidInput(format!("已签名更新清单 payload JSON 解析失败: {e}"))
+    })?;
 
     parse_semver_version(&manifest.version)?;
 
@@ -295,41 +295,30 @@ pub fn verify_manifest_envelope_for_channel(
     Ok(manifest)
 }
 
-fn build_http_client(
-    connect_timeout: Duration,
-    total_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-) -> AppResult<Client> {
-    let mut builder = Client::builder()
-        .user_agent(HTTP_USER_AGENT)
-        .connect_timeout(connect_timeout);
-    if let Some(t) = total_timeout {
-        builder = builder.timeout(t);
-    }
-    if let Some(rt) = read_timeout {
-        builder = builder.read_timeout(rt);
-    }
-    if let Some(proxy_url) = detect_windows_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            let proxy = proxy.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1"));
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder
-        .build()
-        .map_err(|e| AppError::Other(format!("初始化更新 HTTP 客户端失败: {e}")))
+// Share network budgets, never the general retry queue or its resumable files.
+// Each installation must start with fresh signed metadata and a private temp dir.
+struct UpdateNetwork<'a> {
+    scheduler: &'a DownloadScheduler,
+    client: Client,
+    cancel: &'a AtomicBool,
 }
 
-fn build_manifest_client() -> AppResult<Client> {
-    build_http_client(
-        MANIFEST_CONNECT_TIMEOUT,
-        Some(MANIFEST_REQUEST_TIMEOUT),
-        None,
-    )
-}
+impl<'a> UpdateNetwork<'a> {
+    fn new(scheduler: &'a DownloadScheduler, cancel: &'a AtomicBool) -> AppResult<Self> {
+        Ok(Self {
+            scheduler,
+            client: scheduler.build_client(HTTP_USER_AGENT)?,
+            cancel,
+        })
+    }
 
-fn build_download_client() -> AppResult<Client> {
-    build_http_client(DOWNLOAD_CONNECT_TIMEOUT, None, Some(DOWNLOAD_READ_TIMEOUT))
+    async fn account_bytes(&self, bytes: usize) -> AppResult<()> {
+        Ok(self
+            .scheduler
+            .rate_limiter()
+            .acquire(bytes, Some(self.cancel))
+            .await?)
+    }
 }
 
 struct UpdateMirrorPrefs {
@@ -371,7 +360,11 @@ fn load_mirror_prefs(db: &Database) -> AppResult<UpdateMirrorPrefs> {
     })
 }
 
-async fn read_bounded_utf8_body(resp: reqwest::Response, max_bytes: usize) -> AppResult<String> {
+async fn read_bounded_utf8_body(
+    network: &UpdateNetwork<'_>,
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> AppResult<String> {
     if let Some(cl) = resp.content_length() {
         if cl as usize > max_bytes {
             return Err(AppError::Other(format!(
@@ -388,6 +381,7 @@ async fn read_bounded_utf8_body(resp: reqwest::Response, max_bytes: usize) -> Ap
                 "更新清单响应体积超出安全上限，已中止读取".into(),
             ));
         }
+        network.account_bytes(chunk.len()).await?;
         buf.extend_from_slice(&chunk);
     }
     String::from_utf8(buf)
@@ -395,7 +389,7 @@ async fn read_bounded_utf8_body(resp: reqwest::Response, max_bytes: usize) -> Ap
 }
 
 async fn fetch_verified_manifest_from_candidates(
-    client: &Client,
+    network: &UpdateNetwork<'_>,
     candidates: &[(String, String)],
     expected_pubkey_b64: &str,
     expected_channel: &str,
@@ -408,8 +402,14 @@ async fn fetch_verified_manifest_from_candidates(
 
     let mut errors: Vec<String> = Vec::new();
     for (source_label, url) in candidates {
-        let resp = match client
+        let _permit = network
+            .scheduler
+            .acquire_permit_cancellable(network.cancel)
+            .await?;
+        let resp = match network
+            .client
             .get(url)
+            .timeout(MANIFEST_REQUEST_TIMEOUT)
             .header("Accept", "application/json")
             .header("Cache-Control", "no-cache")
             .send()
@@ -428,8 +428,9 @@ async fn fetch_verified_manifest_from_candidates(
             continue;
         }
 
-        let body = match read_bounded_utf8_body(resp, MAX_MANIFEST_BYTES).await {
+        let body = match read_bounded_utf8_body(network, resp, MAX_MANIFEST_BYTES).await {
             Ok(text) => text,
+            Err(e @ AppError::Cancelled(_)) => return Err(e),
             Err(e) => {
                 errors.push(format!("{source_label}: {e}"));
                 continue;
@@ -492,7 +493,7 @@ fn pick_newer_manifest(
 }
 
 async fn fetch_effective_manifest(
-    client: &Client,
+    network: &UpdateNetwork<'_>,
     repo: &str,
     channel: &str,
     mode: &str,
@@ -503,33 +504,23 @@ async fn fetch_effective_manifest(
     if channel.eq_ignore_ascii_case(UPDATE_CHANNEL_CI) {
         let ci_canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_CI);
         let ci_rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_CI);
-        let ci_candidates = build_candidate_urls(
-            mode,
-            custom_url,
-            custom_fallback,
-            &ci_canonical,
-            ci_rel,
-        );
+        let ci_candidates =
+            build_candidate_urls(mode, custom_url, custom_fallback, &ci_canonical, ci_rel);
 
         let st_canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE);
         let st_rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_STABLE);
-        let st_candidates = build_candidate_urls(
-            mode,
-            custom_url,
-            custom_fallback,
-            &st_canonical,
-            st_rel,
-        );
+        let st_candidates =
+            build_candidate_urls(mode, custom_url, custom_fallback, &st_canonical, st_rel);
 
         let (ci_res, st_res) = futures_util::future::join(
             fetch_verified_manifest_from_candidates(
-                client,
+                network,
                 &ci_candidates,
                 pubkey,
                 UPDATE_CHANNEL_CI,
             ),
             fetch_verified_manifest_from_candidates(
-                client,
+                network,
                 &st_candidates,
                 pubkey,
                 UPDATE_CHANNEL_STABLE,
@@ -541,13 +532,8 @@ async fn fetch_effective_manifest(
         let canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE);
         let rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_STABLE);
         let candidates = build_candidate_urls(mode, custom_url, custom_fallback, &canonical, rel);
-        fetch_verified_manifest_from_candidates(
-            client,
-            &candidates,
-            pubkey,
-            UPDATE_CHANNEL_STABLE,
-        )
-        .await
+        fetch_verified_manifest_from_candidates(network, &candidates, pubkey, UPDATE_CHANNEL_STABLE)
+            .await
     }
 }
 
@@ -570,10 +556,12 @@ fn manifest_to_update_info_with_running(
         InstallKind::Portable => &manifest.assets.portable,
     };
     let latest_clean = manifest.version.trim().trim_start_matches(['v', 'V']);
-    let is_ignored = ignored_version.is_some_and(|ign| {
-        ign.trim().trim_start_matches(['v', 'V']) == latest_clean
-    });
-    let channel = if manifest.channel.trim().eq_ignore_ascii_case(UPDATE_CHANNEL_CI)
+    let is_ignored = ignored_version
+        .is_some_and(|ign| ign.trim().trim_start_matches(['v', 'V']) == latest_clean);
+    let channel = if manifest
+        .channel
+        .trim()
+        .eq_ignore_ascii_case(UPDATE_CHANNEL_CI)
         || manifest.tag.eq_ignore_ascii_case("ci-latest")
     {
         UPDATE_CHANNEL_CI.to_string()
@@ -620,12 +608,16 @@ fn manifest_to_update_info(
 }
 
 /// Check for application updates according to the user's configured channel & mirror policy.
-pub async fn check_for_updates(db: &Database) -> AppResult<AppUpdateInfo> {
+pub async fn check_for_updates(
+    db: &Database,
+    scheduler: &DownloadScheduler,
+) -> AppResult<AppUpdateInfo> {
     let prefs = load_mirror_prefs(db)?;
     let repo = updater_repo();
-    let client = build_manifest_client()?;
+    let cancel = AtomicBool::new(false);
+    let network = UpdateNetwork::new(scheduler, &cancel)?;
     let (manifest, source_label) = fetch_effective_manifest(
-        &client,
+        &network,
         repo,
         &prefs.channel,
         &prefs.mode,
@@ -644,6 +636,7 @@ pub async fn check_for_updates(db: &Database) -> AppResult<AppUpdateInfo> {
 
 /// Probe a mirror mode / custom URL by fetching and verifying `update-manifest.json`, reporting latency.
 pub async fn test_mirror_connection(
+    scheduler: &DownloadScheduler,
     mode: &str,
     custom_url: Option<&str>,
     channel: Option<&str>,
@@ -701,10 +694,11 @@ pub async fn test_mirror_connection(
     };
 
     let repo = updater_repo();
-    let client = build_manifest_client()?;
+    let cancel = AtomicBool::new(false);
+    let network = UpdateNetwork::new(scheduler, &cancel)?;
     let started = Instant::now();
     match fetch_effective_manifest(
-        &client,
+        &network,
         repo,
         effective_channel,
         validated_mode,
@@ -1062,19 +1056,26 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn emit_progress(app: &AppHandle, event: AppUpdateProgressEvent) {
+fn emit_progress(app: &AppHandle, task: &TaskHandle, event: AppUpdateProgressEvent) {
+    task.set_progress(
+        event.downloaded_bytes as usize,
+        event.total_bytes as usize,
+        &event.message,
+        Some(event.stage.clone()),
+        Some(event.source_label.clone()),
+        Some(event.speed_bytes_per_sec),
+    );
     let _ = app.emit(EVENT_APP_UPDATE_PROGRESS, event);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn download_and_verify_asset_from_candidates(
-    app: &AppHandle,
-    client: &Client,
+    report: impl Fn(AppUpdateProgressEvent),
+    network: &UpdateNetwork<'_>,
     candidates: &[(String, String)],
     dest_file: &Path,
     expected_size: u64,
     expected_sha256: &str,
-    cancel_flag: &Arc<AtomicBool>,
+    task: &TaskHandle,
 ) -> AppResult<String> {
     if candidates.is_empty() {
         return Err(AppError::InvalidInput("未配置可用的更新下载源".into()));
@@ -1082,24 +1083,26 @@ async fn download_and_verify_asset_from_candidates(
 
     let mut errors: Vec<String> = Vec::new();
     for (source_label, url) in candidates {
-        if cancel_flag.load(Ordering::Relaxed) {
+        if network.cancel.load(Ordering::Relaxed) {
             return Err(AppError::Cancelled("已取消应用更新下载".into()));
         }
 
+        task.try_set_status(TaskStatus::Running, None)?;
+        let _permit = network
+            .scheduler
+            .acquire_permit_cancellable(network.cancel)
+            .await?;
         let _ = fs::remove_file(dest_file);
-        emit_progress(
-            app,
-            AppUpdateProgressEvent {
-                stage: STAGE_DOWNLOADING.to_string(),
-                downloaded_bytes: 0,
-                total_bytes: expected_size,
-                speed_bytes_per_sec: 0,
-                source_label: source_label.clone(),
-                message: format!("正在从 {source_label} 连接下载更新包..."),
-            },
-        );
+        report(AppUpdateProgressEvent {
+            stage: STAGE_DOWNLOADING.to_string(),
+            downloaded_bytes: 0,
+            total_bytes: expected_size,
+            speed_bytes_per_sec: 0,
+            source_label: source_label.clone(),
+            message: format!("正在从 {source_label} 连接下载更新包..."),
+        });
 
-        let resp = match client.get(url).send().await {
+        let resp = match network.client.get(url).send().await {
             Ok(r) => r,
             Err(e) => {
                 errors.push(format!("{source_label}: 连接失败 ({e})"));
@@ -1129,7 +1132,7 @@ async fn download_and_verify_asset_from_candidates(
         let mut cancelled = false;
 
         while let Some(chunk_res) = stream.next().await {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if network.cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
@@ -1147,6 +1150,7 @@ async fn download_and_verify_asset_from_candidates(
                 ));
                 break;
             }
+            network.account_bytes(chunk.len()).await?;
             if let Err(e) = out.write_all(&chunk) {
                 stream_err = Some(format!("写入临时文件失败 ({e})"));
                 break;
@@ -1156,22 +1160,19 @@ async fn download_and_verify_asset_from_candidates(
             if last_emit.elapsed() >= Duration::from_millis(PROGRESS_THROTTLE_MS) {
                 let elapsed_secs = started.elapsed().as_secs_f64().max(0.05);
                 let speed = (downloaded as f64 / elapsed_secs) as u64;
-                emit_progress(
-                    app,
-                    AppUpdateProgressEvent {
-                        stage: STAGE_DOWNLOADING.to_string(),
-                        downloaded_bytes: downloaded,
-                        total_bytes: expected_size,
-                        speed_bytes_per_sec: speed,
-                        source_label: source_label.clone(),
-                        message: format!("正在从 {source_label} 下载更新包..."),
-                    },
-                );
+                report(AppUpdateProgressEvent {
+                    stage: STAGE_DOWNLOADING.to_string(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_size,
+                    speed_bytes_per_sec: speed,
+                    source_label: source_label.clone(),
+                    message: format!("正在从 {source_label} 下载更新包..."),
+                });
                 last_emit = Instant::now();
             }
         }
 
-        let _ = out.flush();
+        out.flush()?;
         drop(out);
 
         if cancelled {
@@ -1184,17 +1185,15 @@ async fn download_and_verify_asset_from_candidates(
             continue;
         }
 
-        emit_progress(
-            app,
-            AppUpdateProgressEvent {
-                stage: STAGE_VERIFYING.to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes: expected_size,
-                speed_bytes_per_sec: 0,
-                source_label: source_label.clone(),
-                message: "正在校验安装包体积与 SHA-256 完整性...".to_string(),
-            },
-        );
+        task.try_set_status(TaskStatus::Verifying, None)?;
+        report(AppUpdateProgressEvent {
+            stage: STAGE_VERIFYING.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes: expected_size,
+            speed_bytes_per_sec: 0,
+            source_label: source_label.clone(),
+            message: "正在校验安装包体积与 SHA-256 完整性...".to_string(),
+        });
 
         if downloaded != expected_size {
             let _ = fs::remove_file(dest_file);
@@ -1283,13 +1282,15 @@ fn spawn_detached_powershell(_script_path: &Path) -> AppResult<()> {
 pub async fn download_and_apply_update(
     app: &AppHandle,
     db: &Database,
-    cancel_flag: Arc<AtomicBool>,
+    scheduler: &DownloadScheduler,
+    task: &TaskHandle,
 ) -> AppResult<ApplyAppUpdateResult> {
     let prefs = load_mirror_prefs(db)?;
     let repo = updater_repo();
-    let manifest_client = build_manifest_client()?;
+    let cancel = task.cancel_flag();
+    let network = UpdateNetwork::new(scheduler, &cancel)?;
     let (manifest, _manifest_source) = fetch_effective_manifest(
-        &manifest_client,
+        &network,
         repo,
         &prefs.channel,
         &prefs.mode,
@@ -1338,20 +1339,19 @@ pub async fn download_and_apply_update(
 
     let mut temp_guard = TempDirGuard::create("craftshelf-update")?;
     let downloaded_path = temp_guard.path.join(&asset.filename);
-    let download_client = build_download_client()?;
 
     let used_source = download_and_verify_asset_from_candidates(
-        app,
-        &download_client,
+        |event| emit_progress(app, task, event),
+        &network,
         &asset_candidates,
         &downloaded_path,
         asset.size,
         &asset.sha256,
-        &cancel_flag,
+        task,
     )
     .await?;
 
-    if cancel_flag.load(Ordering::Relaxed) {
+    if network.cancel.load(Ordering::Relaxed) {
         return Err(AppError::Cancelled("已取消应用更新".into()));
     }
 
@@ -1365,6 +1365,7 @@ pub async fn download_and_apply_update(
         InstallKind::Portable => {
             emit_progress(
                 app,
+                task,
                 AppUpdateProgressEvent {
                     stage: STAGE_EXTRACTING.to_string(),
                     downloaded_bytes: asset.size,
@@ -1385,6 +1386,10 @@ pub async fn download_and_apply_update(
             .await
             .map_err(|e| AppError::Other(format!("解压便携版更新包任务异常: {e}")))??;
 
+            if let Err(err) = task.try_set_status(TaskStatus::Committing, None) {
+                let _ = fs::remove_file(&staged_new_exe);
+                return Err(err);
+            }
             if cfg!(debug_assertions) {
                 let _ = fs::remove_file(&staged_new_exe);
                 return Ok(ApplyAppUpdateResult {
@@ -1398,6 +1403,7 @@ pub async fn download_and_apply_update(
 
             emit_progress(
                 app,
+                task,
                 AppUpdateProgressEvent {
                     stage: STAGE_APPLYING.to_string(),
                     downloaded_bytes: asset.size,
@@ -1440,6 +1446,7 @@ pub async fn download_and_apply_update(
         }
         InstallKind::Nsis => {
             verify_pe_magic(&downloaded_path)?;
+            task.try_set_status(TaskStatus::Committing, None)?;
 
             if cfg!(debug_assertions) {
                 return Ok(ApplyAppUpdateResult {
@@ -1453,6 +1460,7 @@ pub async fn download_and_apply_update(
 
             emit_progress(
                 app,
+                task,
                 AppUpdateProgressEvent {
                     stage: STAGE_APPLYING.to_string(),
                     downloaded_bytes: asset.size,
@@ -1463,8 +1471,8 @@ pub async fn download_and_apply_update(
                 },
             );
 
-            let script_path = std::env::temp_dir()
-                .join(format!("craftshelf-apply-nsis-{}.ps1", Uuid::new_v4()));
+            let script_path =
+                std::env::temp_dir().join(format!("craftshelf-apply-nsis-{}.ps1", Uuid::new_v4()));
             let script = build_nsis_apply_script(
                 std::process::id(),
                 &downloaded_path,
@@ -1574,7 +1582,10 @@ mod tests {
         assert_eq!(verified.version, "0.2.0");
         assert_eq!(verified.tag, "v0.2.0");
         assert_eq!(verified.changelog_sections.len(), 1);
-        assert_eq!(verified.assets.portable.filename, "CraftShelf-Portable-v0.2.0-win-x64.zip");
+        assert_eq!(
+            verified.assets.portable.filename,
+            "CraftShelf-Portable-v0.2.0-win-x64.zip"
+        );
 
         // 2. Tampering 1 byte in payload fails
         let tampered_payload = payload.replacen("0.2.0", "0.2.1", 1);
@@ -1622,9 +1633,10 @@ mod tests {
             }
         });
         if let Some(ch) = channel {
-            doc.as_object_mut()
-                .unwrap()
-                .insert("channel".to_string(), serde_json::Value::String(ch.to_string()));
+            doc.as_object_mut().unwrap().insert(
+                "channel".to_string(),
+                serde_json::Value::String(ch.to_string()),
+            );
         }
         doc.to_string()
     }
@@ -1635,7 +1647,8 @@ mod tests {
         let pub_b64 = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
 
         // Same-channel stable passes; cross-channel request for ci rejects
-        let stable_env = sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
+        let stable_env =
+            sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
         assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "stable").is_ok());
         assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "STABLE").is_ok());
         assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "ci").is_err());
@@ -1652,47 +1665,109 @@ mod tests {
         assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "ci").is_err());
 
         // Spoofed stable channel with ci-latest tag is rejected on both channels
-        let spoofed_env =
-            sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "ci-latest"));
+        let spoofed_env = sign_envelope(
+            &key,
+            &sample_payload_with_channel(Some("stable"), "ci-latest"),
+        );
         assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "stable").is_err());
         assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "ci").is_err());
 
         // Unknown channel in manifest or expected channel is rejected
-        let unknown_env =
-            sign_envelope(&key, &sample_payload_with_channel(Some("nightly"), "v0.5.1"));
+        let unknown_env = sign_envelope(
+            &key,
+            &sample_payload_with_channel(Some("nightly"), "v0.5.1"),
+        );
         assert!(verify_manifest_envelope_for_channel(&unknown_env, &pub_b64, "stable").is_err());
         assert!(verify_manifest_envelope_for_channel(&unknown_env, &pub_b64, "ci").is_err());
         assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "nightly").is_err());
     }
 
-    #[test]
-    fn test_fetch_manifest_rejects_mismatched_channel_and_falls_back() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let handle = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut req_buf = [0u8; 1024];
-                    let _ = stream.read(&mut req_buf);
-                    let resp = format!(
+    fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
-                }
-            });
-            (format!("http://{addr}/update-manifest.json"), handle)
-        }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/update-manifest.json"), handle)
+    }
 
+    #[test]
+    fn asset_download_rejects_wrong_size_and_hash_without_enqueuing_generic_retries() {
+        use crate::core::download_scheduler::{DownloadPolicy, ProxyMode};
+        use crate::core::task_manager::{TaskManager, TaskSpec};
+        let scheduler = DownloadScheduler::new(DownloadPolicy {
+            max_concurrency: 1,
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        })
+        .with_allow_http_loopback(true);
+        let manager = TaskManager::new();
+        let task = manager
+            .start_task(
+                None,
+                TaskSpec {
+                    kind: "app-update".into(),
+                    title: "update".into(),
+                    label: String::new(),
+                    total: 0,
+                    exclusive_key: None,
+                    cancellable: true,
+                    pausable: false,
+                    initial_status: TaskStatus::Running,
+                },
+            )
+            .unwrap();
+        let cancel = task.cancel_flag();
+        let network = UpdateNetwork::new(&scheduler, &cancel).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("package");
+        let sha = hex::encode(Sha256::digest(b"MZok"));
+        for (body, expected) in [
+            ("MZ", "大小"),
+            ("MZbad", "超过"),
+            ("MZno", "SHA-256"),
+            ("MZok", ""),
+        ] {
+            let (url, server) = serve_once(body.into());
+            let result = tauri::async_runtime::block_on(download_and_verify_asset_from_candidates(
+                |_| assert_eq!(scheduler.active_count(), 1),
+                &network,
+                &[("local".into(), url)],
+                &dest,
+                4,
+                &sha,
+                &task,
+            ));
+            server.join().unwrap();
+            assert_eq!(scheduler.active_count(), 0);
+            assert!(scheduler.failed_queue().lock().unwrap().is_empty());
+            if expected.is_empty() {
+                assert_eq!(result.unwrap(), "local");
+                assert_eq!(fs::read(&dest).unwrap(), b"MZok");
+            } else {
+                assert!(result.unwrap_err().to_string().contains(expected));
+                assert!(!dest.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn test_fetch_manifest_rejects_mismatched_channel_and_falls_back() {
         let key = SigningKey::from_bytes(&[19u8; 32]);
         let pub_b64 = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
         let ci_env = sign_envelope(&key, &sample_payload_with_channel(Some("ci"), "ci-latest"));
-        let stable_env = sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
+        let stable_env =
+            sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
 
         let (bad_url, h1) = serve_once(ci_env);
         let (good_url, h2) = serve_once(stable_env);
@@ -1702,15 +1777,21 @@ mod tests {
         ];
 
         let client = Client::builder().no_proxy().build().unwrap();
-        let (manifest, source) = tauri::async_runtime::block_on(
-            fetch_verified_manifest_from_candidates(
-                &client,
+        let scheduler = DownloadScheduler::new(Default::default());
+        let cancel = AtomicBool::new(false);
+        let network = UpdateNetwork {
+            scheduler: &scheduler,
+            client,
+            cancel: &cancel,
+        };
+        let (manifest, source) =
+            tauri::async_runtime::block_on(fetch_verified_manifest_from_candidates(
+                &network,
                 &candidates,
                 &pub_b64,
                 UPDATE_CHANNEL_STABLE,
-            ),
-        )
-        .expect("should reject mismatched ci source and fall back to valid stable source");
+            ))
+            .expect("should reject mismatched ci source and fall back to valid stable source");
         let _ = h1.join();
         let _ = h2.join();
         assert_eq!(source, "good-mirror");
@@ -1724,7 +1805,11 @@ mod tests {
             version: ver.to_string(),
             tag: tag.to_string(),
             channel: ch.to_string(),
-            commit: if ch == "ci" { Some("8c15813".to_string()) } else { None },
+            commit: if ch == "ci" {
+                Some("8c15813".to_string())
+            } else {
+                None
+            },
             pub_date: "2026-12-20T00:00:00Z".to_string(),
             release_url: format!("https://github.com/demogest/CraftShelf/releases/tag/{tag}"),
             notes: String::new(),
@@ -1745,7 +1830,10 @@ mod tests {
 
         // CI ahead of stable -> picks CI
         let chosen = pick_newer_manifest(
-            Ok((make_m("0.3.2-ci.3.g8c15813", "ci-latest", "ci"), "ci-src".into())),
+            Ok((
+                make_m("0.3.2-ci.3.g8c15813", "ci-latest", "ci"),
+                "ci-src".into(),
+            )),
             Ok((make_m("0.3.1", "v0.3.1", "stable"), "st-src".into())),
         )
         .unwrap();
@@ -1754,7 +1842,10 @@ mod tests {
 
         // Stable release 0.3.2 surpasses 0.3.2-ci.3 -> picks stable
         let chosen2 = pick_newer_manifest(
-            Ok((make_m("0.3.2-ci.3.g8c15813", "ci-latest", "ci"), "ci-src".into())),
+            Ok((
+                make_m("0.3.2-ci.3.g8c15813", "ci-latest", "ci"),
+                "ci-src".into(),
+            )),
             Ok((make_m("0.3.2", "v0.3.2", "stable"), "st-src".into())),
         )
         .unwrap();
@@ -1854,7 +1945,11 @@ mod tests {
         // Implicit CraftShelfData/craftshelf.db -> Portable
         let d_implicit = tmp.path().join("implicit");
         fs::create_dir_all(d_implicit.join("CraftShelfData")).unwrap();
-        fs::write(d_implicit.join("CraftShelfData").join("craftshelf.db"), b"db").unwrap();
+        fs::write(
+            d_implicit.join("CraftShelfData").join("craftshelf.db"),
+            b"db",
+        )
+        .unwrap();
         assert_eq!(
             detect_install_kind_in_dir(&d_implicit),
             InstallKind::Portable
@@ -1889,7 +1984,10 @@ mod tests {
             &valid_zip,
             &[
                 ("CraftShelf-Portable/craftshelf.exe", fake_pe),
-                ("CraftShelf-Portable/craftshelf_data_dir.txt", b"OVERWRITTEN"),
+                (
+                    "CraftShelf-Portable/craftshelf_data_dir.txt",
+                    b"OVERWRITTEN",
+                ),
                 ("CraftShelf-Portable/CraftShelfData/craftshelf.db", b"WIPED"),
                 ("CraftShelf-Portable/README.txt", b"readme"),
             ],
@@ -1951,11 +2049,18 @@ mod tests {
         write_utf8_bom_file(&script_file, &ps_portable).unwrap();
 
         let bytes = fs::read(&script_file).unwrap();
-        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "script must start with UTF-8 BOM");
+        assert_eq!(
+            &bytes[..3],
+            &[0xEF, 0xBB, 0xBF],
+            "script must start with UTF-8 BOM"
+        );
         let text = std::str::from_utf8(&bytes[3..]).unwrap();
         // Single quote inside path must be doubled for PowerShell single-quoted string safety
         let escaped_dir = parent.join("Player''s CraftShelf (便携版)");
-        assert!(text.contains(&format!("'{}'", escaped_dir.join("craftshelf.exe").display())));
+        assert!(text.contains(&format!(
+            "'{}'",
+            escaped_dir.join("craftshelf.exe").display()
+        )));
         assert!(text.contains("$targetPid = 4242"));
         assert!(text.contains("Move-Item -LiteralPath $oldExePath -Destination $exePath -Force"));
 
@@ -2018,6 +2123,7 @@ mod tests {
     #[test]
     fn test_mirror_connection_rejects_invalid_channel() {
         let res = tauri::async_runtime::block_on(test_mirror_connection(
+            &DownloadScheduler::new(Default::default()),
             "official",
             None,
             Some("nightly"),

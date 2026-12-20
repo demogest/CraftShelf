@@ -23,7 +23,9 @@ pub fn detect_and_parse_modpack(pack_path: &Path) -> AppResult<ParsedModpack> {
 
     let entries = index_zip_entries(&mut archive)?;
     if entries.is_empty() {
-        return Err(AppError::InvalidInput("该压缩包为空，未包含任何文件。".into()));
+        return Err(AppError::InvalidInput(
+            "该压缩包为空，未包含任何文件。".into(),
+        ));
     }
 
     let root_prefix = detect_single_root_prefix(&entries);
@@ -37,37 +39,20 @@ pub fn detect_and_parse_modpack(pack_path: &Path) -> AppResult<ParsedModpack> {
 
     // 1. Modrinth (.mrpack): modrinth.index.json
     if let Some(&idx) = rel_map.get("modrinth.index.json") {
-        return formats::mrpack::parse(
-            &mut archive,
-            &entries,
-            &root_prefix,
-            idx,
-            &fallback_name,
-        );
+        return formats::mrpack::parse(&mut archive, &entries, &root_prefix, idx, &fallback_name);
     }
 
     // 2. MCBBS (HMCL / PCL2): mcbbs.packmeta (MUST be checked before manifest.json)
     if let Some(&idx) = rel_map.get("mcbbs.packmeta") {
-        return formats::mcbbs::parse(
-            &mut archive,
-            &entries,
-            &root_prefix,
-            idx,
-            &fallback_name,
-        );
+        return formats::mcbbs::parse(&mut archive, &entries, &root_prefix, idx, &fallback_name);
     }
 
     // 3. manifest.json: CraftShelf vs CurseForge
     if let Some(&idx) = rel_map.get("manifest.json") {
-        let raw = read_entry_text_capped(
-            &mut archive,
-            idx,
-            MAX_PACK_MANIFEST_BYTES,
-            "manifest.json",
-        )?;
-        let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            AppError::InvalidInput(format!("manifest.json 解析失败: {e}"))
-        })?;
+        let raw =
+            read_entry_text_capped(&mut archive, idx, MAX_PACK_MANIFEST_BYTES, "manifest.json")?;
+        let doc: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| AppError::InvalidInput(format!("manifest.json 解析失败: {e}")))?;
 
         let is_craftshelf = doc
             .get("appName")
@@ -86,12 +71,7 @@ pub fn detect_and_parse_modpack(pack_path: &Path) -> AppResult<ParsedModpack> {
             || (doc.get("minecraft").is_some() && doc.get("files").is_some());
 
         if is_curseforge {
-            return formats::curseforge::parse(
-                &doc,
-                &entries,
-                &root_prefix,
-                &fallback_name,
-            );
+            return formats::curseforge::parse(&doc, &entries, &root_prefix, &fallback_name);
         }
     }
 

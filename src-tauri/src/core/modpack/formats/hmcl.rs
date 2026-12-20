@@ -26,9 +26,8 @@ pub fn parse<R: Read + Seek>(
         MAX_PACK_MANIFEST_BYTES,
         "modpack.json",
     )?;
-    let doc: Value = serde_json::from_str(&raw).map_err(|e| {
-        AppError::InvalidInput(format!("HMCL modpack.json 格式无效: {e}"))
-    })?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| AppError::InvalidInput(format!("HMCL modpack.json 格式无效: {e}")))?;
 
     let mut mc_version = doc
         .get("gameVersion")
@@ -53,10 +52,15 @@ pub fn parse<R: Read + Seek>(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        let ver = p.get("version").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let ver = p
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
                         if pid == "game" && mc_version.is_none() && !ver.is_empty() {
                             mc_version = Some(ver.to_string());
-                        } else if matches!(pid.as_str(), "forge" | "neoforge" | "fabric" | "quilt") {
+                        } else if matches!(pid.as_str(), "forge" | "neoforge" | "fabric" | "quilt")
+                        {
                             let cleaned = clean_loader_version(&pid, ver, mc_version.as_deref());
                             loader = Some(pid);
                             loader_version = if cleaned.is_empty() {
@@ -99,7 +103,8 @@ pub fn parse<R: Read + Seek>(
         if loader.is_none() {
             loader = inferred_loader;
             if loader.is_some() {
-                warnings.push("HMCL 旧版清单未声明加载器，已从内置模组自动推断，请安装前确认。".into());
+                warnings
+                    .push("HMCL 旧版清单未声明加载器，已从内置模组自动推断，请安装前确认。".into());
             }
         }
     }

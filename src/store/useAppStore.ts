@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { api } from "../api/tauri";
+import { getErrorMessage, isCancelledError, parseAppError } from "../utils/errors";
+import { createProgressLogEntry, useTaskStore } from "./useTaskStore";
 import { t } from "../i18n";
 import {
   extractMissingJavaMajorFromError,
-  isJavaInstallCancelledError,
   isUsableJavaRuntime,
   JAVA_STORAGE_CONFIG,
   resolveInstallableJavaMajor,
@@ -391,7 +392,7 @@ async function changeProtocolHandler(scheme: string, enable: boolean) {
     }));
     return true;
   } catch (e) {
-    useAppStore.getState().pushToast("error", `修改 ${scheme}:// 接管设置失败：${String(e)}`);
+    useAppStore.getState().pushToast("error", `修改 ${scheme}:// 接管设置失败：${getErrorMessage(e)}`);
     return false;
   }
 }
@@ -491,31 +492,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
         };
       }
       const now = Date.now();
-      const sameTask = s.progress?.task === progress.task;
+      const sameTask = s.progress?.task === progress.task && s.progress.taskId === progress.taskId;
       const progressStartedAt = sameTask && s.progressStartedAt !== null ? s.progressStartedAt : now;
       const prevLogs = sameTask ? s.progressLogs : [];
 
-      const rawDetail = progress.detail?.trim() ?? "";
-      const rawLabel = progress.label?.trim() ?? "";
-      const isHeartbeatLabel = rawLabel.includes("后台处理中 · 已运行");
-      const candidateMsg = rawDetail || (!isHeartbeatLabel ? rawLabel : "");
-
-      let progressLogs = prevLogs;
-      if (candidateMsg) {
-        const last = prevLogs[prevLogs.length - 1];
-        if (!last || last.message !== candidateMsg) {
-          const d = new Date(now);
-          const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
-          const nextEntry: ProgressLogEntry = {
-            id: (last?.id ?? 0) + 1,
-            time,
-            message: candidateMsg,
-            stage: progress.stage,
-          };
-          progressLogs =
-            prevLogs.length >= 120 ? [...prevLogs.slice(-119), nextEntry] : [...prevLogs, nextEntry];
-        }
-      }
+      const entry = createProgressLogEntry(progress, prevLogs.at(-1), new Date(now));
+      const progressLogs = entry ? [...prevLogs.slice(-119), entry] : prevLogs;
 
       return {
         progress,
@@ -537,6 +519,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         api.listPresets(),
         api.listLibraryMods(),
         api.getProtocolHandlerStatuses().catch(() => []),
+        useTaskStore.getState().initTaskSystem().catch((e) => {
+          get().pushToast("error", `任务系统初始化失败: ${getErrorMessage(e)}`);
+        }),
       ]);
       applyThemeClass(config.theme);
       const initialId =
@@ -604,7 +589,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
     } catch (e) {
       set({ initialized: true, loading: false });
-      get().pushToast("error", `初始化失败: ${String(e)}`);
+      get().pushToast("error", `初始化失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -698,7 +683,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
     } catch (e) {
       set({ envLoading: false });
-      get().pushToast("error", `环境探测失败: ${String(e)}`);
+      get().pushToast("error", `环境探测失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -716,7 +701,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return true;
     } catch (e) {
-      get().pushToast("error", `切换游戏根目录失败: ${String(e)}`);
+      get().pushToast("error", `切换游戏根目录失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -743,7 +728,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", "已移除该游戏根目录记录");
       return true;
     } catch (e) {
-      get().pushToast("error", `移除游戏根目录失败: ${String(e)}`);
+      get().pushToast("error", `移除游戏根目录失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -767,7 +752,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (e) {
       if (reqId !== refreshVersionsReqId) return;
       set({ versionsLoading: false });
-      get().pushToast("error", `读取版本列表失败: ${String(e)}`);
+      get().pushToast("error", `读取版本列表失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -783,7 +768,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", path ? "已更新默认 Java 运行时" : "已恢复自动匹配 Java");
       return true;
     } catch (e) {
-      get().pushToast("error", `更新默认 Java 失败: ${String(e)}`);
+      get().pushToast("error", `更新默认 Java 失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -802,7 +787,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       return true;
     } catch (e) {
-      get().pushToast("error", `更新 Java 安装目录失败: ${String(e)}`);
+      get().pushToast("error", `更新 Java 安装目录失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -838,11 +823,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return { result, cancelled: false, error: null };
     } catch (e) {
       set({ installingJava: false, progress: null });
-      if (isJavaInstallCancelledError(e)) {
+      if (isCancelledError(e)) {
         get().pushToast("info", "已取消 Java 安装");
         return { result: null, cancelled: true, error: null };
       }
-      const errMsg = String(e);
+      const errMsg = getErrorMessage(e);
       get().pushToast("error", `安装 Java 失败: ${errMsg}`);
       return { result: null, cancelled: false, error: errMsg };
     }
@@ -869,7 +854,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", "已卸载托管的 Java 运行环境");
       return true;
     } catch (e) {
-      get().pushToast("error", `卸载 Java 失败: ${String(e)}`);
+      get().pushToast("error", `卸载 Java 失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -954,7 +939,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", "已添加自定义 Java 运行环境");
       return true;
     } catch (e) {
-      get().pushToast("error", `添加 Java 失败: ${String(e)}`);
+      get().pushToast("error", `添加 Java 失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -970,7 +955,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", "已移除自定义 Java 记录");
       return true;
     } catch (e) {
-      get().pushToast("error", `移除 Java 记录失败: ${String(e)}`);
+      get().pushToast("error", `移除 Java 记录失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -989,7 +974,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       return true;
     } catch (e) {
-      get().pushToast("error", `切换下载源失败: ${String(e)}`);
+      get().pushToast("error", `切换下载源失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1010,7 +995,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       return { ok: true };
     } catch (e) {
-      const msg = String(e);
+      const msg = getErrorMessage(e);
       get().pushToast("error", msg);
       return { ok: false, error: msg };
     }
@@ -1023,7 +1008,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已将版本重命名为「${newId}」`);
       return true;
     } catch (e) {
-      get().pushToast("error", `重命名失败: ${String(e)}`);
+      get().pushToast("error", `重命名失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1035,7 +1020,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", `已删除游戏版本「${versionId}」`);
       return true;
     } catch (e) {
-      get().pushToast("error", `删除版本失败: ${String(e)}`);
+      get().pushToast("error", `删除版本失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1047,7 +1032,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", res.message);
       return true;
     } catch (e) {
-      get().pushToast("error", `移除组件失败: ${String(e)}`);
+      get().pushToast("error", `移除组件失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1131,7 +1116,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       await get().refreshSyncStatus(presetId);
     } catch (e) {
       if (reqId !== selectPresetReqId) return;
-      get().pushToast("error", `加载预设失败: ${String(e)}`);
+      get().pushToast("error", `加载预设失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -1150,7 +1135,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (e) {
       applyThemeClass(prevTheme);
       set((s) => (s.config ? { config: { ...s.config, theme: prevTheme } } : s));
-      get().pushToast("error", `切换主题失败: ${String(e)}`);
+      get().pushToast("error", `切换主题失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -1196,7 +1181,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (e) {
       if (requestId !== linkRequestId) return;
       set({ resolvingExternalUrl: null });
-      get().pushToast("error", `链接解析失败：${String(e)}`);
+      get().pushToast("error", `链接解析失败：${getErrorMessage(e)}`);
     }
   },
 
@@ -1204,7 +1189,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       set({ protocolStatuses: await api.getProtocolHandlerStatuses() });
     } catch (e) {
-      get().pushToast("error", `读取协议接管状态失败：${String(e)}`);
+      get().pushToast("error", `读取协议接管状态失败：${getErrorMessage(e)}`);
     }
   },
   registerProtocolHandler: (scheme) => changeProtocolHandler(scheme, true),
@@ -1213,7 +1198,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       set({ mrpackAssocStatus: await api.getMrpackAssociationStatus() });
     } catch (e) {
-      get().pushToast("error", `读取 .mrpack 文件关联状态失败：${String(e)}`);
+      get().pushToast("error", `读取 .mrpack 文件关联状态失败：${getErrorMessage(e)}`);
     }
   },
   registerMrpackAssociation: async () => {
@@ -1221,7 +1206,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ mrpackAssocStatus: await api.registerMrpackAssociation() });
       return true;
     } catch (e) {
-      get().pushToast("error", `关联 .mrpack 文件失败：${String(e)}`);
+      get().pushToast("error", `关联 .mrpack 文件失败：${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1230,7 +1215,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ mrpackAssocStatus: await api.unregisterMrpackAssociation() });
       return true;
     } catch (e) {
-      get().pushToast("error", `取消 .mrpack 文件关联失败：${String(e)}`);
+      get().pushToast("error", `取消 .mrpack 文件关联失败：${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1243,7 +1228,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ config: await api.setProtocolPromptDismissed(dismissed) });
       return true;
     } catch (e) {
-      get().pushToast("error", `保存启动提示设置失败：${String(e)}`);
+      get().pushToast("error", `保存启动提示设置失败：${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1272,7 +1257,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", "已绑定游戏 mods 目录");
       return true;
     } catch (e) {
-      get().pushToast("error", `绑定游戏目录失败: ${String(e)}`);
+      get().pushToast("error", `绑定游戏目录失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1292,7 +1277,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       return true;
     } catch (e) {
-      get().pushToast("error", `切换同步策略失败: ${String(e)}`);
+      get().pushToast("error", `切换同步策略失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1313,7 +1298,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return true;
     } catch (e) {
       set({ progress: null });
-      get().pushToast("error", `扫描目录失败: ${String(e)}`);
+      get().pushToast("error", `扫描目录失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1330,7 +1315,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已创建预设「${created.name}」`);
       return created;
     } catch (e) {
-      get().pushToast("error", `创建预设失败: ${String(e)}`);
+      get().pushToast("error", `创建预设失败: ${getErrorMessage(e)}`);
       return null;
     }
   },
@@ -1346,7 +1331,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已更新预设「${input.name}」`);
       return true;
     } catch (e) {
-      get().pushToast("error", `更新预设失败: ${String(e)}`);
+      get().pushToast("error", `更新预设失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1363,7 +1348,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", `已删除预设「${target?.name ?? ""}」`);
       return true;
     } catch (e) {
-      get().pushToast("error", `删除预设失败: ${String(e)}`);
+      get().pushToast("error", `删除预设失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1380,7 +1365,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已克隆预设「${cloned.name}」`);
       return true;
     } catch (e) {
-      get().pushToast("error", `克隆预设失败: ${String(e)}`);
+      get().pushToast("error", `克隆预设失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1402,7 +1387,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
     } catch (e) {
       set({ progress: null });
-      get().pushToast("error", `导入失败: ${String(e)}`);
+      get().pushToast("error", `导入失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -1418,7 +1403,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已向当前预设添加 ${count} 个模组`);
       return true;
     } catch (e) {
-      get().pushToast("error", `添加模组失败: ${String(e)}`);
+      get().pushToast("error", `添加模组失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1438,7 +1423,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return true;
     } catch (e) {
-      get().pushToast("error", `更新模组状态失败: ${String(e)}`);
+      get().pushToast("error", `更新模组状态失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1459,7 +1444,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", `已从当前预设移除 ${hashes.length} 个模组（中央仓库仍保留）`);
       return true;
     } catch (e) {
-      get().pushToast("error", `移除模组失败: ${String(e)}`);
+      get().pushToast("error", `移除模组失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1477,7 +1462,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", `已彻底删除 ${res.removedMods} 个模组`);
       return true;
     } catch (e) {
-      get().pushToast("error", `删除仓库模组失败: ${String(e)}`);
+      get().pushToast("error", `删除仓库模组失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1497,7 +1482,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return true;
     } catch (e) {
-      get().pushToast("error", `清理仓库失败: ${String(e)}`);
+      get().pushToast("error", `清理仓库失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1541,7 +1526,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       return true;
     } catch (e) {
-      get().pushToast("error", `应用预设失败: ${String(e)}`);
+      get().pushToast("error", `应用预设失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1568,7 +1553,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return true;
     } catch (e) {
       set({ progress: null });
-      get().pushToast("error", `导入预设失败: ${String(e)}`);
+      get().pushToast("error", `导入预设失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1579,7 +1564,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const preview = await api.previewModpack(filePath);
       set({ pendingModpackPreview: preview });
     } catch (e) {
-      get().pushToast("error", `无法解析整合包: ${String(e)}`);
+      get().pushToast("error", `无法解析整合包: ${getErrorMessage(e)}`);
     }
   },
 
@@ -1604,10 +1589,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return res;
     } catch (e) {
       get().setProgress(null);
-      const outcome = classifyModpackInstallResult(null, e);
-      get().pushToast(outcome.toastType, outcome.toastMessage, {
-        durationMs: outcome.outcome === "cancelled" ? 4200 : 6500,
-      });
+      const message = getErrorMessage(e);
+      if (isCancelledError(e)) {
+        get().pushToast("info", message);
+      } else {
+        get().pushToast("error", `整合包安装失败: ${message}`, { durationMs: 6500 });
+      }
       return null;
     }
   },
@@ -1640,7 +1627,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return res;
     } catch (e) {
-      get().pushToast("error", `补齐模组失败: ${String(e)}`);
+      get().pushToast("error", `补齐模组失败: ${getErrorMessage(e)}`);
       return null;
     }
   },
@@ -1659,7 +1646,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const msAuthConfig = await api.getMsAuthConfig();
       set({ msAuthConfig, msAuthConfigError: null });
     } catch (e) {
-      set({ msAuthConfigError: String(e) });
+      set({ msAuthConfigError: getErrorMessage(e) });
     }
   },
 
@@ -1681,7 +1668,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return true;
     } catch (e) {
-      get().pushToast("error", `切换账号失败: ${String(e)}`);
+      get().pushToast("error", `切换账号失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1698,7 +1685,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已添加并切换至离线账号「${created.username}」`);
       return created;
     } catch (e) {
-      get().pushToast("error", `添加离线账号失败: ${String(e)}`);
+      get().pushToast("error", `添加离线账号失败: ${getErrorMessage(e)}`);
       return null;
     }
   },
@@ -1715,7 +1702,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已将离线账号重命名为「${updated.username}」`);
       return true;
     } catch (e) {
-      get().pushToast("error", `修改离线账号失败: ${String(e)}`);
+      get().pushToast("error", `修改离线账号失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1731,7 +1718,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", "已移除该账号");
       return true;
     } catch (e) {
-      get().pushToast("error", `删除账号失败: ${String(e)}`);
+      get().pushToast("error", `删除账号失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1752,7 +1739,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
       return { ok: true };
     } catch (e) {
-      const msg = String(e);
+      const msg = getErrorMessage(e);
       get().pushToast("error", msg);
       return { ok: false, error: msg };
     }
@@ -1770,7 +1757,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", `已刷新微软正版账号「${refreshed.username}」的凭证与皮肤`);
       return true;
     } catch (e) {
-      const raw = String(e);
+      const raw = getErrorMessage(e);
       const clean = raw.replace("[AUTH_RELOGIN_REQUIRED]", "").trim();
       void get().loadAccounts();
       get().pushToast("error", `刷新凭证失败: ${clean}`);
@@ -1831,7 +1818,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         `已保存启动配置（玩家：${saved.playerName}，内存：${saved.maxMemoryMb} MB）`,
       );
     } catch (e) {
-      get().pushToast("error", `保存启动配置失败: ${String(e)}`);
+      get().pushToast("error", `保存启动配置失败: ${getErrorMessage(e)}`);
     }
   },
 
@@ -1924,8 +1911,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       void get().loadAccounts();
     } catch (e) {
       set({ progress: null, launchingVersionId: null });
-      const rawErr = String(e);
-      if (rawErr.includes("[AUTH_RELOGIN_REQUIRED]")) {
+      const error = parseAppError(e);
+      const rawErr = getErrorMessage(error);
+      if (error.code === "AUTH_RELOGIN_REQUIRED" || rawErr.includes("[AUTH_RELOGIN_REQUIRED]")) {
         const clean = rawErr.replace("[AUTH_RELOGIN_REQUIRED]", "").trim();
         void get().loadAccounts();
         set((s) => ({
@@ -1935,7 +1923,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         get().pushToast("error", clean);
         return;
       }
-      const missingMajor = !req.javaPath ? extractMissingJavaMajorFromError(e) : null;
+      const missingMajor = !req.javaPath ? extractMissingJavaMajorFromError(rawErr) : null;
       if (missingMajor) {
         const installMajor = resolveInstallableJavaMajor(missingMajor);
         set({
@@ -1960,7 +1948,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       recordManualStop(instanceId);
       get().pushToast("info", "已发送终止信号给游戏进程");
     } catch (e) {
-      get().pushToast("error", String(e));
+      get().pushToast("error", getErrorMessage(e));
     }
   },
 
@@ -2151,7 +2139,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         return null;
       }
       set({ crashAnalyzing: false });
-      get().pushToast("error", `崩溃诊断失败: ${String(e)}`);
+      get().pushToast("error", `崩溃诊断失败: ${getErrorMessage(e)}`);
       return null;
     }
   },
@@ -2223,7 +2211,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (e) {
       set({ checkingAppUpdate: false });
       if (!silent) {
-        get().pushToast("error", `检查更新失败: ${String(e)}`);
+        get().pushToast("error", `检查更新失败: ${getErrorMessage(e)}`);
       }
       return null;
     }
@@ -2242,9 +2230,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return true;
     } catch (e) {
-      const msg = String(e);
-      const lower = msg.toLowerCase();
-      if (msg.includes("已取消") || lower.includes("cancel")) {
+      const msg = getErrorMessage(e);
+      if (isCancelledError(e)) {
         set({ updatingApp: false, appUpdateProgress: null, appUpdateError: null });
         get().pushToast("info", "已取消应用更新下载");
         return false;
@@ -2285,7 +2272,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", `已忽略版本 v${ver}，可在设置中随时取消忽略`);
       return true;
     } catch (e) {
-      get().pushToast("error", `忽略版本失败: ${String(e)}`);
+      get().pushToast("error", `忽略版本失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -2304,7 +2291,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", "已取消忽略更新版本");
       return true;
     } catch (e) {
-      get().pushToast("error", `取消忽略失败: ${String(e)}`);
+      get().pushToast("error", `取消忽略失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -2320,7 +2307,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("success", "已保存应用更新与镜像设置");
       return true;
     } catch (e) {
-      get().pushToast("error", `保存更新设置失败: ${String(e)}`);
+      get().pushToast("error", `保存更新设置失败: ${getErrorMessage(e)}`);
       return false;
     }
   },

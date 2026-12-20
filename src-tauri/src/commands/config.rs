@@ -1,9 +1,108 @@
+use crate::core::platform_capabilities::{current_platform_capabilities, PlatformCapabilities};
+use crate::core::storage::{DataDirRecoveryState, DataDirSource};
 use crate::core::{mc_locator, storage};
 use crate::error::{AppError, AppResult};
 use crate::models::{AppConfig, DetectedMcDir, MigrateDataDirResult};
 use crate::AppState;
-use std::path::{Component, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 use tauri::{AppHandle, Manager, State};
+
+#[tauri::command]
+pub fn get_platform_capabilities() -> PlatformCapabilities {
+    current_platform_capabilities()
+}
+
+#[tauri::command]
+pub fn get_data_dir_recovery_state(state: State<'_, AppState>) -> Option<DataDirRecoveryState> {
+    state
+        .data_dir_recovery
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+pub fn resolve_data_dir_recovery(
+    state: State<'_, AppState>,
+    action: String,
+    new_path: Option<String>,
+) -> AppResult<DataDirRecoveryState> {
+    let _guard = state.storage.begin_write()?;
+    let mut pending = state
+        .data_dir_recovery
+        .lock()
+        .map_err(|_| AppError::Other("数据目录恢复状态锁异常".into()))?;
+    resolve_recovery(
+        &mut pending,
+        &state.default_app_data_dir,
+        &action,
+        new_path.as_deref(),
+    )
+}
+
+fn resolve_recovery(
+    pending: &mut Option<DataDirRecoveryState>,
+    default_dir: &Path,
+    action: &str,
+    new_path: Option<&str>,
+) -> AppResult<DataDirRecoveryState> {
+    let mut result = pending
+        .as_ref()
+        .filter(|s| s.needs_recovery)
+        .cloned()
+        .ok_or_else(|| AppError::InvalidInput("当前没有待恢复的数据目录".into()))?;
+    match action {
+        "retry" => {
+            let original = Path::new(&result.configured_dir);
+            if !original.is_dir() {
+                return Err(AppError::DataDirUnavailable(
+                    "原数据目录仍不可用，请检查路径或重新连接磁盘".into(),
+                ));
+            }
+            storage::validate_existing_or_creatable_custom_data_dir(original)?;
+        }
+        "relocate" => {
+            let path = Path::new(new_path.unwrap_or_default().trim());
+            if !path.is_absolute() {
+                return Err(AppError::InvalidInput(
+                    "请选择新的数据目录（绝对路径）".into(),
+                ));
+            }
+            let source = if result.source == "exe_pointer" {
+                DataDirSource::ExePointer
+            } else {
+                DataDirSource::AppDataPointer
+            };
+            storage::validate_existing_or_creatable_custom_data_dir(path)?;
+            storage::update_custom_data_dir_pointer(default_dir, path, source)?;
+            result.configured_dir = path.to_string_lossy().into_owned();
+            if source == DataDirSource::AppDataPointer {
+                result.source = "appdata_pointer".into();
+                result.pointer_file = Some(
+                    default_dir
+                        .join("data_dir.txt")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        "use_default" => {
+            storage::clear_custom_data_dir_pointers(default_dir)?;
+            result.configured_dir.clone_from(&result.default_dir);
+            result.source = "default".into();
+            result.pointer_file = None;
+            result.error_message.clear();
+            result.needs_recovery = false;
+            *pending = None;
+            return Ok(result);
+        }
+        _ => return Err(AppError::InvalidInput("未知的数据目录恢复操作".into())),
+    }
+    result.needs_recovery = false;
+    result.error_message = "数据目录已就绪，请重启 CraftShelf 加载。".into();
+    *pending = Some(result.clone());
+    Ok(result)
+}
 
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> AppResult<AppConfig> {
@@ -249,5 +348,48 @@ mod reliability_tests {
         assert!(storage.begin_write().is_err());
         let next = crate::db::Database::open(&dst.join("craftshelf.db")).unwrap();
         assert_eq!(next.get_setting("test").unwrap().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn recovery_validates_before_updating_pointer_and_keeps_active_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let old = base.join("missing");
+        let new = base.join("new");
+        let pointer = base.join("data_dir.txt");
+        std::fs::write(&pointer, old.to_str().unwrap()).unwrap();
+        let mut pending = Some(DataDirRecoveryState {
+            needs_recovery: true,
+            configured_dir: old.display().to_string(),
+            default_dir: base.display().to_string(),
+            active_dir: base.display().to_string(),
+            source: "appdata_pointer".into(),
+            error_message: "offline".into(),
+            pointer_file: Some(pointer.display().to_string()),
+        });
+        for (action, path) in [
+            ("retry", None),
+            ("relocate", None),
+            ("relocate", Some("relative")),
+            ("unknown", None),
+        ] {
+            assert!(resolve_recovery(&mut pending, base, action, path).is_err());
+            assert!(pending.as_ref().unwrap().needs_recovery);
+            assert_eq!(
+                std::fs::read_to_string(&pointer).unwrap(),
+                old.to_str().unwrap()
+            );
+        }
+        std::fs::create_dir(&old).unwrap();
+        let retried = resolve_recovery(&mut pending.clone(), base, "retry", None).unwrap();
+        assert!(!retried.needs_recovery && retried.error_message.contains("重启"));
+        let moved = resolve_recovery(&mut pending, base, "relocate", new.to_str()).unwrap();
+        assert!(!pending.unwrap().needs_recovery);
+        assert_eq!(moved.active_dir, base.to_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&pointer).unwrap(),
+            new.to_str().unwrap()
+        );
+        assert!(new.is_dir() && old.is_dir());
     }
 }

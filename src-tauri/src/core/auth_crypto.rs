@@ -138,7 +138,9 @@ fn build_macos_add_script(id: &str, encoded_b64: &str) -> AppResult<(String, usi
     let chunks = plan_keyring_chunks(encoded_b64, MACOS_CHUNK_SIZE)?;
     if chunks.is_empty() {
         return Ok((
-            format!("add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {encoded_b64}\n"),
+            format!(
+                "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {encoded_b64}\n"
+            ),
             0,
         ));
     }
@@ -316,7 +318,9 @@ pub fn decrypt_secret(stored: &str) -> Result<String, DecryptError> {
         }
         SecretEnvelope::Keychain(id) => {
             if !validate_keyring_id(id) {
-                return Err(DecryptError::Corrupted("macOS Keychain 凭证标识格式无效".into()));
+                return Err(DecryptError::Corrupted(
+                    "macOS Keychain 凭证标识格式无效".into(),
+                ));
             }
             #[cfg(target_os = "macos")]
             {
@@ -331,7 +335,9 @@ pub fn decrypt_secret(stored: &str) -> Result<String, DecryptError> {
         }
         SecretEnvelope::SecretService(id) => {
             if !validate_keyring_id(id) {
-                return Err(DecryptError::Corrupted("Linux Secret Service 凭证标识格式无效".into()));
+                return Err(DecryptError::Corrupted(
+                    "Linux Secret Service 凭证标识格式无效".into(),
+                ));
             }
             #[cfg(target_os = "linux")]
             {
@@ -356,7 +362,9 @@ pub fn delete_secret(stored: &str) -> AppResult<()> {
     match parse_secret_envelope(stored) {
         SecretEnvelope::Keychain(id) => {
             if !validate_keyring_id(id) {
-                return Err(AppError::InvalidInput("macOS Keychain 凭证标识格式无效".into()));
+                return Err(AppError::InvalidInput(
+                    "macOS Keychain 凭证标识格式无效".into(),
+                ));
             }
             #[cfg(target_os = "macos")]
             {
@@ -366,7 +374,9 @@ pub fn delete_secret(stored: &str) -> AppResult<()> {
         }
         SecretEnvelope::SecretService(id) => {
             if !validate_keyring_id(id) {
-                return Err(AppError::InvalidInput("Linux Secret Service 凭证标识格式无效".into()));
+                return Err(AppError::InvalidInput(
+                    "Linux Secret Service 凭证标识格式无效".into(),
+                ));
             }
             #[cfg(target_os = "linux")]
             {
@@ -421,7 +431,9 @@ fn dpapi_protect(data: &[u8]) -> AppResult<Vec<u8>> {
     };
     if ok == 0 {
         let err = std::io::Error::last_os_error();
-        return Err(AppError::Other(format!("Windows DPAPI 加密凭证失败: {err}")));
+        return Err(AppError::Other(format!(
+            "Windows DPAPI 加密凭证失败: {err}"
+        )));
     }
     let result = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
@@ -656,7 +668,9 @@ fn linux_secret_tool_store_raw(attr_id: &str, value: &str) -> AppResult<()> {
         if let Err(e) = stdin.write_all(value.as_bytes()) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(AppError::Other(format!("写入 Linux Secret Service 失败: {e}")));
+            return Err(AppError::Other(format!(
+                "写入 Linux Secret Service 失败: {e}"
+            )));
         }
     }
     let output = child
@@ -686,7 +700,9 @@ fn linux_secret_tool_lookup_raw(attr_id: &str) -> Result<String, DecryptError> {
         ])
         .output()
         .map_err(|e| {
-            DecryptError::KeyUnavailable(format!("无法调用 Linux Secret Service (secret-tool): {e}"))
+            DecryptError::KeyUnavailable(format!(
+                "无法调用 Linux Secret Service (secret-tool): {e}"
+            ))
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -756,7 +772,10 @@ mod tests {
 
     #[test]
     fn parses_secret_envelopes_and_rejects_unknown_prefixes() {
-        assert_eq!(parse_secret_envelope("dpapi:v1:abc"), SecretEnvelope::Dpapi("abc"));
+        assert_eq!(
+            parse_secret_envelope("dpapi:v1:abc"),
+            SecretEnvelope::Dpapi("abc")
+        );
         assert_eq!(
             parse_secret_envelope("keychain:deadbeef01"),
             SecretEnvelope::Keychain("deadbeef01")
@@ -774,7 +793,10 @@ mod tests {
             SecretEnvelope::LegacyPlaintext("c2VjcmV0")
         );
         assert_eq!(parse_secret_envelope(""), SecretEnvelope::Unknown);
-        assert_eq!(parse_secret_envelope("other:v1:abc"), SecretEnvelope::Unknown);
+        assert_eq!(
+            parse_secret_envelope("other:v1:abc"),
+            SecretEnvelope::Unknown
+        );
     }
 
     #[test]
@@ -848,8 +870,14 @@ mod tests {
     fn keyring_payload_and_macos_script_helpers_roundtrip() {
         let secret = "line1\nline2-你好-token";
         let encoded = BASE64.encode(secret.as_bytes());
-        assert_eq!(decode_keyring_payload(&format!("{encoded}\n")).unwrap(), secret);
-        assert_eq!(decode_keyring_payload(&format!("{encoded}\r\n")).unwrap(), secret);
+        assert_eq!(
+            decode_keyring_payload(&format!("{encoded}\n")).unwrap(),
+            secret
+        );
+        assert_eq!(
+            decode_keyring_payload(&format!("{encoded}\r\n")).unwrap(),
+            secret
+        );
         assert!(matches!(
             decode_keyring_payload("\n"),
             Err(DecryptError::KeyUnavailable(_))
@@ -864,7 +892,10 @@ mod tests {
             script,
             format!("add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a abc123 -w {encoded}\n")
         );
-        assert_eq!(parse_chunk_manifest(&encoded, "macOS Keychain").unwrap(), None);
+        assert_eq!(
+            parse_chunk_manifest(&encoded, "macOS Keychain").unwrap(),
+            None
+        );
 
         // Large payload must be chunked well below Darwin's 4096-byte `security -i` fgets buffer.
         let large_secret = "x".repeat(4000);

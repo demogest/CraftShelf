@@ -1,9 +1,11 @@
 use crate::core::java_config::{
     IMAGE_TYPE_JRE, MIRROR_BMCLAPI, MIRROR_OFFICIAL, SETTING_DOWNLOAD_MIRROR,
-    SETTING_JAVA_INSTALL_DIR,
+    SETTING_JAVA_INSTALL_DIR, TASK_INSTALL_JAVA,
 };
 use crate::core::storage::{CasStorage, PendingInstall};
-use crate::core::{env_detector, java_installer, mc_locator};
+use crate::core::task_manager::{TaskHandle, TaskManager};
+use crate::core::version_installer::DownloadContext;
+use crate::core::{env_detector, java_installer, mc_locator, platform_capabilities};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AppConfig, GameRoot, InstallJavaRequest, InstallJavaResult, JavaRuntime, RemoteJavaRelease,
@@ -11,59 +13,24 @@ use crate::models::{
 };
 use crate::AppState;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
-
-struct JavaInstallSlotGuard {
-    _reservation: PendingInstall,
-    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-}
-
-impl Drop for JavaInstallSlotGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = None;
-        }
-    }
-}
+use std::sync::Arc;
+use tauri::{AppHandle, State};
 
 fn acquire_java_install_slot(
     storage: &CasStorage,
-    slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
-) -> AppResult<(Arc<AtomicBool>, JavaInstallSlotGuard)> {
-    // The installer writes its download, staging directory and final swap under
-    // runtimes/. Exclude migration for that whole interval without holding locks.
+    manager: &TaskManager,
+    app: Option<AppHandle>,
+) -> AppResult<(Arc<TaskHandle>, PendingInstall)> {
+    // Keep migration excluded through extraction, directory swap and DB registration.
     let reservation = storage.reserve_install()?;
-    let mut guard = slot
-        .lock()
-        .map_err(|_| AppError::Other("Java 安装状态锁异常".into()))?;
-    if guard.is_some() {
-        return Err(AppError::InvalidInput(
-            "当前已有 Java 安装任务正在进行，请等待完成或先取消".into(),
-        ));
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    *guard = Some(flag.clone());
-    Ok((
-        flag,
-        JavaInstallSlotGuard {
-            slot: slot.clone(),
-            _reservation: reservation,
-        },
-    ))
-}
-
-fn cancel_java_install_slot(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) -> AppResult<bool> {
-    let guard = slot
-        .lock()
-        .map_err(|_| AppError::Other("Java 安装状态锁异常".into()))?;
-    if let Some(flag) = guard.as_ref() {
-        flag.store(true, Ordering::Relaxed);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let task = super::versions::start_task(
+        manager,
+        app,
+        TASK_INSTALL_JAVA,
+        "正在安装 Java".into(),
+        TASK_INSTALL_JAVA,
+    )?;
+    Ok((task, reservation))
 }
 
 #[tauri::command]
@@ -107,11 +74,7 @@ pub fn remove_custom_java(state: State<'_, AppState>, path: String) -> AppResult
 
 #[tauri::command]
 pub fn set_default_java(state: State<'_, AppState>, path: Option<String>) -> AppResult<AppConfig> {
-    env_detector::store_default_java_path(
-        &state.db,
-        state.storage.data_dir(),
-        path.as_deref(),
-    )?;
+    env_detector::store_default_java_path(&state.db, state.storage.data_dir(), path.as_deref())?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }
@@ -154,12 +117,13 @@ pub async fn fetch_remote_java_releases(
     state: State<'_, AppState>,
     image_type: Option<String>,
 ) -> AppResult<Vec<RemoteJavaRelease>> {
+    platform_capabilities::ensure_java_auto_install_supported()?;
     let mirror = state
         .db
         .get_setting(SETTING_DOWNLOAD_MIRROR)?
         .unwrap_or_else(|| MIRROR_BMCLAPI.to_string());
     let img = image_type.as_deref().unwrap_or(IMAGE_TYPE_JRE);
-    java_installer::fetch_remote_java_releases(&mirror, img).await
+    java_installer::fetch_remote_java_releases(&mirror, img, &state.download_scheduler).await
 }
 
 #[tauri::command]
@@ -168,32 +132,33 @@ pub async fn install_java_runtime(
     state: State<'_, AppState>,
     req: InstallJavaRequest,
 ) -> AppResult<InstallJavaResult> {
+    platform_capabilities::ensure_java_auto_install_supported()?;
     state.storage.ensure_writable()?;
-    let (cancel_flag, _slot_guard) =
-        acquire_java_install_slot(&state.storage, &state.java_install_cancel)?;
     let mirror = state
         .db
         .get_setting(SETTING_DOWNLOAD_MIRROR)?
         .unwrap_or_else(|| MIRROR_BMCLAPI.to_string());
-    // The reservation keeps this check valid through the swap and DB registration.
-    state.storage.ensure_writable()?;
-    java_installer::install_java_runtime(
+    let (task, _reservation) =
+        acquire_java_install_slot(&state.storage, &state.task_manager, Some(app))?;
+    let ctx = DownloadContext::managed(&state.download_scheduler, &task);
+    let result = java_installer::install_java_runtime(
         &state.db,
         state.storage.data_dir(),
         &state.running_games,
         &mirror,
         &req,
-        cancel_flag,
-        |evt| {
-            let _ = app.emit("task-progress", evt);
-        },
+        &ctx,
+        |evt| task.emit_progress_event(evt),
     )
-    .await
+    .await;
+    super::versions::finish_task(&task, result, "Java 安装完成")
 }
 
 #[tauri::command]
 pub fn cancel_java_install(state: State<'_, AppState>) -> AppResult<bool> {
-    cancel_java_install_slot(&state.java_install_cancel)
+    state
+        .task_manager
+        .cancel_by_exclusive_key(TASK_INSTALL_JAVA)
 }
 
 #[tauri::command]
@@ -297,9 +262,13 @@ pub fn add_game_root(
     } else {
         name.trim().to_string()
     };
-    let mut root = state.db.upsert_game_root(&label, trimmed, "custom", false)?;
+    let mut root = state
+        .db
+        .upsert_game_root(&label, trimmed, "custom", false)?;
     root.version_count = mc_locator::count_versions_in_root(&pb);
-    state.db.set_setting("active_game_root_id", Some(&root.id))?;
+    state
+        .db
+        .set_setting("active_game_root_id", Some(&root.id))?;
     Ok(root)
 }
 
@@ -310,7 +279,9 @@ pub fn remove_game_root(state: State<'_, AppState>, root_id: String) -> AppResul
 
 #[tauri::command]
 pub fn set_active_game_root(state: State<'_, AppState>, root_id: String) -> AppResult<AppConfig> {
-    state.db.set_setting("active_game_root_id", Some(&root_id))?;
+    state
+        .db
+        .set_setting("active_game_root_id", Some(&root_id))?;
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
 }
@@ -323,25 +294,22 @@ mod tests {
     fn java_install_slot_prevents_concurrency_and_supports_cancel() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = CasStorage::new(tmp.path()).unwrap();
-        let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
-        assert!(!cancel_java_install_slot(&slot).unwrap());
-
-        let (flag, guard) = acquire_java_install_slot(&storage, &slot).unwrap();
-        assert!(acquire_java_install_slot(&storage, &slot).is_err());
+        let manager = TaskManager::new();
+        let start = || acquire_java_install_slot(&storage, &manager, None);
+        assert!(!manager.cancel_by_exclusive_key(TASK_INSTALL_JAVA).unwrap());
+        let (task, reservation) = start().unwrap();
+        assert!(start().is_err());
         assert!(storage.begin_maintenance().is_err());
         assert!(storage.begin_write().is_ok());
-        assert!(!flag.load(Ordering::Relaxed));
-        assert!(cancel_java_install_slot(&slot).unwrap());
-        assert!(flag.load(Ordering::Relaxed));
-
-        drop(guard);
-        assert!(!cancel_java_install_slot(&slot).unwrap());
+        assert!(!task.is_cancelled());
+        assert!(manager.cancel_by_exclusive_key(TASK_INSTALL_JAVA).unwrap());
+        assert!(task.is_cancelled());
+        drop((task, reservation));
+        assert!(!manager.cancel_by_exclusive_key(TASK_INSTALL_JAVA).unwrap());
         assert!(storage.begin_maintenance().is_ok());
-        let (_flag2, guard2) = acquire_java_install_slot(&storage, &slot).unwrap();
-        drop(guard2);
+        drop(start().unwrap());
         storage.mark_migrated();
-        assert!(acquire_java_install_slot(&storage, &slot).is_err());
-        assert!(slot.lock().unwrap().is_none());
+        assert!(start().is_err());
     }
 
     #[test]

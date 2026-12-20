@@ -18,8 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-pub const MS_AUTH_DISABLED_MSG: &str =
-    "当前构建暂未开放微软正版登录，请使用离线账号。";
+pub const MS_AUTH_DISABLED_MSG: &str = "当前构建暂未开放微软正版登录，请使用离线账号。";
 
 /// Whether Microsoft Official Login is enabled in the current build (`CRAFTSHELF_MS_AUTH_ENABLED`).
 pub fn ms_auth_enabled() -> bool {
@@ -246,7 +245,11 @@ pub fn strip_uuid_dashes(raw: &str) -> AppResult<String> {
         .filter(|c| *c != '-')
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if clean.len() != 32 || !clean.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if clean.len() != 32
+        || !clean
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(AppError::InvalidInput(format!("无效的 UUID: {raw}")));
     }
     Ok(clean)
@@ -427,7 +430,11 @@ pub async fn poll_and_complete_login(
     let mut interval_secs = initial_interval_secs.clamp(2, 30);
     let deadline = Instant::now() + Duration::from_secs(expires_in_secs.clamp(60, 1800));
 
-    emit_stage(Some(app), "polling", "等待你在浏览器中输入验证码并完成授权...");
+    emit_stage(
+        Some(app),
+        "polling",
+        "等待你在浏览器中输入验证码并完成授权...",
+    );
 
     let ms_tokens = loop {
         sleep_cancellable(Duration::from_secs(interval_secs), &cancel).await?;
@@ -468,7 +475,9 @@ pub async fn poll_and_complete_login(
                     return Err(AppError::Other("微软登录验证码已过期，请重新获取".into()));
                 }
                 "bad_verification_code" => {
-                    return Err(AppError::InvalidInput("设备验证码无效，请重新发起登录".into()));
+                    return Err(AppError::InvalidInput(
+                        "设备验证码无效，请重新发起登录".into(),
+                    ));
                 }
                 other => {
                     let desc = err.error_description.unwrap_or_default();
@@ -802,7 +811,8 @@ async fn complete_xbox_mc_and_persist(
 
     let ms_refresh_enc = auth_crypto::encrypt_secret(ms_refresh_token)?;
     let mc_access_enc = auth_crypto::encrypt_secret(&mc_login.access_token)?;
-    let expires_at = (Utc::now() + ChronoDuration::seconds(mc_login.expires_in as i64)).to_rfc3339();
+    let expires_at =
+        (Utc::now() + ChronoDuration::seconds(mc_login.expires_in as i64)).to_rfc3339();
 
     let rec = db.upsert_microsoft_account(
         &profile.username,
@@ -841,7 +851,9 @@ pub async fn ensure_valid_mc_session(
         .get_account_record(account_id)?
         .ok_or_else(|| AppError::NotFound(format!("未找到账号: {account_id}")))?;
     if rec.account_type != "microsoft" {
-        return Err(AppError::InvalidInput("仅微软正版账号支持正版凭证验证".into()));
+        return Err(AppError::InvalidInput(
+            "仅微软正版账号支持正版凭证验证".into(),
+        ));
     }
 
     if !force_refresh {

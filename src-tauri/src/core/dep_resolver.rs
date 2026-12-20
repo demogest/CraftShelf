@@ -1,11 +1,12 @@
 use crate::core::analyzer;
 use crate::core::marketplace::{self, checked_response, network_error, pinned_version};
 use crate::core::marketplace::{
-    build_client, get_curseforge_versions, get_modrinth_versions, sanitize_curseforge_key,
-    search_market,
+    get_curseforge_versions, get_modrinth_versions, sanitize_curseforge_key, scheduled_client,
+    search_with_client,
 };
 use crate::core::mod_parser::parse_mod_from_file;
 use crate::core::storage::CasStorage;
+use crate::core::{download_scheduler::DownloadScheduler, task_manager::TaskHandle};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -700,7 +701,7 @@ async fn cross_source_fallback(
             page: 1,
             page_size: 8,
         };
-        let res = search_market(&req, cf_api_key).await?;
+        let res = search_with_client(client, &req, cf_api_key, None).await?;
         if res.items.is_empty() && !res.warnings.is_empty() {
             return Err(AppError::Other(res.warnings.join("；")));
         }
@@ -734,11 +735,14 @@ async fn cross_source_fallback(
 /// checking target preset / target mods folder / central library AND automatically cross-searching
 /// Modrinth <-> CurseForge when a dependency isn't available on the parent's source!
 pub async fn resolve_market_dependencies(
+    scheduler: &DownloadScheduler,
+    task: Option<&TaskHandle>,
     db: &Database,
     req: &ResolveDependenciesRequest,
     cf_api_key: Option<&str>,
 ) -> AppResult<DependencyPlan> {
-    let client = build_client()?;
+    let client = scheduled_client(scheduler)?;
+    let cancel = task.map(TaskHandle::cancel_flag).unwrap_or_default();
     let index = LocalInstallIndex::try_build(
         db,
         &req.target_kind,
@@ -749,6 +753,10 @@ pub async fn resolve_market_dependencies(
 
     let mc = req.mc_version.as_deref();
     let loader = req.loader.as_deref();
+    if let Some(t) = task {
+        t.wait_if_paused().await?;
+    }
+    let permit = scheduler.acquire_permit_cancellable(&cancel).await?;
     let root = pinned_version(
         &client,
         &req.source,
@@ -757,6 +765,7 @@ pub async fn resolve_market_dependencies(
         cf_api_key,
     )
     .await?;
+    drop(permit);
     if !compatible(&root, mc, loader) {
         return Err(AppError::InvalidInput(
             "所选版本与 Minecraft 或加载器不兼容".into(),
@@ -769,6 +778,10 @@ pub async fn resolve_market_dependencies(
     let mut items: HashMap<(String, String), ResolvedDependencyItem> = HashMap::new();
     let mut pins = HashMap::new();
     while let Some((dep, depth, parent)) = queue.pop_front() {
+        if let Some(t) = task {
+            t.wait_if_paused().await?;
+        }
+        let _permit = scheduler.acquire_permit_cancellable(&cancel).await?;
         let mut src = dep.source;
         let mut pid = dep.project_id;
         let required = dep.dependency_type == "required";
@@ -916,6 +929,7 @@ pub async fn resolve_market_dependencies(
 /// Automatically search BOTH Modrinth and CurseForge (with canonical library aliases & scoring)
 /// for a missing dependency `mod_id`, verifying a compatible version actually exists!
 pub async fn search_and_resolve_by_mod_id(
+    scheduler: &DownloadScheduler,
     mod_id: &str,
     required_by: &str,
     mc_version: Option<&str>,
@@ -923,7 +937,18 @@ pub async fn search_and_resolve_by_mod_id(
     index: &LocalInstallIndex,
     cf_api_key: Option<&str>,
 ) -> Option<ResolvedDependencyItem> {
-    match try_search_by_mod_id(mod_id, required_by, mc_version, loader, index, cf_api_key).await {
+    match try_search_by_mod_id(
+        scheduler,
+        None,
+        mod_id,
+        required_by,
+        mc_version,
+        loader,
+        index,
+        cf_api_key,
+    )
+    .await
+    {
         Ok(item) => item,
         Err(err) => {
             eprintln!("解析 {mod_id} 失败：{err}");
@@ -933,6 +958,8 @@ pub async fn search_and_resolve_by_mod_id(
 }
 
 pub(crate) async fn try_search_by_mod_id(
+    scheduler: &DownloadScheduler,
+    task: Option<&TaskHandle>,
     mod_id: &str,
     required_by: &str,
     mc_version: Option<&str>,
@@ -974,7 +1001,8 @@ pub(crate) async fn try_search_by_mod_id(
         }));
     }
 
-    let client = build_client()?;
+    let client = scheduled_client(scheduler)?;
+    let cancel = task.map(TaskHandle::cancel_flag).unwrap_or_default();
     let target_tokens: HashSet<String> = expand_equivalence_tokens(mod_id).into_iter().collect();
     let mut queries = canonical_search_queries(mod_id);
     let is_forge_family = matches!(
@@ -1008,6 +1036,9 @@ pub(crate) async fn try_search_by_mod_id(
     for q in queries.into_iter().take(2) {
         // First try with MC version + loader, then broaden to loader-only if empty
         for use_mc in [true, false] {
+            if let Some(t) = task {
+                t.wait_if_paused().await?;
+            }
             let req = MarketSearchRequest {
                 query: q.clone(),
                 source: if has_cf {
@@ -1027,7 +1058,8 @@ pub(crate) async fn try_search_by_mod_id(
                 page_size: 10,
             };
             {
-                let search_res = search_market(&req, cf_api_key).await?;
+                let _permit = scheduler.acquire_permit_cancellable(&cancel).await?;
+                let search_res = search_with_client(&client, &req, cf_api_key, None).await?;
                 warnings.extend(search_res.warnings);
                 for proj in search_res.items {
                     let key = format!("{}:{}", proj.source, proj.id);
@@ -1062,6 +1094,10 @@ pub(crate) async fn try_search_by_mod_id(
         if first_proj.is_none() {
             first_proj = Some(proj.clone());
         }
+        if let Some(t) = task {
+            t.wait_if_paused().await?;
+        }
+        let _permit = scheduler.acquire_permit_cancellable(&cancel).await?;
         if let Some(best_ver) = best_version(
             &client,
             &proj.source,
@@ -1120,7 +1156,23 @@ pub(crate) async fn try_search_by_mod_id(
 }
 
 /// Analyze an existing local preset for all missing dependencies and resolve them across BOTH sources + library!
+#[cfg(test)]
 pub async fn resolve_missing_preset_dependencies(
+    db: &Database,
+    preset_id: &str,
+    cf_api_key: Option<&str>,
+) -> AppResult<DependencyPlan> {
+    resolve_missing_with_scheduler(
+        &DownloadScheduler::new(Default::default()),
+        db,
+        preset_id,
+        cf_api_key,
+    )
+    .await
+}
+
+pub async fn resolve_missing_with_scheduler(
+    scheduler: &DownloadScheduler,
     db: &Database,
     preset_id: &str,
     cf_api_key: Option<&str>,
@@ -1184,8 +1236,10 @@ pub async fn resolve_missing_preset_dependencies(
         .map(|(dep_id, req_by)| {
             let index = &index;
             async move {
-                let result =
-                    try_search_by_mod_id(&dep_id, &req_by, mc_ver, loader, index, cf_api_key).await;
+                let result = try_search_by_mod_id(
+                    scheduler, None, &dep_id, &req_by, mc_ver, loader, index, cf_api_key,
+                )
+                .await;
                 (dep_id, req_by, result)
             }
         })
@@ -1252,6 +1306,25 @@ pub(crate) fn reuse_checked(
     loader: Option<&str>,
 ) -> AppResult<ModInfo> {
     marketplace::validate_target(kind, pid, mods)?;
+    let info = check_reuse(db, storage, hash, id, loader)?;
+    if kind == "preset" {
+        db.add_mod_to_preset(pid.unwrap_or_default(), hash, &info.default_file_name, true)?;
+    } else if kind == "version" {
+        storage.materialize_blob(
+            hash,
+            &marketplace::valid_dir(mods)?.join(&info.default_file_name),
+        )?;
+    }
+    Ok(info)
+}
+
+pub(crate) fn check_reuse(
+    db: &Database,
+    storage: &CasStorage,
+    hash: &str,
+    id: Option<&str>,
+    loader: Option<&str>,
+) -> AppResult<ModInfo> {
     let info = db
         .get_all_mods()?
         .into_iter()
@@ -1272,14 +1345,6 @@ pub(crate) fn reuse_checked(
                 "仓库文件未提供兼容依赖 {id}"
             )));
         }
-    }
-    if kind == "preset" {
-        db.add_mod_to_preset(pid.unwrap_or_default(), hash, &info.default_file_name, true)?;
-    } else if kind == "version" {
-        storage.materialize_blob(
-            hash,
-            &marketplace::valid_dir(mods)?.join(&info.default_file_name),
-        )?;
     }
     Ok(info)
 }

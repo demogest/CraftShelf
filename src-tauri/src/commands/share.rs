@@ -1,3 +1,6 @@
+use crate::core::{
+    destructive_guard, game_launcher::RunningGameRegistry, modpack::remote::DownloadJob,
+};
 use crate::core::{modpack, share_engine};
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -6,10 +9,28 @@ use crate::models::{
     VersionExportInspect,
 };
 use crate::AppState;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
+
+const INSTALL_PACK: &str = "install-modpack";
+
+fn ensure_writable_version(games: &RunningGameRegistry, dir: &Path, action: &str) -> AppResult<()> {
+    if let Some(versions) = dir.parent().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("versions"))
+    }) {
+        let root = versions
+            .parent()
+            .ok_or_else(|| AppError::InvalidInput("缺少游戏根目录".into()))?;
+        let id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| AppError::InvalidInput("无效版本目录".into()))?;
+        destructive_guard::validate_managed_version_dir(root, id)?;
+        destructive_guard::ensure_version_not_running(games, root, id, action)?;
+    }
+    destructive_guard::ensure_mods_dir_not_running(games, &dir.join("mods"), action)
+}
 
 #[tauri::command]
 pub async fn export_preset_zip(
@@ -100,54 +121,22 @@ pub async fn install_modpack(
     state: State<'_, AppState>,
     req: InstallModpackRequest,
 ) -> AppResult<InstallModpackResult> {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut slot = state
-            .modpack_install_cancel
-            .lock()
-            .map_err(|_| AppError::Other("安装状态锁异常".into()))?;
-        if slot.is_some() {
-            return Err(AppError::InvalidInput(
-                "当前已有整合包正在安装，请等待完成或先取消。".into(),
-            ));
-        }
-        *slot = Some(cancel_flag.clone());
-    }
-
-    let db = state.db.clone();
-    let storage = state.storage.clone();
-    let cas_lock = state.storage.cas_lock.clone();
-    let app_for_evt = app.clone();
-
-    struct InstallSlot<'a>(&'a std::sync::Mutex<Option<Arc<AtomicBool>>>);
-    impl Drop for InstallSlot<'_> {
-        fn drop(&mut self) {
-            if let Ok(mut slot) = self.0.lock() {
-                if let Some(cancel) = slot.take() {
-                    cancel.store(true, Ordering::Release);
-                }
-            }
-        }
-    }
-    let _slot = InstallSlot(&state.modpack_install_cancel);
-    modpack::installer::install_modpack(db, storage, cas_lock, cancel_flag, req, move |evt| {
-        let _ = app_for_evt.emit("task-progress", evt);
-    })
-    .await
+    let job = DownloadJob::start(&state, app, INSTALL_PACK, "安装整合包", Some(INSTALL_PACK))?;
+    let task = job.task.clone();
+    let result = modpack::installer::install_managed(
+        &job,
+        state.db.clone(),
+        state.storage.clone(),
+        req,
+        move |evt| task.emit_progress_event(evt),
+    )
+    .await;
+    job.finish(result)
 }
 
 #[tauri::command]
 pub fn cancel_modpack_install(state: State<'_, AppState>) -> AppResult<bool> {
-    let slot = state
-        .modpack_install_cancel
-        .lock()
-        .map_err(|_| AppError::Other("安装状态锁异常".into()))?;
-    if let Some(flag) = slot.as_ref() {
-        flag.store(true, Ordering::Relaxed);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    state.task_manager.cancel_by_exclusive_key(INSTALL_PACK)
 }
 
 #[tauri::command]
@@ -159,11 +148,13 @@ pub async fn complete_manual_modpack_mods(
 ) -> AppResult<CompleteManualModsResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
+    let games = state.running_games.clone();
     let vdir = PathBuf::from(version_dir);
     let paths: Vec<PathBuf> = jar_paths.into_iter().map(PathBuf::from).collect();
 
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = storage.begin_write()?;
+        ensure_writable_version(&games, &vdir, "补齐整合包模组")?;
         modpack::installer::complete_manual_mods(&db, &storage, &vdir, preset_id.as_deref(), &paths)
     })
     .await
@@ -212,24 +203,39 @@ pub async fn check_modpack_upstream_update(
     state: State<'_, AppState>,
     installed_id: String,
 ) -> AppResult<Option<crate::models::MarketVersionFile>> {
-    modpack::upgrade::check_modpack_upstream_update(&state.db, &installed_id).await
+    modpack::upgrade::check_modpack_upstream_update(
+        &state.download_scheduler,
+        &state.db,
+        &installed_id,
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn preview_modpack_upgrade(
+    app: AppHandle,
     state: State<'_, AppState>,
     installed_id: String,
     new_pack_path: String,
 ) -> AppResult<modpack::upgrade::ModpackUpgradePreview> {
     let db = state.db.clone();
     let storage = state.storage.clone();
+    let job = DownloadJob::start(
+        &state,
+        app,
+        "preview-modpack-upgrade",
+        "预览整合包升级",
+        None,
+    )?;
     tauri::async_runtime::spawn_blocking(move || {
-        modpack::upgrade::preview_modpack_upgrade(
+        let result = modpack::upgrade::preview_modpack_upgrade(
+            &job,
             &db,
             &storage,
             &installed_id,
-            &PathBuf::from(new_pack_path),
-        )
+            Path::new(&new_pack_path),
+        );
+        job.finish(result)
     })
     .await
     .map_err(|e| AppError::Other(format!("升级预览异常：{e}")))?
@@ -237,26 +243,28 @@ pub async fn preview_modpack_upgrade(
 
 #[tauri::command]
 pub async fn apply_modpack_upgrade(
+    app: AppHandle,
     state: State<'_, AppState>,
     req: modpack::upgrade::UpgradeRequest,
 ) -> AppResult<modpack::upgrade::ModpackUpgradeResult> {
     let db = state.db.clone();
     let storage = state.storage.clone();
-    let games = state.running_games.clone();
+    let job = DownloadJob::start(
+        &state,
+        app,
+        "upgrade-modpack",
+        "升级整合包",
+        Some(&format!("upgrade-modpack:{}", req.installed_id)),
+    )?;
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(dir) = db.get_installed_modpack(&req.installed_id)?.version_dir {
-            if games.list().iter().any(|game| {
-                crate::core::storage::paths_equal(
-                    std::path::Path::new(&dir),
-                    std::path::Path::new(&game.game_dir),
-                )
-            }) {
-                return Err(AppError::InvalidInput(
-                    "请先关闭该版本正在运行的游戏".into(),
-                ));
+        let guard = |dir: &Path| ensure_writable_version(&job.games, dir, "升级整合包");
+        let result = (|| {
+            if let Some(dir) = db.get_installed_modpack(&req.installed_id)?.version_dir {
+                guard(Path::new(&dir))?;
             }
-        }
-        modpack::upgrade::apply_modpack_upgrade(&db, &storage, req)
+            modpack::upgrade::apply_modpack_upgrade(&job, &db, &storage, req, guard)
+        })();
+        job.finish(result)
     })
     .await
     .map_err(|e| AppError::Other(format!("整合包升级异常：{e}")))?

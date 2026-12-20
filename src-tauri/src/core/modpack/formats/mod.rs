@@ -90,7 +90,11 @@ pub fn collect_bundled_and_override_stats(
             let target_rel = if layer.target_subdir.is_empty() {
                 rel_in_layer.to_string()
             } else {
-                format!("{}/{}", layer.target_subdir.trim_end_matches('/'), rel_in_layer)
+                format!(
+                    "{}/{}",
+                    layer.target_subdir.trim_end_matches('/'),
+                    rel_in_layer
+                )
             };
 
             // Check if this file belongs directly under `mods/` and is a mod JAR
@@ -127,7 +131,11 @@ pub fn collect_bundled_and_override_stats(
     }
 
     let mut bundled: Vec<BundledModEntry> = bundled_by_path.into_values().collect();
-    bundled.sort_by(|a, b| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase()));
+    bundled.sort_by(|a, b| {
+        a.file_name
+            .to_ascii_lowercase()
+            .cmp(&b.file_name.to_ascii_lowercase())
+    });
 
     let override_count = non_mod_overrides.len();
     let override_bytes = non_mod_overrides

@@ -1,18 +1,26 @@
-use crate::core::marketplace::{bypass_proxy, curseforge_cdn_fallback, proxy_for, proxy_settings, LegacyDigest};
+use crate::core::marketplace::{bypass_proxy, curseforge_cdn_fallback, proxy_for, proxy_settings};
 use crate::core::modpack::archive::MAX_PACK_SINGLE_FILE_BYTES;
 use crate::core::modpack::hash::{curseforge_murmur2_file, FileHashes};
+use crate::core::{
+    download_scheduler::{
+        DownloadError, DownloadOutcome, DownloadRequest, DownloadScheduler, ExpectedHash,
+        ProgressCallback,
+    },
+    game_launcher::RunningGameRegistry,
+    task_manager::{TaskHandle, TaskItemFailure, TaskManager, TaskSpec, TaskStatus},
+};
 use crate::error::{AppError, AppResult};
-use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
+use std::{future::Future, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
@@ -77,28 +85,43 @@ fn apply_system_proxy(mut builder: reqwest::ClientBuilder) -> AppResult<reqwest:
     Ok(builder)
 }
 
-pub fn build_modpack_download_client() -> AppResult<Client> {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let builder = Client::builder()
+// Keep domain-specific redirect restrictions even when using a user-configured proxy.
+pub(crate) fn scoped_client(
+    scheduler: &DownloadScheduler,
+    redirects: reqwest::redirect::Policy,
+    api: bool,
+) -> AppResult<Client> {
+    let policy = scheduler.policy();
+    policy.validate()?;
+    let mut builder = Client::builder()
         .user_agent(crate::core::app_config::HTTP_USER_AGENT)
-        .connect_timeout(Duration::from_secs(20))
+        .referer(false)
+        .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() >= 5 || !trusted_modpack_download_url(url) {
+        .redirect(redirects);
+    builder = if api {
+        builder.timeout(Duration::from_secs(45))
+    } else {
+        builder.gzip(false)
+    };
+    let builder = crate::core::version_installer::with_download_proxy(builder, &policy)?;
+    builder
+        .build()
+        .map_err(|_| AppError::Other("初始化下载客户端失败".into()))
+}
+
+pub(crate) fn build_modpack_download_client(scheduler: &DownloadScheduler) -> AppResult<Client> {
+    scoped_client(
+        scheduler,
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !trusted_modpack_download_url(attempt.url()) {
                 attempt.error("不安全的整合包下载重定向")
             } else {
                 attempt.follow()
             }
-        }));
-    let builder = apply_system_proxy(builder)?;
-    let client = builder
-        .build()
-        .map_err(|e| AppError::Other(format!("初始化整合包下载客户端失败: {e}")))?;
-    Ok(CLIENT.get_or_init(|| client).clone())
+        }),
+        false,
+    )
 }
 
 pub fn build_modpack_api_client() -> AppResult<Client> {
@@ -134,19 +157,21 @@ pub struct ResolvedCurseForgeFile {
 }
 
 /// Batch-resolve CurseForge `(project_id, file_id)` entries using the user's CurseForge API key.
-pub async fn resolve_curseforge_files(
+pub(crate) async fn resolve_curseforge_files(
+    job: &DownloadJob,
     api_key: &str,
     items: &[(u64, u64)],
 ) -> AppResult<HashMap<(u64, u64), ResolvedCurseForgeFile>> {
     if items.is_empty() {
         return Ok(HashMap::new());
     }
-    let client = build_modpack_api_client()?;
+    let client = scoped_client(&job.scheduler, reqwest::redirect::Policy::none(), true)?;
 
     // 1. Batch fetch file metadata via POST /v1/mods/files
     let mut files_by_id: HashMap<u64, Value> = HashMap::new();
     let file_ids: Vec<u64> = items.iter().map(|(_, fid)| *fid).collect();
     for chunk in file_ids.chunks(50) {
+        let _permit = job.permit().await?;
         let resp = client
             .post(format!("{CURSEFORGE_API}/mods/files"))
             .header("x-api-key", api_key)
@@ -184,6 +209,7 @@ pub async fn resolve_curseforge_files(
     unique_pids.sort_unstable();
     unique_pids.dedup();
     for chunk in unique_pids.chunks(50) {
+        let _permit = job.permit().await?;
         if let Ok(resp) = client
             .post(format!("{CURSEFORGE_API}/mods"))
             .header("x-api-key", api_key)
@@ -326,11 +352,7 @@ pub struct ModrinthHashMatch {
 
 /// Parse a Modrinth `client_side` / `server_side` value strictly, returning `None` if missing or unrecognized.
 pub fn parse_valid_modrinth_env_side(raw: Option<&str>) -> Option<String> {
-    match raw
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("required") => Some("required".to_string()),
         Some("optional") => Some("optional".to_string()),
         Some("unsupported") => Some("unsupported".to_string()),
@@ -379,8 +401,14 @@ pub fn build_modrinth_env_map(
     server_side: Option<&str>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut env = std::collections::BTreeMap::new();
-    env.insert("client".to_string(), normalize_modrinth_env_side(client_side));
-    env.insert("server".to_string(), normalize_modrinth_env_side(server_side));
+    env.insert(
+        "client".to_string(),
+        normalize_modrinth_env_side(client_side),
+    );
+    env.insert(
+        "server".to_string(),
+        normalize_modrinth_env_side(server_side),
+    );
     env
 }
 
@@ -476,10 +504,7 @@ pub async fn lookup_modrinth_by_sha512(
     }
 
     // Best-effort batch fetch project-level client_side / server_side requirements
-    let mut project_ids: Vec<String> = out
-        .values()
-        .filter_map(|m| m.project_id.clone())
-        .collect();
+    let mut project_ids: Vec<String> = out.values().filter_map(|m| m.project_id.clone()).collect();
     project_ids.sort();
     project_ids.dedup();
     if !project_ids.is_empty() {
@@ -603,197 +628,680 @@ pub struct DownloadVerifySpec {
     pub require_zip_magic: bool,
 }
 
-/// Download a remote file from candidate URLs with retry, cancellation, trusted-host validation,
-/// and strict cryptographic verification.
-pub async fn download_remote_file_verified(
+/// A command owns one handle, including all fan-out downloads and blocking workers.
+pub(crate) struct DownloadJob {
+    pub scheduler: Arc<DownloadScheduler>,
+    pub task: Arc<TaskHandle>,
+    pub games: Arc<RunningGameRegistry>,
+    manager: Arc<TaskManager>,
+    data: PathBuf,
+}
+
+impl DownloadJob {
+    pub fn start(
+        state: &crate::AppState,
+        app: tauri::AppHandle,
+        kind: &str,
+        title: &str,
+        exclusive: Option<&str>,
+    ) -> AppResult<Self> {
+        let manager = state.task_manager.clone();
+        let task = manager.start_task(Some(app), Self::spec(kind, title, exclusive))?;
+        let job = Self {
+            scheduler: state.download_scheduler.clone(),
+            games: state.running_games.clone(),
+            task: Arc::new(task),
+            manager,
+            data: state.storage.data_dir().to_owned(),
+        };
+        job.persist();
+        Ok(job)
+    }
+
+    fn spec(kind: &str, title: &str, exclusive: Option<&str>) -> TaskSpec {
+        TaskSpec {
+            kind: kind.into(),
+            title: title.into(),
+            label: title.into(),
+            total: 100,
+            exclusive_key: exclusive.map(str::to_owned),
+            cancellable: true,
+            pausable: true,
+            initial_status: TaskStatus::Running,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test(data: &Path) -> Self {
+        let manager = Arc::new(TaskManager::new());
+        let task = manager
+            .start_task(None, Self::spec("test", "test", Some("test")))
+            .unwrap();
+        Self {
+            scheduler: Arc::new(DownloadScheduler::new(Default::default())),
+            games: Default::default(),
+            task: Arc::new(task),
+            manager,
+            data: data.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cancel_for_test(&self) {
+        self.manager.cancel_task(self.task.task_id()).unwrap();
+    }
+
+    fn persist(&self) {
+        if let Err(e) = self
+            .manager
+            .save_resumable_state(&self.data.join("tasks_state.json"))
+        {
+            eprintln!("保存任务状态失败：{e}");
+        }
+    }
+
+    pub fn finish<T>(&self, result: AppResult<T>) -> AppResult<T> {
+        let result = if self.task.is_cancelled() {
+            Err(AppError::Cancelled("任务已取消".into()))
+        } else {
+            result
+        };
+        let failed = self.manager.list_failed_items(Some(self.task.task_id()));
+        if let Err(err) = &result {
+            if failed.is_empty() && !matches!(err, AppError::Cancelled(_)) {
+                let dto = err.to_dto();
+                self.failure(&dto.message);
+            }
+        }
+        if result.is_ok() {
+            if let Some(snapshot) = self.manager.get_task(self.task.task_id()) {
+                let total = snapshot.total.max(1);
+                self.task.set_progress(
+                    total,
+                    total,
+                    snapshot.label,
+                    snapshot.stage,
+                    snapshot.detail,
+                    None,
+                );
+            }
+        }
+        self.task.finish_result(
+            &result,
+            if failed.is_empty() {
+                "已完成"
+            } else {
+                "已完成，部分项目失败"
+            },
+        );
+        self.persist();
+        result
+    }
+
+    pub fn failure(&self, label: &str) {
+        if self.task.is_cancelled() {
+            return;
+        }
+        if self
+            .manager
+            .list_failed_items(Some(self.task.task_id()))
+            .iter()
+            .any(|(_, f)| {
+                label == f.label
+                    || label
+                        .strip_prefix(&f.label)
+                        .is_some_and(|tail| tail.starts_with(" ("))
+            })
+        {
+            return;
+        }
+        self.task.record_failed_item(TaskItemFailure {
+            id: Uuid::new_v4().to_string(),
+            label: label.into(),
+            url: None,
+            dest_path: None,
+            expected_size: None,
+            expected_sha256: None,
+            expected_sha512: None,
+            expected_sha1: None,
+            expected_md5: None,
+            error_code: "ITEM_FAILED".into(),
+            error_message: label.into(),
+            retryable: false,
+            attempts: 1,
+        });
+    }
+
+    pub async fn permit(&self) -> AppResult<crate::core::download_scheduler::SchedulerPermit> {
+        self.task.wait_if_paused().await?;
+        Ok(self
+            .scheduler
+            .acquire_permit_cancellable(&self.task.cancel_flag())
+            .await?)
+    }
+
+    pub async fn commit(&self) -> AppResult<()> {
+        loop {
+            self.task.wait_if_paused().await?;
+            match self.task.try_set_status(TaskStatus::Committing, None) {
+                // A pause may have won the registry lock after wait_if_paused.
+                Err(AppError::InvalidInput(_)) if self.task.is_paused() => continue,
+                Err(_) if self.task.is_cancelled() => {
+                    return Err(AppError::Cancelled("任务已取消".into()))
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl DownloadVerifySpec {
+    fn primary(&self) -> Option<ExpectedHash> {
+        self.sha512
+            .clone()
+            .map(ExpectedHash::Sha512)
+            .or_else(|| self.sha1.clone().map(ExpectedHash::Sha1))
+            .or_else(|| self.md5.clone().map(ExpectedHash::Md5))
+    }
+
+    fn verify(&self, out: &DownloadOutcome) -> Result<(), DownloadError> {
+        if out.bytes_written == 0
+            || out.bytes_written > MAX_PACK_SINGLE_FILE_BYTES
+            || self
+                .expected_size
+                .filter(|&s| s > 0)
+                .is_some_and(|s| s != out.bytes_written)
+        {
+            return Err(DownloadError::hash_mismatch("文件大小校验失败"));
+        }
+        for (name, expected, actual) in [
+            ("SHA-512", &self.sha512, &out.sha512),
+            ("SHA-1", &self.sha1, &out.sha1),
+            ("MD5", &self.md5, &out.md5),
+        ] {
+            if expected
+                .as_ref()
+                .is_some_and(|h| !h.eq_ignore_ascii_case(actual))
+            {
+                return Err(DownloadError::hash_mismatch(format!(
+                    "文件 {name} 校验不匹配"
+                )));
+            }
+        }
+        let mut file =
+            File::open(&out.dest_path).map_err(|e| DownloadError::disk_io(e.to_string()))?;
+        if self.require_zip_magic {
+            let mut magic = [0; 4];
+            if file.read_exact(&mut magic).is_err()
+                || magic != *b"PK\x03\x04"
+                || !zip::ZipArchive::new(file).is_ok_and(|z| !z.is_empty())
+            {
+                return Err(DownloadError::hash_mismatch("下载的 JAR/ZIP 无效或为空"));
+            }
+        } else {
+            let mut prefix = [0; 512];
+            let n = file
+                .read(&mut prefix)
+                .map_err(|e| DownloadError::disk_io(e.to_string()))?;
+            let prefix = String::from_utf8_lossy(&prefix[..n]).to_ascii_lowercase();
+            if prefix.trim_start().starts_with("<html")
+                || prefix.trim_start().starts_with("<!doctype html")
+            {
+                return Err(DownloadError::hash_mismatch("下载返回了 HTML 页面"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The scheduler locks the transfer itself. Serialize handoff too, since two
+/// independent jobs can resume the same URL into different staging directories.
+pub(crate) async fn scheduled_file(
+    job: &DownloadJob,
+    client: &Client,
+    urls: Vec<String>,
+    dest: &Path,
+    label: &str,
+    spec: &DownloadVerifySpec,
+    progress: Option<&ProgressCallback<'_>>,
+) -> AppResult<DownloadOutcome> {
+    job.task.wait_if_paused().await?;
+    let mut urls = urls.into_iter();
+    let url = urls
+        .next()
+        .ok_or_else(|| AppError::InvalidInput("缺少可信下载地址".into()))?;
+    let expected_size = spec.expected_size.filter(|&n| n > 0);
+    if expected_size.is_some_and(|n| n > MAX_PACK_SINGLE_FILE_BYTES) {
+        return Err(AppError::InvalidInput(
+            "下载文件超过 512 MiB 安全上限".into(),
+        ));
+    }
+    let mut key = hex::encode(Sha256::digest(serde_json::to_vec(&(
+        &url,
+        expected_size,
+        &spec.sha512,
+        &spec.sha1,
+        &spec.md5,
+        spec.require_zip_magic,
+    ))?));
+    use crate::core::version_scanner::safe_join_under;
+    use futures_util::FutureExt;
+    // Never wait behind a paused job that happens to use the same URL.
+    let lease_path = safe_join_under(&job.data, &format!("downloads/{key}.handoff"))?;
+    let _handoff = job
+        .scheduler
+        .acquire_target_lock(&lease_path)
+        .now_or_never();
+    if _handoff.is_none() {
+        key = Uuid::new_v4().to_string();
+    }
+    let cache = safe_join_under(&job.data, &format!("downloads/{key}"))?;
+    for suffix in [".part", ".part.meta"] {
+        safe_join_under(&job.data, &format!("downloads/{key}{suffix}"))?;
+    }
+    let request = DownloadRequest {
+        id: format!("{}-{key}", job.task.task_id()),
+        url,
+        dest_path: cache.clone(),
+        label: label.into(),
+        expected_size,
+        expected_hash: spec.primary(),
+        verify_zip: spec.require_zip_magic,
+        headers: vec![],
+        mirror_urls: urls.collect(),
+    };
+    let pause = job.task.pause_flag();
+    // Unknown-length files must not cancel sibling downloads on overflow.
+    let cancel = if expected_size.is_some() {
+        job.task.cancel_flag()
+    } else {
+        Arc::new(AtomicBool::new(false))
+    };
+    let overflow = AtomicBool::new(false);
+    let report = |n, total: Option<u64>| {
+        if expected_size.is_none()
+            && (n > MAX_PACK_SINGLE_FILE_BYTES
+                || total.is_some_and(|v| v > MAX_PACK_SINGLE_FILE_BYTES))
+        {
+            overflow.store(true, Ordering::Release);
+            cancel.store(true, Ordering::Release);
+        } else if let Some(cb) = progress {
+            cb(n, total);
+        }
+    };
+    let mut transfer = std::pin::pin!(job.scheduler.download_with_pause(
+        client,
+        request.clone(),
+        &cancel,
+        Some(&pause),
+        Some(&report)
+    ));
+    let result = std::future::poll_fn(|cx| {
+        if expected_size.is_none() && job.task.is_cancelled() {
+            cancel.store(true, Ordering::Release);
+        }
+        transfer.as_mut().poll(cx)
+    })
+    .await;
+    let result = if overflow.load(Ordering::Acquire) {
+        for suffix in [".part", ".part.meta"] {
+            let _ = fs::remove_file(cache.with_file_name(format!("{key}{suffix}")));
+        }
+        Err(DownloadError::hash_mismatch(
+            "下载文件超过 512 MiB 安全上限",
+        ))
+    } else {
+        result.and_then(|out| {
+            spec.verify(&out)?;
+            Ok(out)
+        })
+    };
+    let queue = job.scheduler.failed_queue();
+    if job.task.is_cancelled() {
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request.id);
+        let _ = fs::remove_file(&cache);
+        return Err(AppError::Cancelled("下载已取消".into()));
+    }
+    let mut out = match result {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = fs::remove_file(&cache);
+            let attempts = {
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                let attempts = q
+                    .list()
+                    .iter()
+                    .find(|r| r.id == request.id)
+                    .map_or(1, |r| r.attempts);
+                q.record_failure(&request, &e, attempts);
+                attempts
+            };
+            job.task.record_failed_item(TaskItemFailure {
+                id: request.id,
+                label: label.into(),
+                url: Some(request.url),
+                dest_path: Some(cache.to_string_lossy().into_owned()),
+                expected_size,
+                expected_sha256: None,
+                expected_sha512: spec.sha512.clone(),
+                expected_sha1: spec.sha1.clone(),
+                expected_md5: spec.md5.clone(),
+                error_code: e.kind.as_str().into(),
+                error_message: e.message.clone(),
+                retryable: e.retryable,
+                attempts,
+            });
+            job.persist();
+            return Err(e.into());
+        }
+    };
+    if job
+        .manager
+        .list_failed_items(Some(job.task.task_id()))
+        .iter()
+        .any(|(_, f)| f.id == request.id)
+    {
+        job.manager
+            .remove_failed_item(job.task.task_id(), &request.id)?;
+        job.persist();
+    }
+    // Destinations are private staging paths. A cross-volume copy must not
+    // clobber an existing path, even if the caller supplied a stale name.
+    let copied = (|| -> AppResult<()> {
+        let mut file = File::create_new(dest)?;
+        let mut input = File::open(&cache)?;
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        let mut written = 0;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > out.bytes_written {
+                return Err(AppError::Other("下载文件已变化".into()));
+            }
+            digest.update(&buf[..n]);
+            std::io::Write::write_all(&mut file, &buf[..n])?;
+        }
+        if hex::encode(digest.finalize()) != out.sha256 {
+            return Err(AppError::Other("下载文件已变化".into()));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&cache);
+    copied?;
+    out.dest_path = dest.into();
+    Ok(out)
+}
+
+pub(crate) async fn download_remote_file_verified(
+    job: &DownloadJob,
     client: &Client,
     urls: &[String],
     dest: &Path,
+    label: &str,
     spec: &DownloadVerifySpec,
-    cancel_flag: &AtomicBool,
 ) -> AppResult<FileHashes> {
-    if urls.is_empty() {
-        return Err(AppError::Other("缺少有效的下载地址".into()));
-    }
-    let mut last_err: Option<AppError> = None;
-
-    for raw_url in urls {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(AppError::Other("用户已取消整合包安装".into()));
+    let urls = urls
+        .iter()
+        .filter_map(|raw| validate_modpack_download_url(raw).ok().map(String::from))
+        .collect();
+    let out = match scheduled_file(job, client, urls, dest, label, spec, None).await {
+        Ok(out) => out,
+        Err(err) => {
+            if !job
+                .manager
+                .list_failed_items(Some(job.task.task_id()))
+                .iter()
+                .any(|(_, item)| item.label == label)
+            {
+                job.failure(label);
+            }
+            return Err(err);
         }
-        let parsed = match validate_modpack_download_url(raw_url) {
-            Ok(u) => u,
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
-        };
-
-        for attempt in 0..2 {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err(AppError::Other("用户已取消整合包安装".into()));
-            }
-            match download_once(client, parsed.as_str(), dest, spec, cancel_flag).await {
-                Ok(hashes) => return Ok(hashes),
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt == 0 && !cancel_flag.load(Ordering::Relaxed) {
-                        let _ = tauri::async_runtime::spawn_blocking(|| {
-                            std::thread::sleep(Duration::from_millis(600));
-                        })
-                        .await;
-                    }
-                }
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| AppError::Other("所有候选下载地址均下载失败".into())))
+    };
+    Ok(FileHashes {
+        sha256: out.sha256,
+        sha512: out.sha512,
+        sha1: out.sha1,
+        md5: out.md5,
+        curseforge_murmur2: curseforge_murmur2_file(dest)?,
+        size: out.bytes_written,
+    })
 }
 
-async fn download_once(
-    client: &Client,
-    url: &str,
-    dest: &Path,
-    spec: &DownloadVerifySpec,
-    cancel_flag: &AtomicBool,
-) -> AppResult<FileHashes> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("网络请求失败: {e}")))?;
+#[cfg(test)]
+mod scheduled_tests {
+    use super::*;
+    use crate::core::download_scheduler::{DownloadPolicy, ProxyMode};
+    use std::io::{BufRead, BufReader, Cursor, Write};
+    use std::net::TcpListener;
+    use tauri::async_runtime::block_on;
 
-    if !resp.status().is_success() {
-        return Err(AppError::Other(format!(
-            "下载服务器返回 HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-    if !trusted_modpack_download_url(resp.url()) {
-        return Err(AppError::Other("下载重定向至不受信任的域名".into()));
-    }
-    if resp
-        .headers()
-        .get("Content-Type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
-    {
-        return Err(AppError::Other("下载响应返回了 HTML 页面而非文件内容".into()));
+    fn archive() -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "modrinth.index.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"{}").unwrap();
+        writer.finish().unwrap().into_inner()
     }
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+    fn job(dir: &Path) -> DownloadJob {
+        let mut job = DownloadJob::test(dir);
+        job.scheduler = Arc::new(
+            DownloadScheduler::new(DownloadPolicy {
+                max_retries: 0,
+                proxy_mode: ProxyMode::Direct,
+                ..Default::default()
+            })
+            .with_allow_http_loopback(true),
+        );
+        job
     }
-    let tmp = dest.with_extension(format!("{}.dl.tmp", Uuid::new_v4()));
 
-    let write_res: AppResult<(String, String, String, String, u64)> = async {
-        let mut out = File::create(&tmp)?;
-        let mut stream = resp.bytes_stream();
-        let mut sha256 = Sha256::new();
-        let mut sha512 = Sha512::new();
-        let mut sha1 = LegacyDigest::new(true);
-        let mut md5 = LegacyDigest::new(false);
-        let mut total: u64 = 0;
+    fn spec(bytes: &[u8]) -> DownloadVerifySpec {
+        let mut sha1 = crate::core::download_scheduler::Sha1Hasher::new();
+        sha1.update(bytes);
+        let mut md5 = crate::core::download_scheduler::Md5Hasher::new();
+        md5.update(bytes);
+        DownloadVerifySpec {
+            sha512: Some(hex::encode(sha2::Sha512::digest(bytes))),
+            sha1: Some(hex::encode(sha1.finalize())),
+            md5: Some(hex::encode(md5.finalize())),
+            expected_size: Some(bytes.len() as u64),
+            require_zip_magic: true,
+        }
+    }
 
-        while let Some(chunk) = stream.next().await {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err(AppError::Other("用户已取消整合包安装".into()));
+    // Only this test helper bypasses the HTTPS origin checks at the call sites.
+    fn server(bytes: Vec<u8>, interrupt: bool) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pack", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let len = bytes.len();
+            for i in 0..=usize::from(interrupt) {
+                let (mut conn, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&conn)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>();
+                let half = len / 2;
+                let (status, body, size) = if i == 1 {
+                    assert!(headers
+                        .iter()
+                        .any(|h| h.to_ascii_lowercase() == format!("range: bytes={half}-")));
+                    (
+                        format!(
+                            "206 Partial Content\r\nContent-Range: bytes {half}-{}/{len}",
+                            len - 1
+                        ),
+                        &bytes[half..],
+                        len - half,
+                    )
+                } else {
+                    (
+                        "200 OK".into(),
+                        &bytes[..if interrupt { half } else { len }],
+                        len,
+                    )
+                };
+                write!(conn,"HTTP/1.1 {status}\r\nContent-Length: {size}\r\nETag: \"pack1\"\r\nConnection: close\r\n\r\n").unwrap();
+                conn.write_all(body).unwrap();
             }
-            let bytes = chunk.map_err(|e| AppError::Other(format!("下载数据流中断: {e}")))?;
-            total = total.saturating_add(bytes.len() as u64);
-            if total > MAX_PACK_SINGLE_FILE_BYTES {
-                return Err(AppError::InvalidInput("下载文件超过 512 MiB 安全上限".into()));
+        });
+        (url, thread)
+    }
+
+    #[test]
+    fn interrupted_archive_resumes_into_new_staging_path_and_verifies_all_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path());
+        let bytes = archive();
+        let spec = spec(&bytes);
+        let (url, thread) = server(bytes.clone(), true);
+        let client = job.scheduler.build_client("test").unwrap();
+        let fetch = |name: &str| {
+            block_on(scheduled_file(
+                &job,
+                &client,
+                vec![url.clone()],
+                &dir.path().join(name),
+                "pack.zip",
+                &spec,
+                None,
+            ))
+        };
+        assert!(fetch("first").is_err());
+        assert!(!dir.path().join("first").exists());
+        let out = fetch("second").unwrap();
+        thread.join().unwrap();
+        assert_eq!(out.resumed_from, bytes.len() as u64 / 2);
+        assert_eq!(fs::read(&out.dest_path).unwrap(), bytes);
+        assert_eq!(out.sha256, hex::encode(Sha256::digest(&bytes)));
+        assert!(job.scheduler.failed_queue().lock().unwrap().is_empty());
+        assert!(job
+            .manager
+            .list_failed_items(Some(job.task.task_id()))
+            .is_empty());
+        for i in 0..4 {
+            let mut invalid = spec.clone();
+            match i {
+                0 => invalid.sha512 = Some("0".repeat(128)),
+                1 => invalid.sha1 = Some("0".repeat(40)),
+                2 => invalid.md5 = Some("0".repeat(32)),
+                _ => invalid.expected_size = Some(1),
             }
-            sha256.update(&bytes);
-            sha512.update(&bytes);
-            sha1.update(&bytes);
-            md5.update(&bytes);
-            out.write_all(&bytes)?;
+            assert!(invalid.verify(&out).is_err());
         }
-        out.flush()?;
-        Ok((
-            hex::encode(sha256.finalize()),
-            hex::encode(sha512.finalize()),
-            sha1.finish(),
-            md5.finish(),
-            total,
-        ))
-    }
-    .await;
-
-    let (actual_sha256, actual_sha512, actual_sha1, actual_md5, actual_size) = match write_res {
-        Ok(tuple) => tuple,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-
-    if actual_size == 0 {
-        let _ = fs::remove_file(&tmp);
-        return Err(AppError::Other("下载文件为空".into()));
-    }
-    if let Some(exp_size) = spec.expected_size.filter(|&s| s > 0) {
-        if actual_size != exp_size {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Other(format!(
-                "文件大小校验不匹配: 期望 {exp_size}，实际 {actual_size}"
-            )));
-        }
-    }
-    if let Some(exp) = spec.sha512.as_deref() {
-        if !actual_sha512.eq_ignore_ascii_case(exp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Other("文件 SHA-512 校验不匹配".into()));
-        }
-    }
-    if let Some(exp) = spec.sha1.as_deref() {
-        if !actual_sha1.eq_ignore_ascii_case(exp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Other("文件 SHA-1 校验不匹配".into()));
-        }
-    }
-    if let Some(exp) = spec.md5.as_deref() {
-        if !actual_md5.eq_ignore_ascii_case(exp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Other("文件 MD5 校验不匹配".into()));
-        }
-    }
-    if spec.require_zip_magic {
-        let mut magic = [0u8; 4];
-        let magic_ok = File::open(&tmp)
-            .and_then(|mut f| f.read_exact(&mut magic))
-            .is_ok()
-            && magic == *b"PK\x03\x04";
-        if !magic_ok {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::Other("下载的 JAR/ZIP 文件头无效".into()));
-        }
+        fs::write(&out.dest_path, b"PK\x03\x04invalid").unwrap();
+        assert!(spec.verify(&out).is_err());
     }
 
-    let murmur2 = match curseforge_murmur2_file(&tmp) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+    #[test]
+    fn cancellation_during_stream_never_publishes_or_queues_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path());
+        let bytes = archive();
+        let spec = spec(&bytes);
+        let (url, thread) = server(bytes, false);
+        let dest = dir.path().join("dest");
+        let client = job.scheduler.build_client("test").unwrap();
+        let cancel = |n, _| {
+            if n > 0 && !job.task.is_cancelled() {
+                job.cancel_for_test();
+            }
+        };
+        let result = block_on(scheduled_file(
+            &job,
+            &client,
+            vec![url],
+            &dest,
+            "pack.zip",
+            &spec,
+            Some(&cancel),
+        ));
+        thread.join().unwrap();
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        assert!(!dest.exists());
+        assert!(job.scheduler.failed_queue().lock().unwrap().is_empty());
+        assert!(job.manager.list_failed_items(None).is_empty());
+    }
+
+    #[test]
+    fn secondary_digest_failure_is_queued_and_persisted_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path());
+        let client = job.scheduler.build_client("test").unwrap();
+        let bytes = archive();
+        let mut spec = spec(&bytes);
+        spec.md5 = Some("0".repeat(32));
+        let (url, thread) = server(bytes, false);
+        let path = dir.path().join("dest");
+        let res = block_on(scheduled_file(
+            &job,
+            &client,
+            vec![url],
+            &path,
+            "pack.zip",
+            &spec,
+            None,
+        ));
+        thread.join().unwrap();
+        assert!(job.finish(res).is_err());
+        assert!(!path.exists());
+        let records = job.scheduler.failed_queue().lock().unwrap().list();
+        assert_eq!(records.len(), 1);
+        let restored = TaskManager::new();
+        assert_eq!(
+            restored
+                .load_resumable_state(&dir.path().join("tasks_state.json"), 3600)
+                .unwrap(),
+            1
+        );
+        let task = restored.get_task(job.task.task_id()).unwrap();
+        assert_eq!(task.failed_items.len(), 1);
+        let failure = &task.failed_items[0];
+        assert_eq!(failure.id, records[0].id);
+        assert_eq!(failure.expected_md5, spec.md5);
+        assert_eq!(failure.expected_sha1, spec.sha1);
+        assert_eq!(failure.expected_sha512, spec.sha512);
+    }
+
+    #[test]
+    fn pause_and_both_cancel_paths_prevent_commit() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        for legacy in [false, true] {
+            let job = job(dir.path());
+            let id = job.task.task_id();
+            Uuid::parse_str(id).unwrap();
+            job.manager.pause_task(id).unwrap();
+            assert!(job.commit().now_or_never().is_none());
+            if legacy {
+                assert!(job.manager.cancel_by_exclusive_key("test").unwrap());
+            } else {
+                job.manager.cancel_task(id).unwrap();
+            }
+            assert!(matches!(
+                block_on(job.commit()),
+                Err(AppError::Cancelled(_))
+            ));
         }
-    };
-
-    if dest.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(dest);
+        let job = job(dir.path());
+        let id = job.task.task_id();
+        job.manager.pause_task(id).unwrap();
+        job.manager.resume_task(id).unwrap();
+        block_on(job.commit()).unwrap();
+        assert!(job.manager.cancel_task(id).is_err());
     }
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-
-    Ok(FileHashes {
-        sha256: actual_sha256,
-        sha512: actual_sha512,
-        sha1: actual_sha1,
-        md5: actual_md5,
-        curseforge_murmur2: murmur2,
-        size: actual_size,
-    })
 }

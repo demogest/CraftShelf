@@ -1,14 +1,72 @@
-use crate::core::{env_detector, version_installer, version_scanner};
+use crate::core::task_manager::{TaskHandle, TaskManager, TaskSpec, TaskStatus};
+use crate::core::version_installer::DownloadContext;
+use crate::core::{destructive_guard, env_detector, version_installer, version_scanner};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AddonOpResult, AttachAddonRequest, InstallVersionRequest, InstallVersionResult,
-    InstalledVersion, ProgressEvent, RemoteAddonsBundle, RemoteMcVersion,
+    InstalledVersion, RemoteAddonsBundle, RemoteMcVersion,
 };
 use crate::AppState;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+
+const INSTALL: &str = "install-version";
+const ATTACH: &str = "attach-addon";
+
+pub(super) fn start_task(
+    manager: &TaskManager,
+    app: Option<AppHandle>,
+    kind: &str,
+    title: String,
+    key: &str,
+) -> AppResult<Arc<TaskHandle>> {
+    manager
+        .start_task(
+            app,
+            TaskSpec {
+                kind: kind.into(),
+                label: title.clone(),
+                title,
+                total: 100,
+                exclusive_key: Some(key.into()),
+                cancellable: true,
+                pausable: true,
+                initial_status: TaskStatus::Running,
+            },
+        )
+        .map(Arc::new)
+}
+
+// Cancellation can win while an in-flight metadata request or blocking
+// worker is returning an error. Keep the command and registry in agreement.
+pub(super) fn finish_task<T>(
+    task: &TaskHandle,
+    result: AppResult<T>,
+    label: impl Into<String>,
+) -> AppResult<T> {
+    let result = if task.is_cancelled() {
+        Err(AppError::Cancelled("任务已取消".into()))
+    } else {
+        result
+    };
+    let label = label.into();
+    if result.is_ok() {
+        task.set_progress(100, 100, &label, None, None, None);
+    }
+    task.finish_result(&result, label);
+    result
+}
+
+fn guard_version(
+    state: &AppState,
+    root: &std::path::Path,
+    id: &str,
+    action: &str,
+) -> AppResult<()> {
+    destructive_guard::validate_managed_version_dir(root, id)?;
+    destructive_guard::ensure_version_not_running(&state.running_games, root, id, action)
+}
 
 #[tauri::command]
 pub async fn list_installed_versions(
@@ -34,16 +92,27 @@ pub async fn list_installed_versions(
 }
 
 #[tauri::command]
-pub fn rename_game_version(root_path: String, old_id: String, new_id: String) -> AppResult<()> {
-    version_scanner::validate_version_id(&old_id)?;
-    version_scanner::validate_version_id(&new_id)?;
-    version_scanner::rename_version(&PathBuf::from(root_path.trim()), &old_id, &new_id)
+pub fn rename_game_version(
+    state: State<'_, AppState>,
+    root_path: String,
+    old_id: String,
+    new_id: String,
+) -> AppResult<()> {
+    let root = PathBuf::from(root_path.trim());
+    guard_version(&state, &root, &old_id, "重命名版本")?;
+    destructive_guard::validate_managed_version_dir(&root, &new_id)?;
+    version_scanner::rename_version(&root, &old_id, &new_id)
 }
 
 #[tauri::command]
-pub fn delete_game_version(root_path: String, version_id: String) -> AppResult<()> {
-    version_scanner::validate_version_id(&version_id)?;
-    version_scanner::delete_version(&PathBuf::from(root_path.trim()), &version_id)
+pub fn delete_game_version(
+    state: State<'_, AppState>,
+    root_path: String,
+    version_id: String,
+) -> AppResult<()> {
+    let root = PathBuf::from(root_path.trim());
+    guard_version(&state, &root, &version_id, "删除版本")?;
+    version_scanner::delete_version(&root, &version_id)
 }
 
 #[tauri::command]
@@ -54,7 +123,7 @@ pub async fn fetch_remote_mc_versions(
         .db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    version_installer::fetch_remote_mc_versions(&mirror).await
+    version_installer::fetch_remote_mc_versions(&mirror, &state.download_scheduler).await
 }
 
 #[tauri::command]
@@ -66,105 +135,18 @@ pub async fn fetch_remote_addons(
         .db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    version_installer::fetch_remote_addons(&mirror, &mc_version).await
-}
-
-type CancelSlot = Mutex<Option<Arc<AtomicBool>>>;
-
-struct InstallGuard<'a> {
-    slot: &'a CancelSlot,
-    flag: Arc<AtomicBool>,
-}
-
-impl<'a> InstallGuard<'a> {
-    fn start(slot: &'a CancelSlot) -> AppResult<Self> {
-        let mut active = slot
-            .lock()
-            .map_err(|_| AppError::Other("安装状态锁异常".into()))?;
-        if active.is_some() {
-            return Err(AppError::InvalidInput(
-                "已有同类安装任务正在进行，请等待完成或先取消。".into(),
-            ));
-        }
-        let flag = Arc::new(AtomicBool::new(false));
-        *active = Some(flag.clone());
-        Ok(Self { slot, flag })
-    }
-}
-
-impl Drop for InstallGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(true, Ordering::Release);
-        if let Ok(mut active) = self.slot.lock() {
-            *active = None;
-        }
-    }
-}
-
-fn request_cancel(slot: &CancelSlot) -> AppResult<bool> {
-    let active = slot
-        .lock()
-        .map_err(|_| AppError::Other("安装状态锁异常".into()))?;
-    if let Some(flag) = active.as_ref() {
-        flag.store(true, Ordering::Release);
-        return Ok(true);
-    }
-    Ok(false)
+    version_installer::fetch_addon_catalog(&mirror, &mc_version, Some(&state.download_scheduler))
+        .await
 }
 
 #[tauri::command]
 pub fn cancel_version_install(state: State<'_, AppState>) -> AppResult<bool> {
-    request_cancel(&state.version_install_cancel)
+    state.task_manager.cancel_by_exclusive_key(INSTALL)
 }
 
 #[tauri::command]
 pub fn cancel_addon_attach(state: State<'_, AppState>) -> AppResult<bool> {
-    request_cancel(&state.addon_attach_cancel)
-}
-
-#[derive(Clone)]
-struct InstallProgress {
-    app: AppHandle,
-    task: &'static str,
-    id: String,
-}
-
-impl InstallProgress {
-    fn start(app: AppHandle, task: &'static str, label: String) -> Self {
-        let progress = Self {
-            app,
-            task,
-            id: uuid::Uuid::new_v4().to_string(),
-        };
-        progress.running(ProgressEvent::new(task, 0, 100, label));
-        progress
-    }
-
-    fn running(&self, mut event: ProgressEvent) {
-        // The shared loader and OptiFine downloads use the version task name.
-        event.task = self.task.into();
-        self.emit(event, "running");
-    }
-
-    fn finish<T>(&self, result: &AppResult<T>, label: String) {
-        let (status, label) = match result {
-            Ok(_) => ("completed", label),
-            Err(AppError::Cancelled(message)) => ("cancelled", message.clone()),
-            Err(err) => ("failed", err.to_string()),
-        };
-        self.emit(
-            ProgressEvent::new(self.task, if result.is_ok() { 100 } else { 0 }, 100, label),
-            status,
-        );
-    }
-
-    fn emit(&self, event: ProgressEvent, status: &str) {
-        let event = event
-            .with_task_id(&self.id)
-            .with_status(status)
-            .with_cancellable(status == "running");
-        let _ = self.app.emit("task-progress", event);
-    }
+    state.task_manager.cancel_by_exclusive_key(ATTACH)
 }
 
 #[tauri::command]
@@ -178,24 +160,25 @@ pub async fn install_game_version(
         .db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    let guard = InstallGuard::start(&state.version_install_cancel)?;
-    let progress = InstallProgress::start(
-        app,
-        "install-version",
+    let task = start_task(
+        &state.task_manager,
+        Some(app),
+        INSTALL,
         format!("正在准备安装 {}", req.version_name),
-    );
-    let running = progress.clone();
-    let result = version_installer::install_new_version_cancellable(
+        INSTALL,
+    )?;
+    let ctx = DownloadContext::managed(&state.download_scheduler, &task);
+    let progress = task.clone();
+    let result = version_installer::install_new_version(
         &state.db,
         state.storage.data_dir(),
         &req,
         &mirror,
-        Some(guard.flag.clone()),
-        move |evt| running.running(evt),
+        &ctx,
+        move |evt| progress.emit_progress_event(evt),
     )
     .await;
-    progress.finish(&result, format!("版本 {} 安装完成", req.version_name));
-    result
+    finish_task(&task, result, format!("版本 {} 安装完成", req.version_name))
 }
 
 #[tauri::command]
@@ -209,33 +192,31 @@ pub async fn attach_version_addon(
         .db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    let guard = InstallGuard::start(&state.addon_attach_cancel)?;
-    let progress = InstallProgress::start(
-        app,
-        "attach-addon",
+    let task = start_task(
+        &state.task_manager,
+        Some(app),
+        ATTACH,
         format!("正在安装 {} 组件", req.addon_kind),
-    );
-    let result =
-        version_installer::attach_addon_cancellable(&req, &mirror, Some(&guard.flag), |evt| {
-            progress.running(evt)
-        })
-        .await;
-    progress.finish(&result, format!("{} 组件安装完成", req.addon_kind));
-    result
+        ATTACH,
+    )?;
+    let ctx = DownloadContext::managed(&state.download_scheduler, &task);
+    let result = version_installer::attach_addon_cancellable(&req, &mirror, &ctx, |evt| {
+        task.emit_progress_event(evt)
+    })
+    .await;
+    finish_task(&task, result, format!("{} 组件安装完成", req.addon_kind))
 }
 
 #[tauri::command]
 pub fn remove_version_addon(
+    state: State<'_, AppState>,
     root_path: String,
     version_id: String,
     addon_kind: String,
 ) -> AppResult<AddonOpResult> {
-    version_scanner::validate_version_id(&version_id)?;
-    version_installer::remove_addon_from_version(
-        &PathBuf::from(root_path.trim()),
-        &version_id,
-        &addon_kind,
-    )
+    let root = PathBuf::from(root_path.trim());
+    guard_version(&state, &root, &version_id, "移除组件")?;
+    version_installer::remove_addon_from_version(&root, &version_id, &addon_kind)
 }
 
 #[cfg(test)]
@@ -244,17 +225,48 @@ mod tests {
 
     #[test]
     fn install_slot_prevents_overlap_and_releases_after_cancellation() -> AppResult<()> {
-        let slot = Mutex::new(None);
-        assert!(!request_cancel(&slot)?);
-        let first = InstallGuard::start(&slot)?;
-        assert!(InstallGuard::start(&slot).is_err());
-        assert!(request_cancel(&slot)?);
-        assert!(first.flag.load(Ordering::Acquire));
-        assert!(InstallGuard::start(&slot).is_err());
-        drop(first);
-        assert!(!request_cancel(&slot)?);
-        let next = InstallGuard::start(&slot)?;
-        assert!(!next.flag.load(Ordering::Acquire));
+        let manager = TaskManager::new();
+        let start = || start_task(&manager, None, INSTALL, "版本".into(), INSTALL);
+        assert!(!manager.cancel_by_exclusive_key(INSTALL)?);
+        let first = start()?;
+        assert!(start().is_err());
+        assert!(manager.cancel_by_exclusive_key(INSTALL)?);
+        assert!(first.is_cancelled());
+        assert!(start().is_err());
+        let result = finish_task::<()>(&first, Err(AppError::Other("网络中断".into())), "完成");
+        assert!(matches!(result, Err(AppError::Cancelled(_))));
+        assert_eq!(
+            manager.get_task(first.task_id()).unwrap().status,
+            TaskStatus::Cancelled
+        );
+        assert!(!manager.cancel_by_exclusive_key(INSTALL)?);
+        let next = start()?;
+        assert!(!next.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn addon_progress_keeps_identity_and_commit_prevents_cancel() -> AppResult<()> {
+        let manager = TaskManager::new();
+        let handle = start_task(&manager, None, ATTACH, "组件".into(), ATTACH)?;
+        manager.pause_task(handle.task_id())?;
+        handle.emit_progress_event(crate::models::ProgressEvent::new(INSTALL, 5, 100, "加载器"));
+        let snapshot = manager.get_task(handle.task_id()).unwrap();
+        assert_eq!(snapshot.kind, ATTACH);
+        assert_eq!(snapshot.status, TaskStatus::Paused);
+        manager.resume_task(handle.task_id())?;
+        let scheduler = Arc::new(crate::core::download_scheduler::DownloadScheduler::new(
+            Default::default(),
+        ));
+        let ctx = DownloadContext::managed(&scheduler, &handle);
+        tauri::async_runtime::block_on(ctx.begin_commit())?;
+        assert!(manager.cancel_by_exclusive_key(ATTACH).is_err());
+        finish_task(&handle, Ok(()), "完成")?;
+        assert_eq!(manager.get_task(handle.task_id()).unwrap().current, 100);
+        assert_eq!(
+            manager.get_task(handle.task_id()).unwrap().status,
+            TaskStatus::Completed
+        );
         Ok(())
     }
 }

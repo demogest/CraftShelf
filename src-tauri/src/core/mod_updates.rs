@@ -1,6 +1,6 @@
 use super::{
     app_config, marketplace, mod_parser,
-    modpack::remote::{self, DownloadVerifySpec},
+    modpack::remote::{self, DownloadJob, DownloadVerifySpec},
     snapshots,
 };
 use crate::models::{PresetModItem, PresetSummary};
@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
 };
 
 use super::{
@@ -526,7 +525,8 @@ fn loader_for<'a>(p: &'a PresetSummary, item: &'a PresetModItem) -> AppResult<&'
     Ok(loader)
 }
 
-pub async fn check_preset_updates_v2(
+pub(crate) async fn check_preset_updates_v2(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     pid: &str,
@@ -534,16 +534,20 @@ pub async fn check_preset_updates_v2(
 ) -> AppResult<PresetUpdateCheckResult> {
     let preset = db.get_preset_summary(pid)?;
     let mods = db.get_preset_mods(pid)?;
-    check(db, storage, &preset, &mods, channel).await
+    let result = check(job, db, storage, &preset, &mods, channel).await?;
+    job.task.wait_if_paused().await?;
+    Ok(result)
 }
 
 async fn check(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     p: &PresetSummary,
     mods: &[PresetModItem],
     channel: Channel,
 ) -> AppResult<PresetUpdateCheckResult> {
+    job.task.wait_if_paused().await?;
     let mut report = PresetUpdateCheckResult::default();
     let hashed: Vec<AppResult<Local<'_>>> = {
         let _guard = storage.begin_write()?;
@@ -572,13 +576,22 @@ async fn check(
     let lookup = Lookup {
         db,
         storage,
-        client: remote::build_modpack_api_client()?,
+        client: remote::scoped_client(&job.scheduler, reqwest::redirect::Policy::none(), true)?,
         mc: p.mc_version.trim(),
         channel,
     };
     let mut fallback = vec![];
     for group in groups.values() {
         for batch in group.chunks(100) {
+            let _permit = job.permit().await?;
+            job.task.set_progress(
+                report.modrinth_checked,
+                mods.len(),
+                "正在检查 modrinth 更新",
+                Some("check".into()),
+                None,
+                None,
+            );
             report.modrinth_checked += batch.len();
             route_batch(
                 "Modrinth",
@@ -607,6 +620,15 @@ async fn check(
     let mut skipped = vec![];
     let reason = if let Some(key) = key {
         for batch in fallback.chunks(100) {
+            let _permit = job.permit().await?;
+            job.task.set_progress(
+                report.curseforge_checked,
+                mods.len(),
+                "正在检查 curseforge 更新",
+                Some("check".into()),
+                None,
+                None,
+            );
             report.curseforge_checked += batch.len();
             route_batch(
                 "CurseForge",
@@ -730,7 +752,8 @@ fn install(
     swap(db, &p.id, &old.mod_hash, &info)
 }
 
-pub async fn apply_preset_updates_v2(
+pub(crate) async fn apply_preset_updates_v2(
+    job: &DownloadJob,
     db: &Database,
     storage: &CasStorage,
     pid: &str,
@@ -751,18 +774,27 @@ pub async fn apply_preset_updates_v2(
     let mut mods = db.get_preset_mods(pid)?;
     mods.retain(|m| items.iter().any(|i| i.mod_hash == m.mod_hash));
     // Re-resolve only selected hashes. No URL, size or digest from IPC is trusted.
-    let checked = check(db, storage, &p, &mods, first.channel).await?;
-    let client = remote::build_modpack_download_client()?;
+    let checked = check(job, db, storage, &p, &mods, first.channel).await?;
+    let client = remote::build_modpack_download_client(&job.scheduler)?;
     let mut staged = vec![];
     let mut seen = std::collections::HashSet::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        job.task.wait_if_paused().await?;
+        job.task.set_progress(
+            idx,
+            items.len(),
+            "正在下载模组更新",
+            Some("download".into()),
+            None,
+            None,
+        );
         if !seen.insert(&item.mod_hash) {
             continue;
         }
         let Some(old) = mods.iter().find(|m| m.mod_hash == item.mod_hash) else {
-            result
-                .failed_items
-                .push(format!("{} · 已从预设移除", item.mod_hash));
+            let msg = format!("{} · 已从预设移除", item.mod_hash);
+            job.failure(&msg);
+            result.failed_items.push(msg);
             continue;
         };
         let Some(update) = checked.updates.iter().find(|u| {
@@ -771,6 +803,7 @@ pub async fn apply_preset_updates_v2(
                 && u.project_id == item.project_id
                 && u.version_id == item.version_id
         }) else {
+            job.failure(&old.file_name);
             result.failed_items.push(format!(
                 "{} · {}，请重新检查",
                 old.file_name,
@@ -788,11 +821,12 @@ pub async fn apply_preset_updates_v2(
                 .join(format!("{}.update.jar", uuid::Uuid::new_v4())),
         );
         match remote::download_remote_file_verified(
+            job,
             &client,
             std::slice::from_ref(&update.url),
             &file.0,
+            &update.latest_file_name,
             &update.spec,
-            &AtomicBool::new(false),
         )
         .await
         {
@@ -800,9 +834,11 @@ pub async fn apply_preset_updates_v2(
             Err(e) => result.failed_items.push(format!("{} · {e}", old.file_name)),
         }
     }
+    job.task.wait_if_paused().await?;
     if staged.is_empty() {
         return Ok(result);
     }
+    job.commit().await?;
     // No storage locks across network awaits. Snapshot the precise state we will modify.
     let _guard = storage.begin_write()?;
     let current = db.get_preset_summary(pid)?;
@@ -818,15 +854,29 @@ pub async fn apply_preset_updates_v2(
         )?);
     }
     for (old, update, file, h) in staged {
+        job.task.set_progress(
+            result.updated_count + result.failed_items.len() + 1,
+            items.len(),
+            format!("正在安装 {}", update.latest_file_name),
+            Some("commit".into()),
+            None,
+            None,
+        );
         match install(db, storage, &p, old, update, &file.0, &h) {
             Ok(()) => result.updated_count += 1,
-            Err(e) => result.failed_items.push(format!("{} · {e}", old.file_name)),
+            Err(e) => {
+                job.failure(&old.file_name);
+                result.failed_items.push(format!("{} · {e}", old.file_name));
+            }
         }
     }
     if result.updated_count > 0 {
         match snapshots::sync_if_active(db, storage, pid, game_mods_dir, disabled_mode) {
             Ok(synced) => result.synced_to_game = synced,
-            Err(e) => result.sync_error = Some(e.to_string()),
+            Err(e) => {
+                job.failure("同步游戏目录失败");
+                result.sync_error = Some(e.to_string());
+            }
         }
     }
     Ok(result)
@@ -861,7 +911,9 @@ mod tests {
             version_id: "new".into(),
             channel: Channel::Release,
         };
+        let job = DownloadJob::test(tmp.path());
         let result = tauri::async_runtime::block_on(apply_preset_updates_v2(
+            &job,
             &db,
             &cas,
             &p.id,

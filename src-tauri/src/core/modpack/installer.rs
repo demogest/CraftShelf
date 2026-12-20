@@ -12,14 +12,14 @@ use crate::core::modpack::detect::detect_and_parse_modpack;
 use crate::core::modpack::hash::compute_file_hashes;
 use crate::core::modpack::remote::{
     build_modpack_download_client, download_remote_file_verified, resolve_curseforge_files,
-    DownloadVerifySpec,
+    DownloadJob, DownloadVerifySpec,
 };
 use crate::core::modpack::{
     clean_loader_version, normalize_loader_kind, sanitize_version_name, ParsedModpack,
     RemotePackFile,
 };
 use crate::core::storage::CasStorage;
-use crate::core::version_installer::{fetch_remote_addons, install_new_version_cancellable};
+use crate::core::version_installer::{fetch_addon_catalog, install_new_version, DownloadContext};
 use crate::core::version_scanner::validate_version_id;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -221,7 +221,13 @@ fn check_cancel(flag: &AtomicBool) -> AppResult<()> {
 }
 
 type PresetEntries = Vec<(String, String, bool)>;
-type DeployCommit = (usize, Vec<String>, PresetEntries, Vec<ManualModItem>, Vec<String>);
+type DeployCommit = (
+    usize,
+    Vec<String>,
+    PresetEntries,
+    Vec<ManualModItem>,
+    Vec<String>,
+);
 type PresetCommit = (usize, PresetEntries, Vec<ManualModItem>, Vec<String>);
 
 struct DownloadStage(PathBuf);
@@ -317,17 +323,36 @@ fn finish_preset(
 
 /// Install a modpack either as a fully playable isolated game version (`deploy_version`)
 /// or as a CraftShelf mod preset (`preset_only`), strictly prioritizing bundled JARs.
+#[cfg(test)]
 pub async fn install_modpack<F>(
     db: Arc<Database>,
     storage: Arc<CasStorage>,
-    _cas_lock: Arc<RwLock<()>>,
-    cancel_flag: Arc<AtomicBool>,
+    _lock: Arc<std::sync::RwLock<()>>,
+    cancel: Arc<AtomicBool>,
     req: InstallModpackRequest,
     on_progress: F,
 ) -> AppResult<InstallModpackResult>
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static,
 {
+    check_cancel(&cancel)?;
+    let job = DownloadJob::test(storage.data_dir());
+    let result = install_managed(&job, db, storage, req, on_progress).await;
+    job.finish(result)
+}
+
+pub(crate) async fn install_managed<F>(
+    job: &DownloadJob,
+    db: Arc<Database>,
+    storage: Arc<CasStorage>,
+    req: InstallModpackRequest,
+    on_progress: F,
+) -> AppResult<InstallModpackResult>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static,
+{
+    job.task.wait_if_paused().await?;
+    let cancel_flag = job.task.cancel_flag();
     let _pending = storage.reserve_install()?;
     check_cancel(&cancel_flag)?;
     let start = Instant::now();
@@ -355,6 +380,7 @@ where
     // ------------------------------------------------------------------
     if !deploy_mode {
         return install_modpack_preset_only(
+            job,
             db,
             storage,
             cancel_flag,
@@ -392,7 +418,20 @@ where
     let version_name = sanitize_version_name(req.version_name.trim(), &parsed.name);
     validate_version_id(&version_name)?;
 
-    let target_ver_dir = root_path.join("versions").join(&version_name);
+    let check_version = || -> AppResult<PathBuf> {
+        let dir = crate::core::destructive_guard::validate_managed_version_dir(
+            &root_path,
+            &version_name,
+        )?;
+        crate::core::destructive_guard::ensure_version_not_running(
+            &job.games,
+            &root_path,
+            &version_name,
+            "部署整合包",
+        )?;
+        Ok(dir)
+    };
+    let target_ver_dir = check_version()?;
     if target_ver_dir.exists() {
         return Err(AppError::InvalidInput(format!(
             "游戏版本「{version_name}」已存在，请修改版本名称后重试。"
@@ -429,7 +468,8 @@ where
                 )
                 .with_stage("env"),
             );
-            let bundle = fetch_remote_addons(&mirror, &mc_version).await?;
+            job.task.wait_if_paused().await?;
+            let bundle = fetch_addon_catalog(&mirror, &mc_version, Some(&job.scheduler)).await?;
             let list = match lk.as_str() {
                 "fabric" => &bundle.fabric,
                 "neoforge" => &bundle.neoforge,
@@ -455,84 +495,32 @@ where
         return Err(AppError::Cancelled("用户已取消整合包安装".into()));
     }
 
-    // Step 1: Install isolated MC version + Loader (+ optional OptiFine)
+    // Stage overrides outside versions/. The version installer enters Committing
+    // immediately before publishing its directory, so all pack downloads go first.
+    job.task.wait_if_paused().await?;
+    let ver_dir = root_path.join(format!(".craftshelf-pack-{}", Uuid::new_v4()));
+    fs::create_dir(&ver_dir)?;
+    let overrides = DownloadStage(ver_dir.clone());
+
+    // Step 1: import bundled files into CAS and stage configuration overrides.
     on_progress(
         ProgressEvent::new(
             "install-modpack",
             4,
-            100,
-            format!("正在安装 Minecraft {mc_version} 与加载器环境..."),
-        )
-        .with_stage("env"),
-    );
-
-    let install_ver_req = InstallVersionRequest {
-        root_path: root_str.clone(),
-        version_name: version_name.clone(),
-        mc_version: mc_version.clone(),
-        loader_kind: loader_kind.clone(),
-        loader_version: loader_version.clone(),
-        optifine_version: req
-            .optifine_version
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        isolated: true,
-        create_preset: false,
-    };
-
-    let prog_for_ver = on_progress.clone();
-    let ver_res = install_new_version_cancellable(
-        &db,
-        storage.data_dir(),
-        &install_ver_req,
-        &mirror,
-        Some(cancel_flag.clone()),
-        move |evt| {
-            let pct = 4 + ((evt.current.saturating_mul(31)) / evt.total.max(1));
-            prog_for_ver(
-                ProgressEvent::new("install-modpack", pct.min(35), 100, evt.label)
-                    .with_stage("env")
-                    .with_detail(evt.detail),
-            );
-        },
-    )
-    .await
-    .map_err(|e| check_cancel(&cancel_flag).err().unwrap_or(e))?;
-
-    notes.extend(ver_res.notes);
-    let ver_dir = PathBuf::from(&ver_res.version_dir);
-    let mods_dir = PathBuf::from(&ver_res.mods_dir);
-    {
-        let _guard = storage.begin_write()?;
-        fs::create_dir_all(&mods_dir)?;
-    }
-
-    if cancel_flag.load(Ordering::Relaxed) {
-        return Err(AppError::Cancelled(format!(
-            "已取消整合包安装（基础游戏版本「{version_name}」已创建，可在游戏版本页删除）"
-        )));
-    }
-
-    // Step 2: Bundled JARs & overrides FIRST ("优先使用整合包内置jar")
-    on_progress(
-        ProgressEvent::new(
-            "install-modpack",
-            36,
             100,
             "正在优先解压整合包内置 JAR 与覆盖配置...",
         )
         .with_stage("bundled"),
     );
 
+    job.task.wait_if_paused().await?;
     let mut bundled_outcome = {
         let db_c = db.clone();
         let storage_c = storage.clone();
         let pack_c = pack_path.clone();
         let parsed_c = parsed.clone();
         let ver_dir_c = ver_dir.clone();
-        let mods_dir_c = mods_dir.clone();
+
         let vname_c = version_name.clone();
         let cancel_c = cancel_flag.clone();
         let prog_c = on_progress.clone();
@@ -544,13 +532,13 @@ where
                 &pack_c,
                 &parsed_c,
                 Some(&ver_dir_c),
-                Some(&mods_dir_c),
+                None,
                 Some(&vname_c),
                 &cancel_c,
                 move |cur, tot, label, detail| {
-                    let pct = 36 + ((cur.saturating_mul(24)) / tot.max(1));
+                    let pct = 4 + ((cur.saturating_mul(20)) / tot.max(1));
                     prog_c(
-                        ProgressEvent::new("install-modpack", pct.min(60), 100, label)
+                        ProgressEvent::new("install-modpack", pct.min(24), 100, label)
                             .with_stage("bundled")
                             .with_detail(detail),
                     );
@@ -562,13 +550,14 @@ where
     };
     notes.append(&mut bundled_outcome.notes);
 
-    // Step 3: Resolve & download ONLY missing remote files (skipping anything satisfied by bundled JAR or local CAS)
+    // Step 2: Resolve & download ONLY missing remote files (skipping anything satisfied by bundled JAR or local CAS)
     let mut manual_required_mods = Vec::new();
     let mut failed_files = Vec::new();
     let mut downloaded_mods = 0usize;
 
     if !parsed.remote_files.is_empty() && !cancel_flag.load(Ordering::Relaxed) {
         let (pending, mut cf_manuals, mut resolve_notes) = prepare_pending_remote_downloads(
+            job,
             &db,
             &parsed.remote_files,
             &bundled_outcome,
@@ -592,7 +581,7 @@ where
                     on_progress(
                         ProgressEvent::new(
                             "install-modpack",
-                            61,
+                            25,
                             100,
                             "正在比对本地模组库以跳过已缓存文件...",
                         )
@@ -617,9 +606,8 @@ where
                     if let Some(existing_sha256) = matched_sha256 {
                         if let Ok(safe_name) = fs_safety::sanitize_single_filename(&item.file_name)
                         {
-                            let dest = mods_dir.join(disk_name(&safe_name, item.enabled));
                             if db.mod_exists(existing_sha256)? {
-                                storage.materialize_blob(existing_sha256, &dest)?;
+                                storage.verify_blob(existing_sha256)?;
                                 bundled_outcome.reused_from_library += 1;
                                 bundled_outcome.preset_mods.push((
                                     existing_sha256.clone(),
@@ -637,7 +625,7 @@ where
 
         // Concurrent bounded downloads for truly missing files
         if !to_download.is_empty() {
-            let client = build_modpack_download_client()?;
+            let client = build_modpack_download_client(&job.scheduler)?;
             let dl_stage_dir = std::env::temp_dir().join(format!("modpack-dl-{}", Uuid::new_v4()));
             check_cancel(&cancel_flag)?;
             fs::create_dir(&dl_stage_dir)?;
@@ -647,7 +635,7 @@ where
             on_progress(
                 ProgressEvent::new(
                     "install-modpack",
-                    62,
+                    26,
                     100,
                     format!("准备联网补齐 {total_dl} 个缺失文件（并发下载中）..."),
                 )
@@ -661,7 +649,6 @@ where
                 .map(|(idx, item)| {
                     let client = client.clone();
                     let stage = dl_stage_dir.clone();
-                    let cancel = cancel_flag.clone();
                     let completed = completed.clone();
                     let prog = on_progress.clone();
                     async move {
@@ -674,16 +661,21 @@ where
                             require_zip_magic: item.is_mod_jar,
                         };
                         let res = download_remote_file_verified(
-                            &client, &item.urls, &tmp_dest, &spec, &cancel,
+                            job,
+                            &client,
+                            &item.urls,
+                            &tmp_dest,
+                            &item.file_name,
+                            &spec,
                         )
                         .await
                         .map(|h| (tmp_dest, h));
                         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                        let pct = 62 + ((done.saturating_mul(28)) / total_dl.max(1));
+                        let pct = 26 + ((done.saturating_mul(28)) / total_dl.max(1));
                         prog(
                             ProgressEvent::new(
                                 "install-modpack",
-                                pct.min(90),
+                                pct.min(54),
                                 100,
                                 format!(
                                     "正在下载缺失模组 [{done}/{total_dl}] {}",
@@ -696,21 +688,22 @@ where
                         (item, res)
                     }
                 })
-                .buffer_unordered(6)
+                .buffer_unordered(crate::core::download_scheduler::MAX_CONCURRENCY)
                 .collect()
                 .await;
+            job.task.wait_if_paused().await?;
 
-            // Commit downloaded files to CAS & version directory
+            // Import verified blobs into CAS and stage non-mod files.
             let db_c = db.clone();
             let storage_c = storage.clone();
             let ver_dir_c = ver_dir.clone();
-            let mods_dir_c = mods_dir.clone();
+
             let prog_commit = on_progress.clone();
             let commit_total = dl_results.len().max(1);
             prog_commit(
                 ProgressEvent::new(
                     "install-modpack",
-                    90,
+                    54,
                     100,
                     format!("正在校验并入库已下载的 {commit_total} 个文件..."),
                 )
@@ -734,7 +727,7 @@ where
                         if last_emit.elapsed() >= Duration::from_millis(180)
                             || idx + 1 == commit_total
                         {
-                            let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
+                            let pct = 54 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
                             prog_commit(
                                 ProgressEvent::new(
                                     "install-modpack",
@@ -780,11 +773,6 @@ where
                                         new_failed.push(format!("{safe_name} ({e})"));
                                         continue;
                                     }
-                                    let dest = mods_dir_c.join(disk_name(&safe_name, item.enabled));
-                                    if let Err(e) = storage_c.materialize_blob(&sha256, &dest) {
-                                        new_failed.push(format!("{safe_name} ({e})"));
-                                        continue;
-                                    }
                                     new_preset_mods.push((sha256, safe_name, item.enabled));
                                     dl_ok_mods += 1;
                                 } else {
@@ -811,7 +799,7 @@ where
                                         reason: e.to_string(),
                                     });
                                 } else {
-                                    new_failed.push(format!("{} ({e})", item.display_name));
+                                    new_failed.push(format!("{} ({e})", item.file_name));
                                 }
                             }
                         }
@@ -837,6 +825,83 @@ where
             bundled_outcome.preset_mods.extend(commit_res.2);
             manual_required_mods.extend(commit_res.3);
             failed_files.extend(commit_res.4);
+        }
+    }
+
+    job.task.wait_if_paused().await?;
+    check_version()?;
+    // Step 3: Install isolated MC version + Loader (+ optional OptiFine)
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            60,
+            100,
+            format!("正在安装 Minecraft {mc_version} 与加载器环境..."),
+        )
+        .with_stage("env"),
+    );
+
+    let install_ver_req = InstallVersionRequest {
+        root_path: root_str.clone(),
+        version_name: version_name.clone(),
+        mc_version: mc_version.clone(),
+        loader_kind: loader_kind.clone(),
+        loader_version: loader_version.clone(),
+        optifine_version: req
+            .optifine_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        isolated: true,
+        create_preset: false,
+    };
+
+    let prog_for_ver = on_progress.clone();
+    let ver_res = install_new_version(
+        &db,
+        storage.data_dir(),
+        &install_ver_req,
+        &mirror,
+        &DownloadContext::managed(&job.scheduler, &job.task),
+        move |evt| {
+            let pct = 60 + ((evt.current.saturating_mul(34)) / evt.total.max(1));
+            prog_for_ver(
+                ProgressEvent::new("install-modpack", pct.min(94), 100, evt.label)
+                    .with_stage("env")
+                    .with_detail(evt.detail),
+            );
+        },
+    )
+    .await
+    .map_err(|e| check_cancel(&cancel_flag).err().unwrap_or(e))?;
+
+    notes.extend(ver_res.notes);
+    let ver_dir = PathBuf::from(&ver_res.version_dir);
+    let mods_dir = PathBuf::from(&ver_res.mods_dir);
+
+    job.commit().await?;
+    check_version()?;
+    {
+        let _guard = storage.begin_write()?;
+        for (hash, name, enabled) in &bundled_outcome.preset_mods {
+            let path = fs_safety::safe_join(&mods_dir, &disk_name(name, *enabled))?;
+            storage.materialize_blob(hash, &path)?;
+        }
+        // A remote override may supersede an earlier entry at the same path.
+        let mut seen = HashSet::new();
+        bundled_outcome
+            .overrides
+            .retain(|rel| seen.insert(rel.clone()));
+        let mut keep_failed = false;
+        for rel in &bundled_outcome.overrides {
+            let src = fs_safety::safe_join(&overrides.0, rel)?;
+            if commit_override(&src, &ver_dir, rel, &mut failed_files) == 0 {
+                keep_failed = true;
+            }
+        }
+        if keep_failed {
+            overrides.keep();
         }
     }
 
@@ -918,8 +983,13 @@ where
     metadata.loader = loader_kind;
     metadata.loader_version = loader_version;
     super::upgrade::record_install(
-        &db, &storage, &pack_path, &metadata, &bundled_outcome,
-        created_preset.as_ref().map(|p| p.id.clone()), Some(&ver_dir),
+        &db,
+        &storage,
+        &pack_path,
+        &metadata,
+        &bundled_outcome,
+        created_preset.as_ref().map(|p| p.id.clone()),
+        Some(&ver_dir),
     )?;
     drop(guard);
     on_progress(
@@ -936,6 +1006,9 @@ where
         .with_stage("preset"),
     );
 
+    for msg in &failed_files {
+        job.failure(msg);
+    }
     Ok(InstallModpackResult {
         mode: "deploy_version".to_string(),
         format: metadata.format,
@@ -957,6 +1030,7 @@ where
 }
 
 async fn install_modpack_preset_only<F>(
+    job: &DownloadJob,
     db: Arc<Database>,
     storage: Arc<CasStorage>,
     cancel_flag: Arc<AtomicBool>,
@@ -979,6 +1053,7 @@ where
         .with_stage("bundled"),
     );
 
+    job.task.wait_if_paused().await?;
     let mut bundled_outcome = {
         let db_c = db.clone();
         let storage_c = storage.clone();
@@ -1021,6 +1096,7 @@ where
         && !cancel_flag.load(Ordering::Relaxed)
     {
         let (pending_all, mut cf_manuals, mut resolve_notes) = prepare_pending_remote_downloads(
+            job,
             &db,
             &parsed.remote_files,
             &bundled_outcome,
@@ -1077,7 +1153,7 @@ where
         }
 
         if !to_download.is_empty() {
-            let client = build_modpack_download_client()?;
+            let client = build_modpack_download_client(&job.scheduler)?;
             let dl_stage_dir =
                 std::env::temp_dir().join(format!("modpack-preset-dl-{}", Uuid::new_v4()));
             check_cancel(&cancel_flag)?;
@@ -1098,7 +1174,6 @@ where
                 .map(|(idx, item)| {
                     let client = client.clone();
                     let stage = dl_stage_dir.clone();
-                    let cancel = cancel_flag.clone();
                     let completed = completed.clone();
                     let prog = on_progress.clone();
                     async move {
@@ -1111,7 +1186,12 @@ where
                             require_zip_magic: true,
                         };
                         let res = download_remote_file_verified(
-                            &client, &item.urls, &tmp_dest, &spec, &cancel,
+                            job,
+                            &client,
+                            &item.urls,
+                            &tmp_dest,
+                            &item.file_name,
+                            &spec,
                         )
                         .await
                         .map(|h| (tmp_dest, h));
@@ -1133,9 +1213,10 @@ where
                         (item, res)
                     }
                 })
-                .buffer_unordered(6)
+                .buffer_unordered(crate::core::download_scheduler::MAX_CONCURRENCY)
                 .collect()
                 .await;
+            job.commit().await?;
 
             let db_c = db.clone();
             let storage_c = storage.clone();
@@ -1221,7 +1302,7 @@ where
                                         reason: e.to_string(),
                                     });
                                 } else {
-                                    failed.push(format!("{} ({e})", item.display_name));
+                                    failed.push(format!("{} ({e})", item.file_name));
                                 }
                             }
                         }
@@ -1252,6 +1333,7 @@ where
             }
         })
         .unwrap_or(&parsed.name);
+    job.commit().await?;
     let _guard = storage.begin_write()?;
     check_cancel(&cancel_flag)?;
     let preset_name = disambiguate_preset_name(&db, desired_name)?;
@@ -1277,7 +1359,10 @@ where
         description: parsed.description.clone(),
         mc_version: mc_ver,
         loader,
-        accent_color: parsed.accent_color.clone().unwrap_or_else(|| "#10B981".to_string()),
+        accent_color: parsed
+            .accent_color
+            .clone()
+            .unwrap_or_else(|| "#10B981".to_string()),
     })?;
     let summary = finish_preset(
         &db,
@@ -1292,7 +1377,13 @@ where
     metadata.loader = normalize_loader_kind(&summary.loader);
     metadata.loader_version = req.loader_version.or(metadata.loader_version);
     super::upgrade::record_install(
-        &db, &storage, &pack_path, &metadata, &bundled_outcome, Some(summary.id.clone()), None,
+        &db,
+        &storage,
+        &pack_path,
+        &metadata,
+        &bundled_outcome,
+        Some(summary.id.clone()),
+        None,
     )?;
 
     on_progress(
@@ -1309,6 +1400,9 @@ where
         .with_stage("preset"),
     );
 
+    for msg in &failed_files {
+        job.failure(msg);
+    }
     Ok(InstallModpackResult {
         mode: "preset_only".to_string(),
         format: metadata.format,
@@ -1595,6 +1689,7 @@ where
 }
 
 pub(super) async fn prepare_pending_remote_downloads<F>(
+    job: &DownloadJob,
     db: &Database,
     remote_files: &[RemotePackFile],
     bundled: &BundledExtractOutcome,
@@ -1603,6 +1698,7 @@ pub(super) async fn prepare_pending_remote_downloads<F>(
 where
     F: Fn(ProgressEvent),
 {
+    job.task.wait_if_paused().await?;
     let mut pending = Vec::new();
     let mut manuals = Vec::new();
     let mut notes = Vec::new();
@@ -1679,7 +1775,7 @@ where
             on_progress(
                 ProgressEvent::new(
                     "install-modpack",
-                    61,
+                    25,
                     100,
                     format!(
                         "正在通过 CurseForge 接口解析 {} 个模组元数据...",
@@ -1689,7 +1785,7 @@ where
                 .with_stage("remote"),
             );
             let id_list: Vec<(u64, u64)> = cf_pairs.iter().map(|(p, f, _)| (*p, *f)).collect();
-            match resolve_curseforge_files(&key, &id_list).await {
+            match resolve_curseforge_files(job, &key, &id_list).await {
                 Ok(resolved_map) => {
                     for (pid, fid, required) in cf_pairs {
                         if let Some(res) = resolved_map.get(&(pid, fid)) {
@@ -1745,6 +1841,7 @@ where
                         }
                     }
                 }
+                Err(e @ AppError::Cancelled(_)) => return Err(e),
                 Err(e) => {
                     notes.push(format!(
                         "CurseForge 元数据解析失败（{e}），已转为手动补齐清单。"
@@ -1789,6 +1886,9 @@ where
         ));
     }
 
+    for item in &manuals {
+        job.failure(&format!("{} ({})", item.file_name, item.reason));
+    }
     Ok((pending, manuals, notes))
 }
 

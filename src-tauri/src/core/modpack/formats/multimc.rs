@@ -22,10 +22,7 @@ pub fn parse_instance_cfg(raw: &str) -> HashMap<String, String> {
         }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim().to_string();
-            let val = v
-                .trim()
-                .replace("\\n", "\n")
-                .replace("\\t", "\t");
+            let val = v.trim().replace("\\n", "\n").replace("\\t", "\t");
             map.insert(key, val);
         }
     }
@@ -54,8 +51,7 @@ pub fn parse<R: Read + Seek>(
     let mut loader_version: Option<String> = None;
 
     if let Some(idx) = mmc_pack_idx {
-        let raw =
-            read_entry_text_capped(archive, idx, MAX_PACK_MANIFEST_BYTES, "mmc-pack.json")?;
+        let raw = read_entry_text_capped(archive, idx, MAX_PACK_MANIFEST_BYTES, "mmc-pack.json")?;
         if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
             if let Some(comps) = doc.get("components").and_then(|v| v.as_array()) {
                 for comp in comps {
@@ -180,9 +176,7 @@ pub fn parse<R: Read + Seek>(
 
 /// Build `instance.cfg` content for MultiMC / PrismLauncher export.
 pub fn build_instance_cfg(name: &str, description: &str) -> String {
-    let escaped_notes = description
-        .replace('\r', "")
-        .replace('\n', "\\n");
+    let escaped_notes = description.replace('\r', "").replace('\n', "\\n");
     let mut out = String::new();
     out.push_str("InstanceType=OneSix\n");
     out.push_str(&format!("name={}\n", name.trim()));

@@ -1,3 +1,6 @@
+import type { TaskStatus } from "./tasks";
+
+export type * from "./tasks";
 export type * from "./modpackUpgrade";
 export type { CrashAnalysisReport, CrashCategory } from "./crash";
 export type * from "./updates";
@@ -446,7 +449,9 @@ export interface ProgressEvent {
   task: string;
   taskId?: string;
   cancellable?: boolean;
-  status?: "running" | "completed" | "cancelled" | "failed" | string;
+  status?: TaskStatus;
+  pausable?: boolean;
+  speedBps?: number;
   current: number;
   total: number;
   label: string;

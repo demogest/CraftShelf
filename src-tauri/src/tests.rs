@@ -198,9 +198,11 @@ fn test_dedup_preset_switching_protection_and_analyzer() {
         })
         .unwrap();
 
-    let res1 = import_jar_paths(&db, &storage, &[jar_a.clone()], Some(&preset_a.id), |_| {}).unwrap();
+    let res1 =
+        import_jar_paths(&db, &storage, &[jar_a.clone()], Some(&preset_a.id), |_| {}).unwrap();
     assert_eq!(res1.imported_new, 1);
-    let res2 = import_jar_paths(&db, &storage, &[jar_a.clone()], Some(&preset_a.id), |_| {}).unwrap();
+    let res2 =
+        import_jar_paths(&db, &storage, &[jar_a.clone()], Some(&preset_a.id), |_| {}).unwrap();
     assert_eq!(res2.imported_new, 0);
     assert_eq!(res2.reused_existing, 1);
 
@@ -291,7 +293,14 @@ fn test_export_and_import_preset_zip_roundtrip() {
         })
         .unwrap();
 
-    import_jar_paths(&db_src, &storage_src, &[jar1, jar2], Some(&preset.id), |_| {}).unwrap();
+    import_jar_paths(
+        &db_src,
+        &storage_src,
+        &[jar1, jar2],
+        Some(&preset.id),
+        |_| {},
+    )
+    .unwrap();
     let mods = db_src.get_preset_mods(&preset.id).unwrap();
     let lithium_hash = mods
         .iter()
@@ -341,7 +350,10 @@ fn test_export_and_import_preset_zip_roundtrip() {
 
     // Verify icons and blobs exist in destination CAS
     let dst_mods = db_dst.get_preset_mods(&imported.preset.id).unwrap();
-    let iris = dst_mods.iter().find(|m| m.mod_info.mod_id == "iris").unwrap();
+    let iris = dst_mods
+        .iter()
+        .find(|m| m.mod_info.mod_id == "iris")
+        .unwrap();
     assert!(iris.enabled);
     assert!(storage_dst.blob_path(&iris.mod_hash).unwrap().exists());
     assert_eq!(
@@ -357,7 +369,9 @@ fn test_export_and_import_preset_zip_roundtrip() {
 
 #[test]
 fn test_java_release_parser_and_compat_matrix() {
-    use crate::core::env_detector::{check_java_compat, parse_java_release_file, required_java_for_mc};
+    use crate::core::env_detector::{
+        check_java_compat, parse_java_release_file, required_java_for_mc,
+    };
     use crate::models::JavaRuntime;
 
     let rel21 = "JAVA_VERSION=\"21.0.5\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nOS_ARCH=\"amd64\"\n";
@@ -367,7 +381,8 @@ fn test_java_release_parser_and_compat_matrix() {
     assert_eq!(vendor, "Eclipse Adoptium");
     assert_eq!(arch, "x64");
 
-    let rel8 = "JAVA_VERSION=\"1.8.0_412\"\nIMPLEMENTOR=\"Oracle Corporation\"\nOS_ARCH=\"x86_64\"\n";
+    let rel8 =
+        "JAVA_VERSION=\"1.8.0_412\"\nIMPLEMENTOR=\"Oracle Corporation\"\nOS_ARCH=\"x86_64\"\n";
     let (maj8, _, _, _) = parse_java_release_file(rel8).unwrap();
     assert_eq!(maj8, 8);
 
@@ -392,7 +407,10 @@ fn test_java_release_parser_and_compat_matrix() {
     }];
     assert_eq!(check_java_compat("1.21.1", &only_j21, None).status, "ok");
     assert_eq!(check_java_compat("1.20.1", &only_j21, None).status, "ok");
-    assert_eq!(check_java_compat("1.12.2", &only_j21, None).status, "warning");
+    assert_eq!(
+        check_java_compat("1.12.2", &only_j21, None).status,
+        "warning"
+    );
     assert_eq!(check_java_compat("1.21.1", &[], None).status, "missing");
 }
 
@@ -455,7 +473,10 @@ fn test_version_scanner_patch_rename_and_delete() {
     assert!(item.is_isolated);
     assert_eq!(item.mod_count, 1);
     assert_eq!(item.shader_count, 1);
-    assert!(item.addons.iter().any(|a| a.kind == "forge" && a.version == "47.3.0"));
+    assert!(item
+        .addons
+        .iter()
+        .any(|a| a.kind == "forge" && a.version == "47.3.0"));
     assert!(item
         .addons
         .iter()
@@ -482,7 +503,11 @@ fn test_version_scanner_patch_rename_and_delete() {
 
     // Rename & delete
     rename_version(&root, "1.20.1-Forge", "1.20.1-MyPack").unwrap();
-    assert!(root.join("versions").join("1.20.1-MyPack").join("1.20.1-MyPack.json").is_file());
+    assert!(root
+        .join("versions")
+        .join("1.20.1-MyPack")
+        .join("1.20.1-MyPack.json")
+        .is_file());
     delete_version(&root, "1.20.1-MyPack").unwrap();
     assert!(!root.join("versions").join("1.20.1-MyPack").exists());
 }
@@ -497,8 +522,14 @@ fn test_cn_mod_dict_expansion() {
     // Single-character entries must only match exact queries, never unrelated substrings
     assert_eq!(expand_cn_query("玉米"), None);
     assert_eq!(expand_cn_query("碳酸钠"), None);
-    assert_eq!(expand_cn_query("农夫乐事").as_deref(), Some("farmer's delight"));
-    assert_eq!(expand_cn_query("暮色森林").as_deref(), Some("twilight forest"));
+    assert_eq!(
+        expand_cn_query("农夫乐事").as_deref(),
+        Some("farmer's delight")
+    );
+    assert_eq!(
+        expand_cn_query("暮色森林").as_deref(),
+        Some("twilight forest")
+    );
     // Pure English query should not be expanded
     assert_eq!(expand_cn_query("sodium"), None);
     assert_eq!(expand_cn_query("   "), None);
@@ -549,7 +580,10 @@ fn test_market_parsers_and_curseforge_cdn_fallback() {
     assert!(p2.loaders.contains(&"forge".to_string()));
 
     let cdn = curseforge_cdn_fallback(5213456, "create 1.20.1.jar");
-    assert_eq!(cdn, "https://edge.forgecdn.net/files/5213/456/create%201.20.1.jar");
+    assert_eq!(
+        cdn,
+        "https://edge.forgecdn.net/files/5213/456/create%201.20.1.jar"
+    );
 
     use crate::core::marketplace::{diagnose_curseforge_key_format, sanitize_curseforge_key};
     assert_eq!(
@@ -640,13 +674,19 @@ fn test_dep_resolver_token_normalization_and_local_index() {
     );
 
     // Fabric API -> installed in ver_mods!
-    assert_eq!(index.check_candidates(&["Fabric API", "fabric-api"]).0, "installed");
+    assert_eq!(
+        index.check_candidates(&["Fabric API", "fabric-api"]).0,
+        "installed"
+    );
     // Cloth Config -> found in central library for zero-download reuse!
     let (st_cloth, lib_mod) = index.check_candidates(&["Cloth Config", "cloth-config2"]);
     assert_eq!(st_cloth, "in_library");
     assert!(lib_mod.is_some());
     // GeckoLib -> missing!
-    assert_eq!(index.check_candidates(&["GeckoLib", "geckolib"]).0, "missing");
+    assert_eq!(
+        index.check_candidates(&["GeckoLib", "geckolib"]).0,
+        "missing"
+    );
 
     // Advanced alias, bracket-stripping & scoring checks:
     use crate::core::dep_resolver::{expand_equivalence_tokens, score_candidate_match};
@@ -657,12 +697,16 @@ fn test_dep_resolver_token_normalization_and_local_index() {
     let curios_t = expand_equivalence_tokens("Curios API (Forge/NeoForge)");
     assert!(curios_t.contains(&"curios".to_string()));
     let yacl_t = expand_equivalence_tokens("YetAnotherConfigLib (YACL)");
-    assert!(yacl_t.contains(&"yetanotherconfiglibv3".to_string()) || yacl_t.contains(&"yacl".to_string()));
+    assert!(
+        yacl_t.contains(&"yetanotherconfiglibv3".to_string())
+            || yacl_t.contains(&"yacl".to_string())
+    );
     let moonlight_t = expand_equivalence_tokens("Moonlight Lib [Forge]");
     assert!(moonlight_t.contains(&"selene".to_string()));
 
     // Verify "the-ponderer" beats "ponder" when resolving `ponderer`!
-    let target_ponderer: HashSet<String> = expand_equivalence_tokens("ponderer").into_iter().collect();
+    let target_ponderer: HashSet<String> =
+        expand_equivalence_tokens("ponderer").into_iter().collect();
     let proj_ponder = MarketProject {
         source: "modrinth".into(),
         id: "1".into(),
@@ -709,8 +753,14 @@ fn test_dep_resolver_token_normalization_and_local_index() {
         &src_jars,
         "create-unbacked-1.21.1.jar",
         &[
-            ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId=\"create\"\nversion=\"6.0\"\ndisplayName=\"Create\"\n"),
-            ("META-INF/jarjar/metadata.json", jij_meta_unbacked.as_bytes()),
+            (
+                "META-INF/neoforge.mods.toml",
+                b"[[mods]]\nmodId=\"create\"\nversion=\"6.0\"\ndisplayName=\"Create\"\n",
+            ),
+            (
+                "META-INF/jarjar/metadata.json",
+                jij_meta_unbacked.as_bytes(),
+            ),
         ],
     );
     let (uh, usz) = CasStorage::hash_file(&create_unbacked).unwrap();
@@ -729,8 +779,10 @@ fn test_dep_resolver_token_normalization_and_local_index() {
         let mut zw = ZipWriter::new(&mut nested_buf);
         zw.start_file("META-INF/neoforge.mods.toml", SimpleFileOptions::default())
             .unwrap();
-        zw.write_all(b"[[mods]]\nmodId=\"flywheel\"\nversion=\"1.0.1\"\ndisplayName=\"Flywheel\"\n")
-            .unwrap();
+        zw.write_all(
+            b"[[mods]]\nmodId=\"flywheel\"\nversion=\"1.0.1\"\ndisplayName=\"Flywheel\"\n",
+        )
+        .unwrap();
         zw.finish().unwrap();
     }
     let jij_meta = r#"{"jars":[{"identifier":{"group":"org.example","artifact":"embedded-0"},"path":"META-INF/jarjar/embedded-0.jar"}]}"#;
@@ -738,7 +790,10 @@ fn test_dep_resolver_token_normalization_and_local_index() {
         &src_jars,
         "create-1.21.1.jar",
         &[
-            ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId=\"create\"\nversion=\"6.0\"\ndisplayName=\"Create\"\n"),
+            (
+                "META-INF/neoforge.mods.toml",
+                b"[[mods]]\nmodId=\"create\"\nversion=\"6.0\"\ndisplayName=\"Create\"\n",
+            ),
             ("META-INF/jarjar/metadata.json", jij_meta.as_bytes()),
             ("META-INF/jarjar/embedded-0.jar", nested_buf.get_ref()),
         ],
@@ -1032,7 +1087,13 @@ fn test_p0_1_fs_safety_and_share_zip_slip_rejection() {
     let base = tmp.path().join("mods");
     fs::create_dir_all(&base).unwrap();
     assert_eq!(safe_join(&base, "ok.jar").unwrap(), base.join("ok.jar"));
-    for bad_rel in ["../evil.jar", r"C:\evil.jar", "/evil.jar", "a/../../evil.jar", "CON.jar"] {
+    for bad_rel in [
+        "../evil.jar",
+        r"C:\evil.jar",
+        "/evil.jar",
+        "a/../../evil.jar",
+        "CON.jar",
+    ] {
         assert!(
             safe_join(&base, bad_rel).is_err(),
             "expected safe_join to reject {bad_rel:?}"
@@ -1153,7 +1214,13 @@ fn test_p1_l1_merge_and_auto_repair_orphaned_jpms_args() {
             "game": ["--launchTarget", "forgeclient"]
         }
     });
-    merge_loader_profile_into_version(&mut vanilla, "1.21.1", "neoforge", "21.1.72", &neoforge_prof);
+    merge_loader_profile_into_version(
+        &mut vanilla,
+        "1.21.1",
+        "neoforge",
+        "21.1.72",
+        &neoforge_prof,
+    );
     let jvm_arr: Vec<&str> = vanilla["arguments"]["jvm"]
         .as_array()
         .unwrap()
@@ -1300,7 +1367,10 @@ fn test_p1_s1_s2_share_hash_mismatch_and_apply_preset_protection() {
     let existing_jar = create_test_jar(
         &game_mods,
         "precious-player-mod.jar",
-        &[("fabric.mod.json", br#"{"id":"precious","name":"Precious","version":"1.0"}"#)],
+        &[(
+            "fabric.mod.json",
+            br#"{"id":"precious","name":"Precious","version":"1.0"}"#,
+        )],
     );
     assert!(existing_jar.is_file());
     assert!(apply_preset(&db, &storage, "nonexistent-preset-id", &game_mods, "omit").is_err());
@@ -1434,7 +1504,9 @@ fn test_migrate_data_dir_copies_runtimes_and_rebases_default_java() {
 
 #[test]
 fn test_portable_default_java_path_and_runtimes_dir_init() {
-    use crate::core::env_detector::{display_path, resolve_default_java_path, store_default_java_path};
+    use crate::core::env_detector::{
+        display_path, resolve_default_java_path, store_default_java_path,
+    };
     use crate::core::java_config::{DEFAULT_RUNTIMES_SUBDIR, MANAGED_JAVA_MARKER};
 
     let base = TempDir::new().unwrap();
@@ -1443,13 +1515,18 @@ fn test_portable_default_java_path_and_runtimes_dir_init() {
     let storage_old = CasStorage::new(&old_data).unwrap();
     let _storage_new = CasStorage::new(&new_data).unwrap();
     assert!(
-        storage_old.data_dir().join(DEFAULT_RUNTIMES_SUBDIR).is_dir(),
+        storage_old
+            .data_dir()
+            .join(DEFAULT_RUNTIMES_SUBDIR)
+            .is_dir(),
         "CasStorage::new must create runtimes directory for fresh installs"
     );
 
     let java_bin = if cfg!(windows) { "java.exe" } else { "java" };
     for root in [&old_data, &new_data] {
-        let rt = root.join(DEFAULT_RUNTIMES_SUBDIR).join("temurin-21-jre-x64");
+        let rt = root
+            .join(DEFAULT_RUNTIMES_SUBDIR)
+            .join("temurin-21-jre-x64");
         fs::create_dir_all(rt.join("bin")).unwrap();
         fs::write(rt.join("bin").join(java_bin), b"fake").unwrap();
         fs::write(
@@ -1652,15 +1729,15 @@ fn test_ms_auth_helpers_uuid_jwt_xsts_and_client_id() {
     assert_eq!(custom_override.reason, None);
 
     // Invalid custom Client ID must NOT silently fall back to valid builtin ID
-    let invalid_custom_over_builtin = crate::core::ms_auth::compute_config_status(
-        true,
-        Some(valid_id),
-        Some("bad-custom-id"),
-    );
+    let invalid_custom_over_builtin =
+        crate::core::ms_auth::compute_config_status(true, Some(valid_id), Some("bad-custom-id"));
     assert!(!invalid_custom_over_builtin.effective_configured);
     assert!(invalid_custom_over_builtin.has_builtin_client_id);
     assert_eq!(invalid_custom_over_builtin.source, "none");
-    assert_eq!(invalid_custom_over_builtin.reason.as_deref(), Some("invalid"));
+    assert_eq!(
+        invalid_custom_over_builtin.reason.as_deref(),
+        Some("invalid")
+    );
 
     db.set_ms_auth_client_id(Some("12345678-1234-abcd-1234-1234567890ab"))
         .unwrap();
@@ -1678,10 +1755,11 @@ fn test_ms_auth_helpers_uuid_jwt_xsts_and_client_id() {
     )
     .unwrap();
     // Unmigrated plaintext must NOT be reported as encrypted-configured
-    assert!(!db
-        .get_config(&tmp.path().to_string_lossy())
-        .unwrap()
-        .has_curseforge_api_key);
+    assert!(
+        !db.get_config(&tmp.path().to_string_lossy())
+            .unwrap()
+            .has_curseforge_api_key
+    );
     // Even if an undecryptable/corrupted encrypted blob exists alongside legacy plaintext,
     // migration must overwrite it with a valid encrypted copy and remove legacy plaintext atomically.
     db.set_setting(
@@ -1705,15 +1783,14 @@ fn test_ms_auth_helpers_uuid_jwt_xsts_and_client_id() {
             .as_deref(),
         Some(sample_cf_key)
     );
-    let app_cfg = db
-        .get_config(&tmp.path().to_string_lossy())
-        .unwrap();
+    let app_cfg = db.get_config(&tmp.path().to_string_lossy()).unwrap();
     assert!(app_cfg.has_curseforge_api_key);
     crate::core::app_config::set_curseforge_api_key(&db, None).unwrap();
-    assert!(!db
-        .get_config(&tmp.path().to_string_lossy())
-        .unwrap()
-        .has_curseforge_api_key);
+    assert!(
+        !db.get_config(&tmp.path().to_string_lossy())
+            .unwrap()
+            .has_curseforge_api_key
+    );
 }
 
 #[test]
@@ -1726,7 +1803,8 @@ fn test_accounts_db_migration_lifecycle_and_safe_summary() {
     let db = Database::open(&tmp.path().join("craftshelf.db")).unwrap();
 
     // Seed legacy offline player name and verify automatic migration
-    db.set_setting("launch_player_name", Some("LegacySteve")).unwrap();
+    db.set_setting("launch_player_name", Some("LegacySteve"))
+        .unwrap();
     db.ensure_default_offline_account().unwrap();
 
     let all0 = db.list_account_records().unwrap();
@@ -1801,7 +1879,10 @@ fn test_accounts_db_migration_lifecycle_and_safe_summary() {
     // Undecryptable refresh token degrades to relogin_required
     let mut broken = ms2.clone();
     broken.ms_refresh_token_enc = Some("dpapi:v1:corrupted".to_string());
-    assert_eq!(compute_token_status(&broken, Utc::now()), "relogin_required");
+    assert_eq!(
+        compute_token_status(&broken, Utc::now()),
+        "relogin_required"
+    );
 
     // Deleting active Microsoft account falls back active_account_id to remaining offline account
     db.delete_account(&ms2.id).unwrap();
@@ -1845,14 +1926,23 @@ fn test_launch_args_microsoft_vs_offline_auth_context() {
         &doc, p, p, "1.21.4", p, p, "cp.jar", &ms_auth, 4096, 512, 1280, 720, "",
     )
     .unwrap();
-    assert!(ms_args.windows(2).any(|w| w == ["--username", "OfficialPlayer"]));
-    assert!(ms_args.windows(2).any(|w| w == ["--uuid", "069a79f444e94726a5befca90e38aaf5"]));
-    assert!(ms_args.windows(2).any(|w| w == ["--accessToken", "eyJ.real.token"]));
+    assert!(ms_args
+        .windows(2)
+        .any(|w| w == ["--username", "OfficialPlayer"]));
+    assert!(ms_args
+        .windows(2)
+        .any(|w| w == ["--uuid", "069a79f444e94726a5befca90e38aaf5"]));
+    assert!(ms_args
+        .windows(2)
+        .any(|w| w == ["--accessToken", "eyJ.real.token"]));
     assert!(ms_args.windows(2).any(|w| w == ["--userType", "msa"]));
-    assert!(ms_args.windows(2).any(|w| w == ["--xuid", "2535400000000001"]));
+    assert!(ms_args
+        .windows(2)
+        .any(|w| w == ["--xuid", "2535400000000001"]));
 
     // Offline auth context
-    let off_auth = LaunchAuthContext::offline("OfflineSteve", "11111111-2222-3333-4444-555555555555");
+    let off_auth =
+        LaunchAuthContext::offline("OfflineSteve", "11111111-2222-3333-4444-555555555555");
     let (_, off_args) = build_jvm_and_game_args_with_auth(
         &doc, p, p, "1.21.4", p, p, "cp.jar", &off_auth, 4096, 512, 1280, 720, "",
     )
@@ -1869,7 +1959,10 @@ fn test_avatar_storage_validation_and_persistence() {
 
     let uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
     storage.store_avatar(uuid, TINY_PNG).unwrap();
-    assert_eq!(storage.read_avatar(uuid).unwrap().as_deref(), Some(TINY_PNG));
+    assert_eq!(
+        storage.read_avatar(uuid).unwrap().as_deref(),
+        Some(TINY_PNG)
+    );
 
     // Path traversal or invalid UUID rejected
     assert!(storage.avatar_path("../evil").is_err());
@@ -2110,7 +2203,10 @@ logoFile = "icon.png"
     );
     let (h, sz) = CasStorage::hash_file(&xp_jar).unwrap();
     let parsed = parse_mod_from_file(&xp_jar, h, sz);
-    assert!(parsed.info.has_icon, "XaeroPlus icon should resolve from assets/xaeroplus/icon.png");
+    assert!(
+        parsed.info.has_icon,
+        "XaeroPlus icon should resolve from assets/xaeroplus/icon.png"
+    );
     assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
 
     // 2. Xaero's World Map pattern: broken logoFile = "xaeroworldmap.png", actual icon at assets/<modId>/icon.png
@@ -2135,7 +2231,10 @@ logoFile = "xaeroworldmap.png"
     );
     let (h, sz) = CasStorage::hash_file(&xwm_jar).unwrap();
     let parsed = parse_mod_from_file(&xwm_jar, h, sz);
-    assert!(parsed.info.has_icon, "Xaero's World Map icon should fall back to assets/xaeroworldmap/icon.png");
+    assert!(
+        parsed.info.has_icon,
+        "Xaero's World Map icon should fall back to assets/xaeroworldmap/icon.png"
+    );
     assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
 
     // 3. Xaero's Minimap pattern: no logoFile field at all, icon at assets/<modId>/icon.png
@@ -2159,7 +2258,10 @@ displayName = "Xaero's Minimap"
     );
     let (h, sz) = CasStorage::hash_file(&xmm_jar).unwrap();
     let parsed = parse_mod_from_file(&xmm_jar, h, sz);
-    assert!(parsed.info.has_icon, "Xaero's Minimap icon should resolve from assets/xaerominimap/icon.png");
+    assert!(
+        parsed.info.has_icon,
+        "Xaero's Minimap icon should resolve from assets/xaerominimap/icon.png"
+    );
     assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
 
     // 4. NeoForge iconFile + case-insensitive / backslash path normalization
@@ -2184,7 +2286,10 @@ iconFile = "META-INF\\CustomLogo.PNG"
     );
     let (h, sz) = CasStorage::hash_file(&icon_field_jar).unwrap();
     let parsed = parse_mod_from_file(&icon_field_jar, h, sz);
-    assert!(parsed.info.has_icon, "NeoForge iconFile with different case/slashes should resolve");
+    assert!(
+        parsed.info.has_icon,
+        "NeoForge iconFile with different case/slashes should resolve"
+    );
     assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
 
     // 5. Fabric icon map falls back to next valid size when highest-res path is missing
@@ -2201,7 +2306,10 @@ iconFile = "META-INF\\CustomLogo.PNG"
     );
     let (h, sz) = CasStorage::hash_file(&fab_jar).unwrap();
     let parsed = parse_mod_from_file(&fab_jar, h, sz);
-    assert!(parsed.info.has_icon, "Fabric icon map should fall back to next available size");
+    assert!(
+        parsed.info.has_icon,
+        "Fabric icon map should fall back to next available size"
+    );
     assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
 
     // 6. Corrupt / non-image file must not be treated as a valid icon
@@ -2224,7 +2332,10 @@ logoFile = "logo.png"
     );
     let (h, sz) = CasStorage::hash_file(&bad_jar).unwrap();
     let parsed = parse_mod_from_file(&bad_jar, h, sz);
-    assert!(!parsed.info.has_icon, "Non-image bytes must not set has_icon");
+    assert!(
+        !parsed.info.has_icon,
+        "Non-image bytes must not set has_icon"
+    );
     assert!(parsed.icon_bytes.is_none());
 
     // 7. Jar-in-Jar primary mod falls back to outer archive assets/<modId>/icon.png
@@ -2250,7 +2361,10 @@ displayName = "Wrapped Mod"
     let (h, sz) = CasStorage::hash_file(&outer_jar).unwrap();
     let parsed = parse_mod_from_file(&outer_jar, h, sz);
     assert_eq!(parsed.info.mod_id, "wrappedmod");
-    assert!(parsed.info.has_icon, "Jar-in-Jar primary mod should fall back to outer archive icon");
+    assert!(
+        parsed.info.has_icon,
+        "Jar-in-Jar primary mod should fall back to outer archive icon"
+    );
     assert_eq!(parsed.icon_bytes.as_deref(), Some(TINY_PNG));
 }
 
@@ -2309,7 +2423,10 @@ displayName = "Xaero's Minimap"
         Some(MOD_PARSER_VERSION)
     );
     let updated = db.get_all_mods().unwrap().into_iter().next().unwrap();
-    assert!(updated.has_icon, "DB row should have has_icon = true after upgrade");
+    assert!(
+        updated.has_icon,
+        "DB row should have has_icon = true after upgrade"
+    );
     assert_eq!(storage.read_icon(&hash).unwrap().as_deref(), Some(TINY_PNG));
 }
 
@@ -2318,7 +2435,10 @@ fn test_detect_image_mime_types() {
     use crate::core::mod_parser::detect_image_mime;
 
     assert_eq!(detect_image_mime(TINY_PNG), Some("image/png"));
-    assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+    assert_eq!(
+        detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+        Some("image/jpeg")
+    );
     assert_eq!(
         detect_image_mime(b"RIFF\x24\x00\x00\x00WEBP"),
         Some("image/webp")
@@ -2403,8 +2523,14 @@ provides = ["fabric", "fabric-api"]
         .filter(|d| d.kind == "provides")
         .map(|d| d.mod_id.as_str())
         .collect();
-    assert!(provides.contains(&"fabric"), "expected provides `fabric`, got: {provides:?}");
-    assert!(provides.contains(&"fabric-api"), "expected provides `fabric-api`, got: {provides:?}");
+    assert!(
+        provides.contains(&"fabric"),
+        "expected provides `fabric`, got: {provides:?}"
+    );
+    assert!(
+        provides.contains(&"fabric-api"),
+        "expected provides `fabric-api`, got: {provides:?}"
+    );
     assert!(
         provides.contains(&"fabric_api_base"),
         "expected provides `fabric_api_base`, got: {provides:?}"
@@ -2519,7 +2645,14 @@ displayName = "Custom Window Title"
         |_| {},
     )
     .unwrap();
-    import_jar_paths(&db, &storage, &[worldedit_jar], Some(&fab_preset.id), |_| {}).unwrap();
+    import_jar_paths(
+        &db,
+        &storage,
+        &[worldedit_jar],
+        Some(&fab_preset.id),
+        |_| {},
+    )
+    .unwrap();
 
     // NeoForge preset: zero loader mismatch, zero missing Fabric deps!
     let neo_mods = db.get_preset_mods(&neo_preset.id).unwrap();
@@ -2574,7 +2707,10 @@ displayName = "Sinytra Connector"
         "connector-2.0.0-beta.7+1.21.1-full.jar",
         &[
             ("META-INF/jarjar/metadata.json", connector_jij.as_bytes()),
-            ("META-INF/jarjar/org.sinytra.connector-mod.jar", &connector_inner),
+            (
+                "META-INF/jarjar/org.sinytra.connector-mod.jar",
+                &connector_inner,
+            ),
         ],
     );
 
@@ -2701,19 +2837,22 @@ displayName = "Cloth Config v15 API"
     let index =
         LocalInstallIndex::try_build(&db, "preset", Some(&preset.id), None, Some("neoforge"))
             .unwrap();
-    for expected in ["fabric", "fabric-api", "fabric-api-base", "tcdcommons", "cloth-config2"] {
+    for expected in [
+        "fabric",
+        "fabric-api",
+        "fabric-api-base",
+        "tcdcommons",
+        "cloth-config2",
+    ] {
         assert!(
             index.has_id(expected),
             "LocalInstallIndex should recognize `{expected}` as satisfied"
         );
     }
 
-    let plan = tauri::async_runtime::block_on(resolve_missing_preset_dependencies(
-        &db,
-        &preset.id,
-        None,
-    ))
-    .unwrap();
+    let plan =
+        tauri::async_runtime::block_on(resolve_missing_preset_dependencies(&db, &preset.id, None))
+            .unwrap();
     assert!(
         plan.items.is_empty(),
         "resolve_missing_preset_dependencies should report 0 pending items, got: {:?}",

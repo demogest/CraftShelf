@@ -3,9 +3,7 @@ use crate::core::modpack::archive::{
     read_entry_text_capped, ZipEntryMeta, MAX_PACK_MANIFEST_BYTES,
 };
 use crate::core::modpack::formats::{collect_bundled_and_override_stats, has_subdir};
-use crate::core::modpack::{
-    clean_loader_version, OverrideLayer, ParsedModpack, RemotePackFile,
-};
+use crate::core::modpack::{clean_loader_version, OverrideLayer, ParsedModpack, RemotePackFile};
 use crate::error::{AppError, AppResult};
 use crate::models::ModpackFormat;
 use serde::{Deserialize, Serialize};
@@ -74,9 +72,8 @@ pub fn parse<R: Read + Seek>(
         MAX_PACK_MANIFEST_BYTES,
         "modrinth.index.json",
     )?;
-    let doc: MrpackIndex = serde_json::from_str(&raw).map_err(|e| {
-        AppError::InvalidInput(format!("modrinth.index.json 格式无效: {e}"))
-    })?;
+    let doc: MrpackIndex = serde_json::from_str(&raw)
+        .map_err(|e| AppError::InvalidInput(format!("modrinth.index.json 格式无效: {e}")))?;
 
     let mc_version = doc
         .dependencies
@@ -118,7 +115,11 @@ pub fn parse<R: Read + Seek>(
                 continue;
             }
         }
-        let norm_path = f.path.replace('\\', "/").trim_start_matches('/').to_string();
+        let norm_path = f
+            .path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
         // Validate path safety upfront
         fs_safety::safe_join(std::path::Path::new("."), &norm_path).map_err(|_| {
             AppError::InvalidInput(format!(

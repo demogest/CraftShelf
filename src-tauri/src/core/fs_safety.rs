@@ -110,9 +110,8 @@ pub fn safe_join(base: &Path, rel: &str) -> AppResult<PathBuf> {
         let mut cursor = joined.as_path();
         loop {
             if cursor.exists() {
-                let canon_cursor = std::fs::canonicalize(cursor).map_err(|e| {
-                    AppError::InvalidInput(format!("无法校验目标路径安全性: {e}"))
-                })?;
+                let canon_cursor = std::fs::canonicalize(cursor)
+                    .map_err(|e| AppError::InvalidInput(format!("无法校验目标路径安全性: {e}")))?;
                 if !canon_cursor.starts_with(&canon_base) {
                     return Err(AppError::InvalidInput(format!(
                         "检测到符号链接越界，已拒绝: {rel}"

@@ -6,9 +6,7 @@ use crate::core::modpack::formats::curseforge::{build_manifest_json, CurseForgeE
 use crate::core::modpack::formats::mcbbs::{build_packmeta_json, McbbsAddonFile};
 use crate::core::modpack::formats::mrpack::{build_index_json, MrpackExportFile};
 use crate::core::modpack::formats::multimc::{build_instance_cfg, build_mmc_pack_json};
-use crate::core::modpack::hash::{
-    compute_sha1_and_sha512, curseforge_murmur2_file,
-};
+use crate::core::modpack::hash::{compute_sha1_and_sha512, curseforge_murmur2_file};
 use crate::core::modpack::remote::{
     build_modrinth_env_map, lookup_curseforge_by_fingerprints, lookup_modrinth_by_sha512,
     parse_valid_modrinth_env_side, ModrinthHashMatch,
@@ -189,7 +187,13 @@ pub fn inspect_version_for_export(
             }
             // For non-isolated shared .minecraft root, only expose well-known game config/resource items
             let (label, default_selected) = describe_override_entry(&fname);
-            if !ver.is_isolated && !default_selected && !matches!(fname.to_ascii_lowercase().as_str(), "saves" | "screenshots" | "schematics") {
+            if !ver.is_isolated
+                && !default_selected
+                && !matches!(
+                    fname.to_ascii_lowercase().as_str(),
+                    "saves" | "screenshots" | "schematics"
+                )
+            {
                 continue;
             }
             let (file_count, total_bytes) = dir_stats(&p);
@@ -208,9 +212,11 @@ pub fn inspect_version_for_export(
     }
 
     override_entries.sort_by(|a, b| {
-        b.default_selected
-            .cmp(&a.default_selected)
-            .then_with(|| a.rel_path.to_ascii_lowercase().cmp(&b.rel_path.to_ascii_lowercase()))
+        b.default_selected.cmp(&a.default_selected).then_with(|| {
+            a.rel_path
+                .to_ascii_lowercase()
+                .cmp(&b.rel_path.to_ascii_lowercase())
+        })
     });
 
     Ok(VersionExportInspect {
@@ -541,9 +547,8 @@ where
     F: Fn(ProgressEvent) + Send + Sync + 'static,
 {
     let start = Instant::now();
-    let format = ModpackFormat::from_export_str(&req.format).ok_or_else(|| {
-        AppError::InvalidInput(format!("不支持的导出格式: {}", req.format))
-    })?;
+    let format = ModpackFormat::from_export_str(&req.format)
+        .ok_or_else(|| AppError::InvalidInput(format!("不支持的导出格式: {}", req.format)))?;
     let output_path = PathBuf::from(req.output_path.trim());
     if req.output_path.trim().is_empty() {
         return Err(AppError::InvalidInput("导出文件路径不能为空".into()));
@@ -580,13 +585,16 @@ where
     let detected_loader = collected.detected_loader;
 
     if format == ModpackFormat::Craftshelf && !override_files.is_empty() {
-        warnings.push("CraftShelf (.mcpreset.zip) 格式仅保存模组清单与 JAR，已自动忽略覆盖配置文件。".into());
+        warnings.push(
+            "CraftShelf (.mcpreset.zip) 格式仅保存模组清单与 JAR，已自动忽略覆盖配置文件。".into(),
+        );
     }
 
     // 2. Optional online metadata lookup when `package_mode == "online_prefer"`
     let mut mrpack_remote_by_idx: HashMap<usize, MrpackExportFile> = HashMap::new();
     let mut cf_remote_by_idx: HashMap<usize, CurseForgeExportFile> = HashMap::new();
-    let mut modrinth_sides_by_idx: HashMap<usize, (Option<String>, Option<String>)> = HashMap::new();
+    let mut modrinth_sides_by_idx: HashMap<usize, (Option<String>, Option<String>)> =
+        HashMap::new();
     let mut mrpack_lookup_ok = false;
     let mut cf_lookup_ok = false;
 
@@ -661,7 +669,8 @@ where
                     100,
                     "正在计算 CurseForge 指纹并反查文件 ID...",
                 ));
-                let paths: Vec<PathBuf> = mods_to_export.iter().map(|m| m.disk_path.clone()).collect();
+                let paths: Vec<PathBuf> =
+                    mods_to_export.iter().map(|m| m.disk_path.clone()).collect();
                 let fps: Vec<Option<u32>> = tauri::async_runtime::spawn_blocking(move || {
                     paths
                         .par_iter()
@@ -721,20 +730,21 @@ where
         } else {
             req.loader.clone()
         };
-        let filtered = tauri::async_runtime::spawn_blocking(move || -> AppResult<ServerSubsetFilterResult> {
-            let _guard = cas_lock_c
-                .read()
-                .map_err(|_| AppError::Other("仓库锁异常".into()))?;
-            Ok(filter_mods_for_server_subset(
-                mods_to_export,
-                mrpack_remote_by_idx,
-                cf_remote_by_idx,
-                &modrinth_sides_by_idx,
-                &target_loader,
-            ))
-        })
-        .await
-        .map_err(|e| AppError::Other(format!("筛选服务端模组异常: {e}")))??;
+        let filtered =
+            tauri::async_runtime::spawn_blocking(move || -> AppResult<ServerSubsetFilterResult> {
+                let _guard = cas_lock_c
+                    .read()
+                    .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+                Ok(filter_mods_for_server_subset(
+                    mods_to_export,
+                    mrpack_remote_by_idx,
+                    cf_remote_by_idx,
+                    &modrinth_sides_by_idx,
+                    &target_loader,
+                ))
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("筛选服务端模组异常: {e}")))??;
 
         mods_to_export = filtered.kept_mods;
         mrpack_remote_by_idx = filtered.mrpack_remote;
@@ -764,8 +774,11 @@ where
     }
 
     if mrpack_lookup_ok {
-        let bundled_fallback = mods_to_export.len().saturating_sub(mrpack_remote_by_idx.len());
-        let unmatched_fallback = bundled_fallback.saturating_sub(dropped_contradictory_remote_count);
+        let bundled_fallback = mods_to_export
+            .len()
+            .saturating_sub(mrpack_remote_by_idx.len());
+        let unmatched_fallback =
+            bundled_fallback.saturating_sub(dropped_contradictory_remote_count);
         if unmatched_fallback > 0 {
             warnings.push(format!(
                 "Modrinth 轻量模式已匹配 {} 个直链模组，其余 {} 个未命中模组已自动内嵌到 overrides/mods/。",
@@ -940,7 +953,11 @@ fn collect_export_sources(
                     });
                 }
             } else if target.is_dir() {
-                for entry in WalkDir::new(&target).follow_links(false).into_iter().flatten() {
+                for entry in WalkDir::new(&target)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                {
                     if !entry.file_type().is_file() {
                         continue;
                     }
@@ -1066,27 +1083,28 @@ where
             ModpackFormat::Craftshelf => {
                 let mut manifest_mods = Vec::with_capacity(mods.len());
                 for m in mods {
-                    let (sha256, mod_id, name, version, loader, size) = if let Some(ref h) = m.sha256 {
-                        (
-                            h.clone(),
-                            m.mod_id.clone(),
-                            m.display_name.clone(),
-                            m.version.clone(),
-                            m.loader.clone(),
-                            m.file_size,
-                        )
-                    } else {
-                        let (h, sz) = CasStorage::hash_file(&m.disk_path)?;
-                        let parsed = parse_mod_from_file(&m.disk_path, h.clone(), sz);
-                        (
-                            h,
-                            parsed.info.mod_id,
-                            parsed.info.name,
-                            parsed.info.version,
-                            parsed.info.loader,
-                            sz,
-                        )
-                    };
+                    let (sha256, mod_id, name, version, loader, size) =
+                        if let Some(ref h) = m.sha256 {
+                            (
+                                h.clone(),
+                                m.mod_id.clone(),
+                                m.display_name.clone(),
+                                m.version.clone(),
+                                m.loader.clone(),
+                                m.file_size,
+                            )
+                        } else {
+                            let (h, sz) = CasStorage::hash_file(&m.disk_path)?;
+                            let parsed = parse_mod_from_file(&m.disk_path, h.clone(), sz);
+                            (
+                                h,
+                                parsed.info.mod_id,
+                                parsed.info.name,
+                                parsed.info.version,
+                                parsed.info.loader,
+                                sz,
+                            )
+                        };
                     manifest_mods.push(ShareManifestMod {
                         hash: sha256,
                         file_name: m.file_name.clone(),
@@ -1188,7 +1206,8 @@ where
             }
 
             ModpackFormat::Mcbbs => {
-                let mut pack_files: Vec<McbbsAddonFile> = Vec::with_capacity(mods.len() + overrides.len());
+                let mut pack_files: Vec<McbbsAddonFile> =
+                    Vec::with_capacity(mods.len() + overrides.len());
 
                 for m in mods {
                     let (sha1, _, _) = compute_sha1_and_sha512(&m.disk_path)?;
@@ -1251,7 +1270,10 @@ where
                 )?;
                 zip.start_file("mmc-pack.json", text_opts)?;
                 zip.write_all(mmc_json.as_bytes())?;
-                emit(&mut done, "已写入 instance.cfg 与 mmc-pack.json".to_string());
+                emit(
+                    &mut done,
+                    "已写入 instance.cfg 与 mmc-pack.json".to_string(),
+                );
 
                 for m in mods {
                     zip.start_file(format!(".minecraft/mods/{}", m.file_name), stored_opts)?;
@@ -1329,7 +1351,12 @@ where
         Ok(())
     })?;
 
-    Ok((total_bytes, bundled_mod_count, remote_mod_count, override_file_count))
+    Ok((
+        total_bytes,
+        bundled_mod_count,
+        remote_mod_count,
+        override_file_count,
+    ))
 }
 
 fn choose_zip_opts(
@@ -1383,8 +1410,14 @@ mod tests {
             1024,
         );
         assert_eq!(client_only.path, "mods/sodium.jar");
-        assert_eq!(client_only.env.get("client").map(String::as_str), Some("required"));
-        assert_eq!(client_only.env.get("server").map(String::as_str), Some("unsupported"));
+        assert_eq!(
+            client_only.env.get("client").map(String::as_str),
+            Some("required")
+        );
+        assert_eq!(
+            client_only.env.get("server").map(String::as_str),
+            Some("unsupported")
+        );
         assert_eq!(client_only.file_size, 4096);
 
         // Server-only mod
@@ -1393,23 +1426,35 @@ mod tests {
             &sample_match("unsupported", "required", 0),
             2048,
         );
-        assert_eq!(server_only.env.get("client").map(String::as_str), Some("unsupported"));
-        assert_eq!(server_only.env.get("server").map(String::as_str), Some("required"));
+        assert_eq!(
+            server_only.env.get("client").map(String::as_str),
+            Some("unsupported")
+        );
+        assert_eq!(
+            server_only.env.get("server").map(String::as_str),
+            Some("required")
+        );
         assert_eq!(server_only.file_size, 2048); // fallback size
 
         // Unknown / missing / unrecognized values safely default to "optional"
-        let unknown = build_mrpack_export_file(
-            "mystery.jar",
-            &sample_match("unknown", "invalid", 512),
-            512,
+        let unknown =
+            build_mrpack_export_file("mystery.jar", &sample_match("unknown", "invalid", 512), 512);
+        assert_eq!(
+            unknown.env.get("client").map(String::as_str),
+            Some("optional")
         );
-        assert_eq!(unknown.env.get("client").map(String::as_str), Some("optional"));
-        assert_eq!(unknown.env.get("server").map(String::as_str), Some("optional"));
+        assert_eq!(
+            unknown.env.get("server").map(String::as_str),
+            Some("optional")
+        );
 
         assert_eq!(normalize_modrinth_env_side(None), "optional");
         assert_eq!(normalize_modrinth_env_side(Some("")), "optional");
         assert_eq!(normalize_modrinth_env_side(Some("REQUIRED")), "required");
-        assert_eq!(normalize_modrinth_env_side(Some("Unsupported")), "unsupported");
+        assert_eq!(
+            normalize_modrinth_env_side(Some("Unsupported")),
+            "unsupported"
+        );
         assert_eq!(normalize_modrinth_env_side(Some("optional")), "optional");
 
         assert_eq!(parse_valid_modrinth_env_side(None), None);
@@ -1425,7 +1470,10 @@ mod tests {
             merge_modrinth_env_side(Some("unsupported"), Some("unknown")),
             "unsupported"
         );
-        assert_eq!(merge_modrinth_env_side(Some("required"), Some("")), "required");
+        assert_eq!(
+            merge_modrinth_env_side(Some("required"), Some("")),
+            "required"
+        );
         assert_eq!(
             merge_modrinth_env_side(Some("optional"), Some("required")),
             "required"
@@ -1589,10 +1637,18 @@ side="BOTH"
             filtered.unknown_side_mods,
             vec!["fabric-no-env.jar", "forge-ambiguous.jar"]
         );
-        let kept_names: Vec<&str> = filtered.kept_mods.iter().map(|m| m.file_name.as_str()).collect();
+        let kept_names: Vec<&str> = filtered
+            .kept_mods
+            .iter()
+            .map(|m| m.file_name.as_str())
+            .collect();
         assert_eq!(
             kept_names,
-            vec!["fabric-universal.jar", "fabric-no-env.jar", "forge-ambiguous.jar"]
+            vec![
+                "fabric-universal.jar",
+                "fabric-no-env.jar",
+                "forge-ambiguous.jar"
+            ]
         );
         // Remote map indices must be remapped after excluding index 0.
         assert_eq!(
@@ -1649,11 +1705,38 @@ side="BOTH"
         ];
 
         let mut modrinth_sides = HashMap::new();
-        modrinth_sides.insert(0, (Some("required".to_string()), Some("unsupported".to_string())));
-        modrinth_sides.insert(1, (Some("optional".to_string()), Some("unsupported".to_string())));
-        modrinth_sides.insert(2, (Some("unsupported".to_string()), Some("required".to_string())));
-        modrinth_sides.insert(3, (Some("unsupported".to_string()), Some("unsupported".to_string())));
-        modrinth_sides.insert(4, (Some("required".to_string()), Some("required".to_string())));
+        modrinth_sides.insert(
+            0,
+            (
+                Some("required".to_string()),
+                Some("unsupported".to_string()),
+            ),
+        );
+        modrinth_sides.insert(
+            1,
+            (
+                Some("optional".to_string()),
+                Some("unsupported".to_string()),
+            ),
+        );
+        modrinth_sides.insert(
+            2,
+            (
+                Some("unsupported".to_string()),
+                Some("required".to_string()),
+            ),
+        );
+        modrinth_sides.insert(
+            3,
+            (
+                Some("unsupported".to_string()),
+                Some("unsupported".to_string()),
+            ),
+        );
+        modrinth_sides.insert(
+            4,
+            (Some("required".to_string()), Some("required".to_string())),
+        );
 
         let mut mrpack_remote = HashMap::new();
         mrpack_remote.insert(
@@ -1696,12 +1779,23 @@ side="BOTH"
             &modrinth_sides,
             "fabric",
         );
-        assert_eq!(filtered.excluded_client_only_mods, vec!["mystery-online-client.jar"]);
+        assert_eq!(
+            filtered.excluded_client_only_mods,
+            vec!["mystery-online-client.jar"]
+        );
         assert_eq!(
             filtered.unknown_side_mods,
-            vec!["universal-conflict.jar", "broken-meta.jar", "client-vs-required.jar"]
+            vec![
+                "universal-conflict.jar",
+                "broken-meta.jar",
+                "client-vs-required.jar"
+            ]
         );
-        let kept_names: Vec<&str> = filtered.kept_mods.iter().map(|m| m.file_name.as_str()).collect();
+        let kept_names: Vec<&str> = filtered
+            .kept_mods
+            .iter()
+            .map(|m| m.file_name.as_str())
+            .collect();
         assert_eq!(
             kept_names,
             vec![
@@ -1782,9 +1876,9 @@ side="BOTH"
             index_paths,
             vec!["mods/server-req.jar", "mods/client-vs-required.jar"]
         );
-        assert!(index_files.iter().all(|e| {
-            e["env"]["server"].as_str() != Some("unsupported")
-        }));
+        assert!(index_files
+            .iter()
+            .all(|e| { e["env"]["server"].as_str() != Some("unsupported") }));
     }
 
     #[test]
@@ -2028,7 +2122,10 @@ displayTest="NONE"
             "fabric",
         );
         assert!(filtered.excluded_client_only_mods.is_empty());
-        assert_eq!(filtered.unknown_side_mods, vec!["unknown-from-modrinth.jar"]);
+        assert_eq!(
+            filtered.unknown_side_mods,
+            vec!["unknown-from-modrinth.jar"]
+        );
     }
 
     #[test]
@@ -2118,7 +2215,10 @@ displayTest="NONE"
         assert_eq!(res.excluded_client_only_mods, vec!["client-only.jar"]);
         assert_eq!(res.unknown_side_mods, vec!["unknown-side.jar"]);
         assert!(res.warnings.iter().any(|w| w.contains("1 个纯客户端模组")));
-        assert!(res.warnings.iter().any(|w| w.contains("1 个模组无法确定适用端")));
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 个模组无法确定适用端")));
 
         let reparsed = crate::core::modpack::detect::detect_and_parse_modpack(&out_file).unwrap();
         let bundled_files: Vec<String> = reparsed

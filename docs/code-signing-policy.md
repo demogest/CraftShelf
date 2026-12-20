@@ -8,47 +8,50 @@
 - **Open-Source License**: [MIT License](../LICENSE) (OSI-approved)
 - **Windows Authenticode Status**: Currently unsigned (SignPath Foundation application declined due to low visibility; optional CI signing steps remain disabled unless `SIGNPATH_ENABLED=true` is configured in the future).
 
-## 2. Team Roles & Governance
+## 2. Release authority and build provenance
 
-CraftShelf enforces clear separation between untrusted contributions and release signing authority:
+Maintainers review changes and tag official releases. The [Windows workflow](../.github/workflows/windows.yml) runs verification on pull requests and skips packaging, signing and publishing. For eligible `v*` tag pushes, qualifying `master` or `main` pushes and manual runs, the build job stages the executable and NSIS installer on GitHub-hosted Windows runners.
 
-- **Authors / Contributors**: Any community member may open issues or submit pull requests to the public GitHub repository. Pull requests never have access to signing credentials, release environments, or code-signing triggers.
-- **Committers & Reviewers**: `demogest` and designated CraftShelf repository maintainers with write permission on `https://github.com/demogest/CraftShelf`. All code changes are reviewed before merging into the default branch (`master` / `main`).
-- **Approvers / Release Managers**: Repository maintainers (`demogest`) exclusively review, tag (`v*`), and trigger official signed releases. Release publishing is additionally protected by the GitHub Actions `release` environment.
+The separate `sign-and-package` job uses the `release` environment for tags and `ci-release` otherwise. If SignPath is enabled, it submits the build artifact by GitHub artifact ID and verifies both returned Authenticode signatures before packaging. Currently it packages the unsigned Windows binaries.
 
-## 3. Build Provenance & Signing Scope
+Published stable and rolling CI updates require an Ed25519-signed `update-manifest.json` covering the installer and portable ZIP hashes. The updater also checks the channel and downloaded file digest. The release includes `SHA256SUMS.txt` for the assets, including the CycloneDX 1.5 SBOM generated from both lockfiles. The SBOM covers build and platform-specific dependencies and reports licenses where available. The manifest signature covers the update payloads only.
 
-All officially signed Windows binaries (`craftshelf.exe` and `CraftShelf_*_x64-setup.exe`) meet the following reproducibility and provenance guarantees:
+## 3. Privacy policy and credential protection
 
-1. **Automated CI-Only Builds**: Signed artifacts are built exclusively from source on GitHub-hosted Windows runners (`windows-latest`) via [`.github/workflows/windows.yml`](../.github/workflows/windows.yml) — never uploaded from developer workstations.
-2. **GitHub Artifact Provenance**: Unsigned binaries are staged directly from the Tauri build output, uploaded as a GitHub Actions workflow artifact, and submitted to SignPath via `signpath/github-action-submit-signing-request@v3` using `github-artifact-id` so SignPath independently verifies the workflow origin.
-3. **End-to-End Integrity**: Signed binaries are packaged into the whitelist-only Portable archive (`CraftShelf-Portable-v*-win-x64.zip`), hashed into `SHA256SUMS.txt`, and embedded into the Ed25519-signed `update-manifest.json` before publishing to GitHub Releases.
+CraftShelf stores libraries, presets, settings and its SQLite database locally. It collects no telemetry, analytics, advertising identifiers or crash reports and operates no first-party backend.
 
-## 4. Privacy Policy
+CraftShelf protects saved CurseForge API keys, Microsoft tokens and Yggdrasil tokens through the [OS credential backend](../src-tauri/src/core/auth_crypto.rs). If the backend is unavailable, saving fails without a plaintext fallback. Moving the data directory alone may leave credentials inaccessible on another account or device.
 
-CraftShelf is a local-first desktop Minecraft mod and instance manager. **This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.**
-
-- **Zero Telemetry & Zero Tracking**: CraftShelf collects **no** telemetry, analytics, crash reports, advertising identifiers, or usage statistics, and operates no first-party backend server.
-- **Local-Only Data Storage**: All user libraries, presets, settings, and SQLite databases remain strictly on the user's local machine. Sensitive credentials (such as a user-supplied CurseForge API key or Microsoft OAuth refresh tokens) are encrypted locally via Windows DPAPI (`CryptProtectData`).
-- **Explicit External Network Connections**: Network requests are sent only to the following third-party or user-configured services when initiated or enabled by the user:
-
-| Service | Purpose | When Contacted |
+| Platform | Backend | Stored locally by CraftShelf |
 |---|---|---|
-| **Modrinth** (`api.modrinth.com`, `cdn.modrinth.com`) | Search/download mods, shaders, resource packs, and check mod updates | Only on user-initiated marketplace search, download, or update check |
-| **CurseForge** (`api.curseforge.com`, `edge.forgecdn.net`, `media.forgecdn.net`) | Search/download CurseForge resources using the user's own API key | Only when the user configures a CurseForge API key and triggers search/download |
-| **Mojang / Loader Metadata & BMCLAPI** (`launchermeta.mojang.com`, `piston-meta.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`, `bmclapi2.bangbang93.com`, Forge/NeoForge/Fabric/Quilt/OptiFine endpoints) | Install Minecraft versions, mod loaders, OptiFine, and game assets | Only on user-initiated version/loader/asset installation |
-| **Adoptium / Tsinghua TUNA Mirror** (`api.adoptium.net`, `mirrors.tuna.tsinghua.edu.cn`) | Download managed Java runtimes | Only on user-initiated Java installation |
-| **Microsoft OAuth / Xbox Live / Minecraft Services** (`login.microsoftonline.com`, `user.auth.xboxlive.com`, `xsts.auth.xboxlive.com`, `api.minecraftservices.com`) | Official Minecraft account authentication (opt-in compile-time feature) | Only when enabled and explicitly initiated by the user |
-| **GitHub Releases & Update Mirrors** (`github.com/demogest/CraftShelf/releases`, built-in public mirrors `gh-proxy.org` / `ghfast.top`, or user-configured custom mirror) | Check for new releases and download Ed25519-signed `update-manifest.json` and SHA-256-verified installers | On manual check, or on startup when the user keeps "Auto-check for updates on startup" enabled (can be disabled in Settings) |
+| Windows | DPAPI (`CryptProtectData`) | User-bound encrypted data |
+| macOS | Keychain via `/usr/bin/security` | Reference to a Keychain item |
+| Linux | Secret Service via `libsecret` / `secret-tool` | Reference to a keyring item. An unlocked service is required. |
 
-## 5. Contact & Security Reporting
+## 4. Network disclosure and mirror controls
 
-To report a security vulnerability, signature anomaly, or policy question, please open a private security advisory or issue at `https://github.com/demogest/CraftShelf/security`.
+Requests depend on the feature used and the settings below. A contacted service or proxy can see the connecting IP address and requested URL, including resource identifiers. Automatic update checks can run at startup. Third-party games, mods and installers may make their own network requests.
 
----
+| Service | Purpose and data | When contacted and how to opt out |
+|---|---|---|
+| Modrinth (`api.modrinth.com`, `cdn.modrinth.com`) | Search terms, project IDs, file hashes and downloads | Marketplace, modpack resolution, export lookups or mod update checks. Use local files and skip online lookups to avoid requests. |
+| CurseForge (`api.curseforge.com`, `edge.forgecdn.net`, `media.forgecdn.net`) | API authentication, resource searches, fingerprints and downloads | Skip CurseForge operations and leave the API key unset to avoid authenticated queries. |
+| Mojang (`launchermeta.mojang.com`, `piston-meta.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`), loader repositories and BMCLAPI (`bmclapi2.bangbang93.com`) | Minecraft metadata, libraries, loaders, assets and installers | Game or loader discovery and installation. Prefer official sources in download settings. Some resources may still require a mirror. |
+| Adoptium (`api.adoptium.net`) and Tsinghua TUNA (`mirrors.tuna.tsinghua.edu.cn`) | Java metadata, checksums and runtime archives | Managed Java installation. Official preference tries Adoptium first, with TUNA fallback. Select an existing local Java installation to avoid these downloads. |
+| Microsoft OAuth, Xbox Live and Minecraft Services (`login.microsoftonline.com`, `user.auth.xboxlive.com`, `xsts.auth.xboxlive.com`, `api.minecraftservices.com`) | Device sign-in, token exchange, refresh and profile requests | Requires a build with Microsoft login enabled. Use an offline profile to avoid online authentication. |
+| User-configured Yggdrasil API servers | The chosen provider receives the login name and password during authentication and tokens for session checks or refresh. | External sign-in and launch with that account. Only use a trusted provider. Choose an offline profile to opt out. |
+| Authlib-Injector (`authlib-injector.yushi.moe`, BMCLAPI mirror at `bmclapi2.bangbang93.com/mirrors/authlib-injector/`) | Artifact metadata and the SHA-256-checked Java agent JAR | External authentication setup or launch when the agent is needed. Either source may be tried on failure. Skip external login to avoid these requests. |
+| GitHub Releases (`github.com/demogest/CraftShelf/releases`), public proxies `gh-proxy.org`, `ghfast.top` and custom mirrors | Update manifests, installer or portable downloads, and mirror tests | In **Settings → Updates**, disable startup checks to prevent automatic checks. Select **GitHub Direct** to bypass public proxies for updates. Auto mode tries them before GitHub. Custom mode can also use them when fallback is enabled. |
+
+**Download preferences** change source order. Choosing official sources does not guarantee that BMCLAPI or TUNA will never be contacted. For strict exclusion, avoid the corresponding online operations or block those hosts in your network policy. Some installations may then fail. Update mirror settings are independent of game and Java download preferences.
+
+## 5. Security reporting
+
+Please [report vulnerabilities privately](https://github.com/demogest/CraftShelf/security/advisories/new). See [SECURITY.md](../SECURITY.md) for response targets, key rotation and audit status.
 
 ## 中文摘要
 
-- **代码签名现状**：因项目知名度较低，SignPath Foundation 暂未批准本项目的免费开源代码签名申请，当前 Windows 发行版暂未附带 Authenticode 数字签名（CI 签名步骤默认关闭）。
-- **构建可信来源**：所有官方 Windows 发行产物均由 GitHub 托管的 `windows-latest` 运行器通过 `.github/workflows/windows.yml` 从公开源码自动编译生成，并附带 `SHA256SUMS.txt` 与 Ed25519 签名的 `update-manifest.json`，由仓库维护者（`demogest`）审核发布。
-- **零遥测隐私承诺**：CraftShelf 不收集任何遥测、统计或隐私数据，无自建后端服务器；仅在用户主动操作或开启对应开关时访问 Modrinth、CurseForge、BMCLAPI/Mojang、Adoptium/TUNA、微软官方登录（可选）及 GitHub Releases / 更新加速镜像。
+- **签名现状** SignPath Foundation 上次申请未获批准，Windows 发行包目前没有 Authenticode 签名。正式版与滚动 CI 版的应用内更新均校验 Ed25519 清单签名、通道和文件 SHA-256。发布页提供校验和与 CycloneDX 依赖清单。
+- **本地凭证** Windows 使用 DPAPI，macOS 使用钥匙串，Linux 使用 Secret Service（`secret-tool`）。系统服务不可用时拒绝明文保存。
+- **联网与退出** 本应用不收集遥测。外置登录会向你选择的 Yggdrasil 服务器提交认证信息，并可能从官方或 BMCLAPI 下载 Authlib-Injector。使用离线账号可避免外置认证。游戏与 Java 的官方源优先设置仍可能回退到 BMCLAPI 或 TUNA，严格排除镜像时可使用本地资源或限制网络访问。
+- **更新镜像** 自动加速及自定义回退可能访问 `gh-proxy.org`、`ghfast.top`。在「设置 → 更新」选择「GitHub 官方直连」可绕过公共更新镜像，也可关闭启动检查。
