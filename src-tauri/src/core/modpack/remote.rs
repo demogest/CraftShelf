@@ -346,17 +346,28 @@ pub fn normalize_modrinth_env_side(raw: Option<&str>) -> String {
 
 /// Merge version-level and project-level Modrinth side values field-by-field,
 /// preserving `None` when neither source provides a valid explicit side.
+/// Explicit opposite declarations (`unsupported` vs `required`/`optional`) never
+/// let the broader project-level field overwrite the version-level value.
 pub fn merge_modrinth_env_side_opt(
     version_side: Option<&str>,
     project_side: Option<&str>,
 ) -> Option<String> {
-    parse_valid_modrinth_env_side(project_side)
-        .or_else(|| parse_valid_modrinth_env_side(version_side))
+    let ver = parse_valid_modrinth_env_side(version_side);
+    let proj = parse_valid_modrinth_env_side(project_side);
+    match (ver, proj) {
+        (None, p) => p,
+        (Some(v), None) => Some(v),
+        (Some(v), Some(p)) if v == p => Some(v),
+        (Some(v), Some(p)) if v == "unsupported" || p == "unsupported" => Some(v),
+        (Some(v), Some(p)) if v == "optional" && p == "required" => Some(p),
+        (Some(v), Some(_)) => Some(v),
+    }
 }
 
 /// Merge version-level and project-level Modrinth side values field-by-field.
-/// Valid project-level values update the corresponding side, while missing/unknown
-/// project-level values never overwrite an existing valid version-level field with `"optional"`.
+/// Valid project-level values fill missing fields or refine compatible `"optional"`
+/// to `"required"`, while never overwriting an existing valid version-level field
+/// with `"optional"` or an explicit opposite declaration.
 pub fn merge_modrinth_env_side(version_side: Option<&str>, project_side: Option<&str>) -> String {
     merge_modrinth_env_side_opt(version_side, project_side)
         .unwrap_or_else(|| "optional".to_string())

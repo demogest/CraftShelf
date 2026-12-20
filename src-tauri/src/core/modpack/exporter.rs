@@ -336,111 +336,55 @@ fn detect_forge_toml_side(text: &str) -> ModSideVerdict {
     let Ok(val) = toml::from_str::<toml::Value>(text) else {
         return ModSideVerdict::Unknown;
     };
-    let Some(mods) = val.get("mods").and_then(|m| m.as_array()) else {
-        return ModSideVerdict::Unknown;
-    };
-    if mods.is_empty() {
-        return ModSideVerdict::Unknown;
+    // Forge 1.21.x supports root-level `clientSideOnly = true`.
+    // Do not infer host mod side solely from dependency `side` or `displayTest`
+    // combinations; without explicit `clientSideOnly = true`, stay conservative.
+    if val.get("clientSideOnly").and_then(|v| v.as_bool()) == Some(true) {
+        return ModSideVerdict::ClientOnly;
     }
-
-    let root_display_test = val
-        .get("displayTest")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_uppercase());
-    let deps_table = val.get("dependencies").and_then(|d| d.as_table());
-
-    let mut saw_client_only = false;
-    let mut saw_server_compat = false;
-
-    for m in mods {
-        let mod_id = m.get("modId").and_then(|v| v.as_str()).map(str::trim);
-        let mod_display_test = m
-            .get("displayTest")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_uppercase())
-            .or_else(|| root_display_test.clone());
-
-        let is_ignore_all = matches!(mod_display_test.as_deref(), Some("IGNORE_ALL_VERSION"));
-
-        let mut has_client_side = false;
-        let mut has_server_or_both_side = false;
-        if let Some(side) = m.get("side").and_then(|v| v.as_str()) {
-            match side.trim().to_ascii_uppercase().as_str() {
-                "CLIENT" => has_client_side = true,
-                "SERVER" | "BOTH" => has_server_or_both_side = true,
-                _ => {}
-            }
-        }
-        if let (Some(id), Some(dt)) = (mod_id, deps_table) {
-            let dep_list = dt
-                .get(id)
-                .or_else(|| {
-                    dt.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(id))
-                        .map(|(_, v)| v)
-                })
-                .and_then(|v| v.as_array());
-            if let Some(dep_list) = dep_list {
-                for dep in dep_list {
-                    let dep_mod_id = dep
-                        .get("modId")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_ascii_lowercase());
-                    let is_platform_dep = matches!(
-                        dep_mod_id.as_deref(),
-                        Some("minecraft" | "forge" | "neoforge")
-                    );
-                    let is_required =
-                        if let Some(dep_type) = dep.get("type").and_then(|v| v.as_str()) {
-                            dep_type.trim().eq_ignore_ascii_case("required")
-                        } else {
-                            dep.get("mandatory").and_then(|v| v.as_bool()).unwrap_or(true)
-                        };
-                    if !is_required && !is_platform_dep {
-                        continue;
-                    }
-                    let dep_side = dep
-                        .get("side")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_ascii_uppercase());
-                    match dep_side.as_deref() {
-                        Some("CLIENT") => has_client_side = true,
-                        Some("SERVER" | "BOTH") => has_server_or_both_side = true,
-                        // Per Forge/NeoForge spec, omitted `side` defaults to BOTH.
-                        None if is_platform_dep && is_required => {
-                            has_server_or_both_side = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        if is_ignore_all && has_client_side && !has_server_or_both_side {
-            saw_client_only = true;
-        } else if has_server_or_both_side
-            || matches!(mod_display_test.as_deref(), Some("MATCH_VERSION"))
-        {
-            saw_server_compat = true;
-        }
-    }
-
-    if saw_server_compat {
-        ModSideVerdict::ServerCompatible
-    } else if saw_client_only {
-        ModSideVerdict::ClientOnly
-    } else {
-        ModSideVerdict::Unknown
-    }
+    ModSideVerdict::Unknown
 }
 
-fn detect_local_jar_side(path: &Path) -> ModSideVerdict {
+fn detect_local_jar_side(path: &Path, target_loader: &str) -> ModSideVerdict {
     let Ok(file) = File::open(path) else {
         return ModSideVerdict::Unknown;
     };
     let Ok(mut archive) = ZipArchive::new(file) else {
         return ModSideVerdict::Unknown;
     };
+
+    let loader_norm = target_loader.trim().to_ascii_lowercase();
+    match loader_norm.as_str() {
+        "fabric" => {
+            return read_zip_text_bounded(&mut archive, "fabric.mod.json")
+                .map(|text| detect_fabric_side(&text))
+                .unwrap_or(ModSideVerdict::Unknown);
+        }
+        "quilt" => {
+            if let Some(text) = read_zip_text_bounded(&mut archive, "quilt.mod.json") {
+                return detect_quilt_side(&text);
+            }
+            if let Some(text) = read_zip_text_bounded(&mut archive, "fabric.mod.json") {
+                return detect_fabric_side(&text);
+            }
+            return ModSideVerdict::Unknown;
+        }
+        "neoforge" => {
+            if let Some(text) = read_zip_text_bounded(&mut archive, "META-INF/neoforge.mods.toml") {
+                return detect_forge_toml_side(&text);
+            }
+            if let Some(text) = read_zip_text_bounded(&mut archive, "META-INF/mods.toml") {
+                return detect_forge_toml_side(&text);
+            }
+            return ModSideVerdict::Unknown;
+        }
+        "forge" | "forge-legacy" => {
+            return read_zip_text_bounded(&mut archive, "META-INF/mods.toml")
+                .map(|text| detect_forge_toml_side(&text))
+                .unwrap_or(ModSideVerdict::Unknown);
+        }
+        _ => {}
+    }
 
     let mut verdicts = Vec::new();
     if let Some(text) = read_zip_text_bounded(&mut archive, "fabric.mod.json") {
@@ -456,12 +400,14 @@ fn detect_local_jar_side(path: &Path) -> ModSideVerdict {
         verdicts.push(detect_forge_toml_side(&text));
     }
 
-    if verdicts.contains(&ModSideVerdict::ServerCompatible) {
-        ModSideVerdict::ServerCompatible
-    } else if verdicts.contains(&ModSideVerdict::ClientOnly) {
-        ModSideVerdict::ClientOnly
-    } else {
-        ModSideVerdict::Unknown
+    let has_server = verdicts.contains(&ModSideVerdict::ServerCompatible);
+    let has_client = verdicts.contains(&ModSideVerdict::ClientOnly);
+    match (has_server, has_client) {
+        // Conflicting loader descriptors in an unspecified target loader pack: retain conservatively.
+        (true, true) => ModSideVerdict::Unknown,
+        (true, false) => ModSideVerdict::ServerCompatible,
+        (false, true) => ModSideVerdict::ClientOnly,
+        (false, false) => ModSideVerdict::Unknown,
     }
 }
 
@@ -472,10 +418,25 @@ fn classify_mod_side_for_server(
     if let Some((cs, ss)) = modrinth_env {
         let client = parse_valid_modrinth_env_side(cs);
         let server = parse_valid_modrinth_env_side(ss);
-        if server.as_deref() == Some("unsupported") && client.as_deref() != Some("unsupported") {
+
+        // Explicit conflicts between local descriptor and Modrinth metadata:
+        // conservatively retain and flag as Unknown so universal mods are never dropped.
+        if local == ModSideVerdict::ServerCompatible && server.as_deref() == Some("unsupported") {
+            return ModSideVerdict::Unknown;
+        }
+        if local == ModSideVerdict::ClientOnly && server.as_deref() == Some("required") {
+            return ModSideVerdict::Unknown;
+        }
+
+        if local == ModSideVerdict::ClientOnly {
             return ModSideVerdict::ClientOnly;
         }
-        if local == ModSideVerdict::ClientOnly {
+        if local == ModSideVerdict::ServerCompatible {
+            return ModSideVerdict::ServerCompatible;
+        }
+
+        // local == Unknown: rely on validated Modrinth server_side metadata.
+        if server.as_deref() == Some("unsupported") && client.as_deref() != Some("unsupported") {
             return ModSideVerdict::ClientOnly;
         }
         if matches!(server.as_deref(), Some("required" | "optional")) {
@@ -498,6 +459,7 @@ fn filter_mods_for_server_subset(
     mut mrpack_remote: HashMap<usize, MrpackExportFile>,
     mut cf_remote: HashMap<usize, CurseForgeExportFile>,
     modrinth_sides_by_idx: &HashMap<usize, (Option<String>, Option<String>)>,
+    target_loader: &str,
 ) -> ServerSubsetFilterResult {
     let mut kept_mods = Vec::with_capacity(mods.len());
     let mut new_mrpack_remote = HashMap::new();
@@ -506,32 +468,36 @@ fn filter_mods_for_server_subset(
     let mut unknown_side_mods = Vec::new();
 
     for (old_idx, m) in mods.into_iter().enumerate() {
-        let local_verdict = detect_local_jar_side(&m.disk_path);
+        let local_verdict = detect_local_jar_side(&m.disk_path, target_loader);
         let mr_env = modrinth_sides_by_idx
             .get(&old_idx)
             .map(|(cs, ss)| (cs.as_deref(), ss.as_deref()));
         let verdict = classify_mod_side_for_server(local_verdict, mr_env);
+        let remote_server_unsupported =
+            parse_valid_modrinth_env_side(mr_env.and_then(|(_, ss)| ss)).as_deref()
+                == Some("unsupported");
 
         match verdict {
             ModSideVerdict::ClientOnly => {
                 excluded_client_only_mods.push(m.file_name);
             }
-            ModSideVerdict::Unknown => {
-                unknown_side_mods.push(m.file_name.clone());
+            ModSideVerdict::Unknown | ModSideVerdict::ServerCompatible => {
+                if verdict == ModSideVerdict::Unknown {
+                    unknown_side_mods.push(m.file_name.clone());
+                }
                 let new_idx = kept_mods.len();
                 kept_mods.push(m);
                 if let Some(v) = mrpack_remote.remove(&old_idx) {
-                    new_mrpack_remote.insert(new_idx, v);
-                }
-                if let Some(v) = cf_remote.remove(&old_idx) {
-                    new_cf_remote.insert(new_idx, v);
-                }
-            }
-            ModSideVerdict::ServerCompatible => {
-                let new_idx = kept_mods.len();
-                kept_mods.push(m);
-                if let Some(v) = mrpack_remote.remove(&old_idx) {
-                    new_mrpack_remote.insert(new_idx, v);
+                    let entry_server_unsupported = v
+                        .env
+                        .get("server")
+                        .map(|s| s.trim().eq_ignore_ascii_case("unsupported"))
+                        .unwrap_or(false);
+                    // For kept mods whose Modrinth remote metadata contradicts server support,
+                    // drop the remote `.mrpack` mapping so the JAR is embedded in overrides/mods/.
+                    if !remote_server_unsupported && !entry_server_unsupported {
+                        new_mrpack_remote.insert(new_idx, v);
+                    }
                 }
                 if let Some(v) = cf_remote.remove(&old_idx) {
                     new_cf_remote.insert(new_idx, v);
@@ -727,6 +693,7 @@ where
             "正在识别并过滤纯客户端模组...",
         ));
         let cas_lock_c = cas_lock.clone();
+        let target_loader = req.loader.clone();
         let filtered = tauri::async_runtime::spawn_blocking(move || -> AppResult<ServerSubsetFilterResult> {
             let _guard = cas_lock_c
                 .read()
@@ -736,6 +703,7 @@ where
                 mrpack_remote_by_idx,
                 cf_remote_by_idx,
                 &modrinth_sides_by_idx,
+                &target_loader,
             ))
         })
         .await
@@ -1418,8 +1386,21 @@ mod tests {
             merge_modrinth_env_side(Some("optional"), Some("required")),
             "required"
         );
+        // Explicit opposite declarations must never let project-level overwrite version-level.
         assert_eq!(
             merge_modrinth_env_side(Some("required"), Some("unsupported")),
+            "required"
+        );
+        assert_eq!(
+            merge_modrinth_env_side(Some("unsupported"), Some("required")),
+            "unsupported"
+        );
+        assert_eq!(
+            merge_modrinth_env_side(Some("optional"), Some("unsupported")),
+            "optional"
+        );
+        assert_eq!(
+            merge_modrinth_env_side(Some("unsupported"), Some("optional")),
             "unsupported"
         );
         assert_eq!(
@@ -1495,20 +1476,15 @@ mod tests {
             r#"
 modLoader="javafml"
 loaderVersion="[47,)"
+clientSideOnly=true
 [[mods]]
 modId="fclient"
-displayTest="IGNORE_ALL_VERSION"
-[[dependencies.fclient]]
-modId="forge"
-mandatory=true
-versionRange="[47,)"
-side="CLIENT"
 "#,
         );
 
-        let forge_both = tmp.path().join("forge-both.jar");
+        let forge_ambiguous = tmp.path().join("forge-ambiguous.jar");
         write_test_jar(
-            &forge_both,
+            &forge_ambiguous,
             "META-INF/mods.toml",
             r#"
 modLoader="javafml"
@@ -1530,7 +1506,7 @@ side="BOTH"
             make_export_source("fabric-no-env.jar", fabric_no_env),
             make_export_source("quilt-client.jar", quilt_client),
             make_export_source("forge-client.jar", forge_client),
-            make_export_source("forge-both.jar", forge_both),
+            make_export_source("forge-ambiguous.jar", forge_ambiguous),
         ];
 
         let mut mrpack_remote = HashMap::new();
@@ -1559,16 +1535,20 @@ side="BOTH"
             ),
         );
 
-        let filtered = filter_mods_for_server_subset(mods, mrpack_remote, HashMap::new(), &HashMap::new());
+        let filtered =
+            filter_mods_for_server_subset(mods, mrpack_remote, HashMap::new(), &HashMap::new(), "");
         assert_eq!(
             filtered.excluded_client_only_mods,
             vec!["fabric-client.jar", "quilt-client.jar", "forge-client.jar"]
         );
-        assert_eq!(filtered.unknown_side_mods, vec!["fabric-no-env.jar"]);
+        assert_eq!(
+            filtered.unknown_side_mods,
+            vec!["fabric-no-env.jar", "forge-ambiguous.jar"]
+        );
         let kept_names: Vec<&str> = filtered.kept_mods.iter().map(|m| m.file_name.as_str()).collect();
         assert_eq!(
             kept_names,
-            vec!["fabric-universal.jar", "fabric-no-env.jar", "forge-both.jar"]
+            vec!["fabric-universal.jar", "fabric-no-env.jar", "forge-ambiguous.jar"]
         );
         // Remote map indices must be remapped after excluding index 0.
         assert_eq!(
@@ -1583,13 +1563,13 @@ side="BOTH"
     }
 
     #[test]
-    fn test_server_subset_modrinth_unsupported_overrides_and_keeps_unknown() {
+    fn test_server_subset_conflicts_keep_unknown_and_embed_contradictory_mrpack() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let universal_jar = tmp.path().join("sodium-like.jar");
+        let universal_jar = tmp.path().join("universal-conflict.jar");
         write_test_jar(
             &universal_jar,
             "fabric.mod.json",
-            r#"{"schemaVersion":1,"id":"sodium_like","environment":"*"}"#,
+            r#"{"schemaVersion":1,"id":"uni_conflict","environment":"*"}"#,
         );
         let no_env_jar = tmp.path().join("mystery-online-client.jar");
         write_test_jar(
@@ -1609,12 +1589,19 @@ side="BOTH"
             "fabric.mod.json",
             r#"{"schemaVersion":1,"id":"broken_meta"}"#,
         );
+        let client_vs_req = tmp.path().join("client-vs-required.jar");
+        write_test_jar(
+            &client_vs_req,
+            "fabric.mod.json",
+            r#"{"schemaVersion":1,"id":"client_vs_req","environment":"client"}"#,
+        );
 
         let mods = vec![
-            make_export_source("sodium-like.jar", universal_jar),
+            make_export_source("universal-conflict.jar", universal_jar),
             make_export_source("mystery-online-client.jar", no_env_jar),
             make_export_source("server-req.jar", server_req_jar),
             make_export_source("broken-meta.jar", double_unsupported),
+            make_export_source("client-vs-required.jar", client_vs_req),
         ];
 
         let mut modrinth_sides = HashMap::new();
@@ -1622,16 +1609,135 @@ side="BOTH"
         modrinth_sides.insert(1, (Some("optional".to_string()), Some("unsupported".to_string())));
         modrinth_sides.insert(2, (Some("unsupported".to_string()), Some("required".to_string())));
         modrinth_sides.insert(3, (Some("unsupported".to_string()), Some("unsupported".to_string())));
+        modrinth_sides.insert(4, (Some("required".to_string()), Some("required".to_string())));
 
-        let filtered =
-            filter_mods_for_server_subset(mods, HashMap::new(), HashMap::new(), &modrinth_sides);
-        assert_eq!(
-            filtered.excluded_client_only_mods,
-            vec!["sodium-like.jar", "mystery-online-client.jar"]
+        let mut mrpack_remote = HashMap::new();
+        mrpack_remote.insert(
+            0,
+            build_mrpack_export_file(
+                "universal-conflict.jar",
+                &sample_match("required", "unsupported", 128),
+                128,
+            ),
         );
-        assert_eq!(filtered.unknown_side_mods, vec!["broken-meta.jar"]);
+        mrpack_remote.insert(
+            2,
+            build_mrpack_export_file(
+                "server-req.jar",
+                &sample_match("unsupported", "required", 128),
+                128,
+            ),
+        );
+        mrpack_remote.insert(
+            3,
+            build_mrpack_export_file(
+                "broken-meta.jar",
+                &sample_match("unsupported", "unsupported", 128),
+                128,
+            ),
+        );
+        mrpack_remote.insert(
+            4,
+            build_mrpack_export_file(
+                "client-vs-required.jar",
+                &sample_match("required", "required", 128),
+                128,
+            ),
+        );
+
+        let filtered = filter_mods_for_server_subset(
+            mods,
+            mrpack_remote,
+            HashMap::new(),
+            &modrinth_sides,
+            "fabric",
+        );
+        assert_eq!(filtered.excluded_client_only_mods, vec!["mystery-online-client.jar"]);
+        assert_eq!(
+            filtered.unknown_side_mods,
+            vec!["universal-conflict.jar", "broken-meta.jar", "client-vs-required.jar"]
+        );
         let kept_names: Vec<&str> = filtered.kept_mods.iter().map(|m| m.file_name.as_str()).collect();
-        assert_eq!(kept_names, vec!["server-req.jar", "broken-meta.jar"]);
+        assert_eq!(
+            kept_names,
+            vec![
+                "universal-conflict.jar",
+                "server-req.jar",
+                "broken-meta.jar",
+                "client-vs-required.jar",
+            ]
+        );
+        // Contradictory remote mappings (env.server == "unsupported") must be dropped so they embed.
+        assert!(!filtered.mrpack_remote.contains_key(&0));
+        assert_eq!(
+            filtered.mrpack_remote.get(&1).map(|f| f.path.as_str()),
+            Some("mods/server-req.jar")
+        );
+        assert!(!filtered.mrpack_remote.contains_key(&2));
+        assert_eq!(
+            filtered.mrpack_remote.get(&3).map(|f| f.path.as_str()),
+            Some("mods/client-vs-required.jar")
+        );
+
+        // Verify the generated .mrpack archive actually embeds the retained contradictory JARs
+        // instead of referencing them with env.server = "unsupported".
+        let out_file = tmp.path().join("conflict-fallback.mrpack");
+        let req = ExportModpackRequest {
+            source_kind: "version".to_string(),
+            preset_id: None,
+            root_path: None,
+            version_id: None,
+            format: "mrpack".to_string(),
+            package_mode: "online_prefer".to_string(),
+            output_path: out_file.to_string_lossy().to_string(),
+            name: "Conflict Fallback".to_string(),
+            pack_version: "1.0.0".to_string(),
+            author: "Tester".to_string(),
+            description: String::new(),
+            mc_version: "1.21.1".to_string(),
+            loader: "fabric".to_string(),
+            loader_version: Some("0.16.5".to_string()),
+            include_disabled: true,
+            include_overrides: vec![],
+            server_subset_only: true,
+        };
+        let (_bytes, bundled_count, remote_count, _overrides) = write_export_archive(
+            &out_file,
+            ModpackFormat::Mrpack,
+            &req,
+            None,
+            &filtered.kept_mods,
+            &[],
+            &filtered.mrpack_remote,
+            &filtered.cf_remote,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(bundled_count, 2);
+        assert_eq!(remote_count, 2);
+
+        let f = File::open(&out_file).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let entry_names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        assert!(entry_names.contains(&"overrides/mods/universal-conflict.jar".to_string()));
+        assert!(entry_names.contains(&"overrides/mods/broken-meta.jar".to_string()));
+        assert!(!entry_names.contains(&"overrides/mods/server-req.jar".to_string()));
+        assert!(!entry_names.contains(&"overrides/mods/client-vs-required.jar".to_string()));
+
+        let index_text = read_zip_text_bounded(&mut archive, "modrinth.index.json").unwrap();
+        let index_val: serde_json::Value = serde_json::from_str(&index_text).unwrap();
+        let index_paths: Vec<&str> = index_val["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert_eq!(
+            index_paths,
+            vec!["mods/server-req.jar", "mods/client-vs-required.jar"]
+        );
     }
 
     #[test]
@@ -1646,6 +1752,14 @@ side="BOTH"
             Some("required")
         );
         assert_eq!(
+            merge_modrinth_env_side_opt(Some("required"), Some("unsupported")).as_deref(),
+            Some("required")
+        );
+        assert_eq!(
+            merge_modrinth_env_side_opt(Some("unsupported"), Some("required")).as_deref(),
+            Some("unsupported")
+        );
+        assert_eq!(
             classify_mod_side_for_server(ModSideVerdict::Unknown, Some((None, None))),
             ModSideVerdict::Unknown
         );
@@ -1656,11 +1770,72 @@ side="BOTH"
             ),
             ModSideVerdict::ServerCompatible
         );
+        assert_eq!(
+            classify_mod_side_for_server(
+                ModSideVerdict::ServerCompatible,
+                Some((Some("required"), Some("unsupported"))),
+            ),
+            ModSideVerdict::Unknown
+        );
+        assert_eq!(
+            classify_mod_side_for_server(
+                ModSideVerdict::ClientOnly,
+                Some((Some("required"), Some("required"))),
+            ),
+            ModSideVerdict::Unknown
+        );
 
         let tmp = tempfile::TempDir::new().unwrap();
 
-        // Universal Forge/NeoForge mod with omitted `side` on required `minecraft` (defaults to BOTH)
-        // and an optional client-only dep (`jei`). Must be kept as ServerCompatible.
+        // Forge 1.21.x root-level `clientSideOnly = true` -> ClientOnly.
+        let forge_client_side_only = tmp.path().join("forge-client-side-only.jar");
+        write_test_jar(
+            &forge_client_side_only,
+            "META-INF/mods.toml",
+            r#"
+clientSideOnly = true
+[[mods]]
+modId="fclient_121"
+"#,
+        );
+        assert_eq!(
+            detect_local_jar_side(&forge_client_side_only, "forge"),
+            ModSideVerdict::ClientOnly
+        );
+
+        // NeoForge root-level `clientSideOnly = true` -> ClientOnly.
+        let neoforge_client_side_only = tmp.path().join("neoforge-client-side-only.jar");
+        write_test_jar(
+            &neoforge_client_side_only,
+            "META-INF/neoforge.mods.toml",
+            r#"
+clientSideOnly = true
+[[mods]]
+modId="nf_client"
+"#,
+        );
+        assert_eq!(
+            detect_local_jar_side(&neoforge_client_side_only, "neoforge"),
+            ModSideVerdict::ClientOnly
+        );
+
+        // Forge root-level `clientSideOnly = false` without explicit server guarantee -> Unknown.
+        let forge_client_side_false = tmp.path().join("forge-client-side-false.jar");
+        write_test_jar(
+            &forge_client_side_false,
+            "META-INF/mods.toml",
+            r#"
+clientSideOnly = false
+[[mods]]
+modId="f_not_client_only"
+"#,
+        );
+        assert_eq!(
+            detect_local_jar_side(&forge_client_side_false, "forge"),
+            ModSideVerdict::Unknown
+        );
+
+        // Dependency side / displayTest alone must NOT infer ServerCompatible or ClientOnly.
         let forge_implicit_both = tmp.path().join("forge-implicit-both.jar");
         write_test_jar(
             &forge_implicit_both,
@@ -1680,14 +1855,13 @@ side="CLIENT"
 "#,
         );
         assert_eq!(
-            detect_local_jar_side(&forge_implicit_both),
-            ModSideVerdict::ServerCompatible
+            detect_local_jar_side(&forge_implicit_both, "neoforge"),
+            ModSideVerdict::Unknown
         );
 
-        // Client-only Forge mod with an optional BOTH compat dependency must still be ClientOnly.
-        let forge_client_opt_both = tmp.path().join("forge-client-opt-both.jar");
+        let forge_client_dep_only = tmp.path().join("forge-client-dep-only.jar");
         write_test_jar(
-            &forge_client_opt_both,
+            &forge_client_dep_only,
             "META-INF/mods.toml",
             r#"
 [[mods]]
@@ -1704,11 +1878,12 @@ side="BOTH"
 "#,
         );
         assert_eq!(
-            detect_local_jar_side(&forge_client_opt_both),
-            ModSideVerdict::ClientOnly
+            detect_local_jar_side(&forge_client_dep_only, "forge"),
+            ModSideVerdict::Unknown
         );
 
-        // Multi-loader JAR: Fabric says "client", Forge mods.toml only has displayTest="NONE" (no side).
+        // Multi-loader JAR: Fabric says "client", Forge mods.toml has no clientSideOnly.
+        // Target loader MUST select the matching descriptor instead of excluding Forge/NeoForge JARs.
         let multi_loader_client = tmp.path().join("multi-loader-client.jar");
         {
             let f = File::create(&multi_loader_client).unwrap();
@@ -1729,8 +1904,50 @@ displayTest="NONE"
             z.finish().unwrap();
         }
         assert_eq!(
-            detect_local_jar_side(&multi_loader_client),
+            detect_local_jar_side(&multi_loader_client, "forge"),
+            ModSideVerdict::Unknown
+        );
+        assert_eq!(
+            detect_local_jar_side(&multi_loader_client, "neoforge"),
+            ModSideVerdict::Unknown
+        );
+        assert_eq!(
+            detect_local_jar_side(&multi_loader_client, "fabric"),
             ModSideVerdict::ClientOnly
+        );
+        assert_eq!(
+            detect_local_jar_side(&multi_loader_client, ""),
+            ModSideVerdict::ClientOnly
+        );
+
+        // Multi-loader JAR with explicit conflict across loaders (Fabric client, Forge clientSideOnly omitted vs
+        // Quilt server "*" -> unspecified target loader stays Unknown).
+        let multi_loader_conflict = tmp.path().join("multi-loader-conflict.jar");
+        {
+            let f = File::create(&multi_loader_conflict).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("fabric.mod.json", opts).unwrap();
+            z.write_all(br#"{"schemaVersion":1,"id":"ml_conflict","environment":"client"}"#)
+                .unwrap();
+            z.start_file("quilt.mod.json", opts).unwrap();
+            z.write_all(
+                br#"{"schema_version":1,"quilt_loader":{"id":"ml_conflict"},"minecraft":{"environment":"*"}}"#,
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(
+            detect_local_jar_side(&multi_loader_conflict, "fabric"),
+            ModSideVerdict::ClientOnly
+        );
+        assert_eq!(
+            detect_local_jar_side(&multi_loader_conflict, "quilt"),
+            ModSideVerdict::ServerCompatible
+        );
+        assert_eq!(
+            detect_local_jar_side(&multi_loader_conflict, ""),
+            ModSideVerdict::Unknown
         );
 
         // Modrinth match with missing project side metadata must retain unknown-side mod and flag it.
@@ -1747,6 +1964,7 @@ displayTest="NONE"
             HashMap::new(),
             HashMap::new(),
             &mr_sides,
+            "fabric",
         );
         assert!(filtered.excluded_client_only_mods.is_empty());
         assert_eq!(filtered.unknown_side_mods, vec!["unknown-from-modrinth.jar"]);
