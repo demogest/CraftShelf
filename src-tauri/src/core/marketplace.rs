@@ -613,6 +613,21 @@ async fn search_modrinth(
     Ok((items, total))
 }
 
+const CF_SEARCH_LIMIT: usize = 10_000;
+// At most ten sequential 40-result requests per source for a merged page.
+const COMBINED_SEARCH_LIMIT: usize = 400;
+
+fn search_window(page: usize, page_size: usize, limit: usize) -> AppResult<(usize, usize)> {
+    let size = page_size.clamp(1, 40);
+    let offset = page.saturating_sub(1).saturating_mul(size);
+    if offset >= limit {
+        return Err(AppError::InvalidInput(format!(
+            "搜索仅支持前 {limit} 条结果，请缩小搜索范围"
+        )));
+    }
+    Ok((offset, size.min(limit - offset)))
+}
+
 async fn search_curseforge(
     client: &Client,
     api_key: &str,
@@ -626,8 +641,7 @@ async fn search_curseforge(
         "follows" => "2",
         _ => "1",
     };
-    let page_size = req.page_size.clamp(1, 40);
-    let index = req.page.saturating_sub(1).saturating_mul(page_size);
+    let (index, page_size) = search_window(req.page, req.page_size, CF_SEARCH_LIMIT)?;
 
     let mut params: Vec<(&str, String)> = vec![
         ("gameId", "432".to_string()),
@@ -696,11 +710,10 @@ async fn search_source(
     req: &MarketSearchRequest,
     query: &str,
     key: Option<&str>,
-    combined: bool,
+    combined_end: Option<usize>,
 ) -> AppResult<(Vec<MarketProject>, usize)> {
-    let end = req.page.max(1).saturating_mul(req.page_size.clamp(1, 40));
     let mut page = req.clone();
-    if combined {
+    if let Some(end) = combined_end {
         page.page = 1;
         page.page_size = end.min(40);
     }
@@ -712,7 +725,10 @@ async fn search_source(
         };
         let empty = batch.is_empty();
         items.extend(batch);
-        if !combined || empty || page.page.saturating_mul(page.page_size) >= total.min(end) {
+        if empty
+            || combined_end
+                .is_none_or(|end| page.page.saturating_mul(page.page_size) >= total.min(end))
+        {
             return Ok((items, total));
         }
         page.page += 1;
@@ -782,10 +798,15 @@ pub async fn search_market(
     }
 
     let combined = req.source == "all" && curseforge_enabled;
-    let size = req.page_size.clamp(1, 40);
+    let (offset, size) = if combined {
+        search_window(req.page, req.page_size, COMBINED_SEARCH_LIMIT)?
+    } else {
+        (0, req.page_size.clamp(1, 40))
+    };
+    let combined_end = combined.then_some(offset + size);
     let modrinth_fut = async {
         if want_modrinth {
-            Some(search_source(&client, req, effective_query, None, combined).await)
+            Some(search_source(&client, req, effective_query, None, combined_end).await)
         } else {
             None
         }
@@ -793,7 +814,7 @@ pub async fn search_market(
     let cf_fut = async {
         if want_cf {
             if let Some(key) = cf_key {
-                Some(search_source(&client, req, effective_query, Some(key), combined).await)
+                Some(search_source(&client, req, effective_query, Some(key), combined_end).await)
             } else {
                 None
             }
@@ -828,11 +849,14 @@ pub async fn search_market(
         }
     }
 
-    let offset = if combined {
-        req.page.saturating_sub(1).saturating_mul(size)
-    } else {
-        0
-    };
+    if combined && total_hits > COMBINED_SEARCH_LIMIT {
+        warnings.push(format!(
+            "聚合搜索仅显示前 {COMBINED_SEARCH_LIMIT} 条结果，请缩小搜索范围或选择单个平台。"
+        ));
+        total_hits = COMBINED_SEARCH_LIMIT;
+    } else if req.source == "curseforge" {
+        total_hits = total_hits.min(CF_SEARCH_LIMIT);
+    }
     let items = merge_page(mr_items, cf_items, &req.sort_by, offset, size);
 
     Ok(MarketSearchResult {
@@ -3217,5 +3241,26 @@ mod reliability_tests {
         assert!(page("relevance", 9).is_empty());
         assert_eq!(page("downloads", 0), [9, 8, 7]);
         assert_eq!(page("downloads", 3), [6, 4, 3]);
+    }
+
+    #[test]
+    fn combined_search_rejects_extreme_pages_and_trims_tail() {
+        assert!(search_window(usize::MAX, 40, COMBINED_SEARCH_LIMIT).is_err());
+        assert!(search_window(11, 40, COMBINED_SEARCH_LIMIT).is_err());
+        assert_eq!(
+            search_window(23, 18, COMBINED_SEARCH_LIMIT).unwrap(),
+            (396, 4)
+        );
+        assert_eq!(
+            search_window(0, 99, COMBINED_SEARCH_LIMIT).unwrap(),
+            (0, 40)
+        );
+    }
+
+    #[test]
+    fn curseforge_search_never_exceeds_ten_thousand() {
+        assert_eq!(search_window(250, 40, CF_SEARCH_LIMIT).unwrap(), (9960, 40));
+        assert_eq!(search_window(556, 18, CF_SEARCH_LIMIT).unwrap(), (9990, 10));
+        assert!(search_window(251, 40, CF_SEARCH_LIMIT).is_err());
     }
 }

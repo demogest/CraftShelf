@@ -40,7 +40,7 @@ impl CasStorage {
         let guard = self.begin_write()?;
         if self.pending_installs.load(Ordering::Acquire) > 0 {
             return Err(AppError::Other(
-                "正在安装整合包，请在完成后再删除、清理或迁移".into(),
+                "正在安装整合包或 Java，请在完成后再删除、清理或迁移".into(),
             ));
         }
         Ok(guard)
@@ -778,23 +778,70 @@ pub fn migrate_data_directory_with_db(
     let _ = fs::remove_dir_all(&stage);
     let copied = result?;
 
-    // Persist pointer in default AppData
-    fs::create_dir_all(default_app_data)?;
-    let target_str = target_dir.to_string_lossy().to_string();
-    fs::write(default_app_data.join("data_dir.txt"), &target_str)?;
+    let exe_dir = current_exe_dir()
+        .ok_or_else(|| AppError::Other("无法确定数据指针所在的程序目录".into()))?;
+    persist_migration_pointers(default_app_data, &exe_dir, target_dir, is_portable)?;
+    Ok(copied)
+}
 
-    // Persist or clear pointer next to executable
-    if let Some(exe_dir) = current_exe_dir() {
-        let exe_ptr = exe_dir.join("craftshelf_data_dir.txt");
-        if is_portable {
-            let _ = fs::write(&exe_ptr, "PORTABLE");
-        } else {
-            // Remove stale portable pointer so non-portable migration takes effect cleanly
-            let _ = fs::remove_file(&exe_ptr);
+fn persist_migration_pointers(
+    default_app_data: &Path,
+    exe_dir: &Path,
+    target_dir: &Path,
+    is_portable: bool,
+) -> AppResult<()> {
+    fn replace_pointer(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let result = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
         }
+        result
     }
 
-    Ok(copied)
+    fs::create_dir_all(default_app_data)?;
+    let app_ptr = default_app_data.join("data_dir.txt");
+    let exe_ptr = exe_dir.join("craftshelf_data_dir.txt");
+    let previous = match fs::read(&app_ptr) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(AppError::Other(format!(
+                "读取数据目录指针 {} 失败: {e}",
+                app_ptr.display()
+            )))
+        }
+    };
+    replace_pointer(&app_ptr, target_dir.to_string_lossy().as_bytes()).map_err(|e| {
+        AppError::Other(format!("写入数据目录指针 {} 失败: {e}", app_ptr.display()))
+    })?;
+
+    // The executable pointer wins on restart. If it cannot be changed, restore
+    // the lower-priority pointer too, since the caller will unfreeze the old DB.
+    let result = if is_portable {
+        replace_pointer(&exe_ptr, b"PORTABLE")
+    } else {
+        match fs::remove_file(&exe_ptr) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    };
+    if let Err(e) = result {
+        let action = if is_portable { "写入" } else { "移除" };
+        let mut message = format!(
+            "迁移失败，无法{action}数据目录指针 {}: {e}",
+            exe_ptr.display()
+        );
+        let restore = match previous {
+            Some(bytes) => replace_pointer(&app_ptr, &bytes),
+            None => fs::remove_file(&app_ptr),
+        };
+        if let Err(err) = restore {
+            message.push_str(&format!("；还原 {} 失败: {err}", app_ptr.display()));
+        }
+        return Err(AppError::Other(message));
+    }
+    Ok(())
 }
 
 /// Migrate `vault/` and `craftshelf.db` from `current_dir` into `target_dir` and persist pointer files.
@@ -871,5 +918,30 @@ mod reliability_tests {
         drop(guard);
         assert!(other.begin_write().is_err());
         assert!(other.store_blob_from_bytes(b"late").is_err());
+    }
+
+    #[test]
+    fn migration_pointer_failures_preserve_previous_app_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("data_dir.txt");
+        let exe = tmp.path().join("craftshelf_data_dir.txt");
+        fs::create_dir(&exe).unwrap();
+        let target = tmp.path().join("new");
+        for portable in [false, true] {
+            fs::write(&app, "old").unwrap();
+            let error =
+                persist_migration_pointers(tmp.path(), tmp.path(), &target, portable).unwrap_err();
+            assert!(error.to_string().contains("craftshelf_data_dir.txt"));
+            assert_eq!(fs::read_to_string(&app).unwrap(), "old");
+        }
+        fs::remove_dir(&exe).unwrap();
+        for portable in [false, true, false] {
+            persist_migration_pointers(tmp.path(), tmp.path(), &target, portable).unwrap();
+            assert_eq!(exe.exists(), portable);
+            if portable {
+                assert_eq!(fs::read_to_string(&exe).unwrap(), "PORTABLE");
+            }
+            assert_eq!(fs::read_to_string(&app).unwrap(), target.to_string_lossy());
+        }
     }
 }
