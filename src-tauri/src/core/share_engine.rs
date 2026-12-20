@@ -203,12 +203,12 @@ where
             let mut src = File::open(blob)?;
             std::io::copy(&mut src, &mut zip)?;
 
-            on_progress(ProgressEvent {
-                task: "export-preset".to_string(),
-                current: idx + 1,
+            on_progress(ProgressEvent::new(
+                "export-preset",
+                idx + 1,
                 total,
-                label: item.mod_info.name.clone(),
-            });
+                item.mod_info.name.clone(),
+            ));
         }
 
         let finished_file = zip.finish()?;
@@ -388,12 +388,12 @@ where
 
             db.add_mod_to_preset(&preset.id, &final_hash, &safe_file_name, item.enabled)?;
 
-            on_progress(ProgressEvent {
-                task: "import-preset".to_string(),
-                current: idx + 1,
+            on_progress(ProgressEvent::new(
+                "import-preset",
+                idx + 1,
                 total,
-                label: item.name.clone(),
-            });
+                item.name.clone(),
+            ));
         }
 
         Ok((imported_new, reused_existing))

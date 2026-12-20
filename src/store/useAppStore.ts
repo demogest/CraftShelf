@@ -36,6 +36,7 @@ import type {
   PresetDetail,
   PresetSummary,
   ProgressEvent,
+  ProgressLogEntry,
   ProtocolHandlerStatus,
   ResolvedExternalLink,
   RunningGameInfo,
@@ -77,6 +78,9 @@ interface AppStore {
   modListViewMode: ModListViewMode;
   settingsTab: SettingsTab | null;
   progress: ProgressEvent | null;
+  progressStartedAt: number | null;
+  progressLastUpdatedAt: number | null;
+  progressLogs: ProgressLogEntry[];
   toasts: ToastItem[];
   pendingImportPreview: ImportPreview | null;
   pendingModpackPreview: ModpackPreview | null;
@@ -340,6 +344,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   modListViewMode: readInitialModListViewMode(),
   settingsTab: null,
   progress: null,
+  progressStartedAt: null,
+  progressLastUpdatedAt: null,
+  progressLogs: [],
   toasts: [],
   pendingImportPreview: null,
   pendingModpackPreview: null,
@@ -395,7 +402,50 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
-  setProgress: (progress) => set({ progress }),
+  setProgress: (progress) =>
+    set((s) => {
+      if (!progress) {
+        return {
+          progress: null,
+          progressStartedAt: null,
+          progressLastUpdatedAt: null,
+          progressLogs: [],
+        };
+      }
+      const now = Date.now();
+      const sameTask = s.progress?.task === progress.task;
+      const progressStartedAt = sameTask && s.progressStartedAt !== null ? s.progressStartedAt : now;
+      const prevLogs = sameTask ? s.progressLogs : [];
+
+      const rawDetail = progress.detail?.trim() ?? "";
+      const rawLabel = progress.label?.trim() ?? "";
+      const isHeartbeatLabel = rawLabel.includes("后台处理中 · 已运行");
+      const candidateMsg = rawDetail || (!isHeartbeatLabel ? rawLabel : "");
+
+      let progressLogs = prevLogs;
+      if (candidateMsg) {
+        const last = prevLogs[prevLogs.length - 1];
+        if (!last || last.message !== candidateMsg) {
+          const d = new Date(now);
+          const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+          const nextEntry: ProgressLogEntry = {
+            id: (last?.id ?? 0) + 1,
+            time,
+            message: candidateMsg,
+            stage: progress.stage,
+          };
+          progressLogs =
+            prevLogs.length >= 120 ? [...prevLogs.slice(-119), nextEntry] : [...prevLogs, nextEntry];
+        }
+      }
+
+      return {
+        progress,
+        progressStartedAt,
+        progressLastUpdatedAt: now,
+        progressLogs,
+      };
+    }),
   setActiveView: (activeView) => set({ activeView, selectedMod: null }),
   setSelectedMod: (selectedMod, enabled = null) =>
     set({ selectedMod, selectedPresetModEnabled: enabled }),
@@ -1324,7 +1374,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   installModpack: async (req) => {
     try {
       const res = await api.installModpack(req);
-      set({ progress: null });
+      get().setProgress(null);
       await get().refreshAll(res.preset?.id ?? null);
       if (res.rootPath) {
         await get().refreshInstalledVersions(res.rootPath);
@@ -1346,7 +1396,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return res;
     } catch (e) {
-      set({ progress: null });
+      get().setProgress(null);
       const msg = String(e);
       if (msg.includes("已取消")) {
         get().pushToast("info", msg);

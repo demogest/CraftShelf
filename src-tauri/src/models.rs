@@ -326,6 +326,38 @@ pub struct ProgressEvent {
     pub current: usize,
     pub total: usize,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ProgressEvent {
+    pub fn new(
+        task: impl Into<String>,
+        current: usize,
+        total: usize,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            task: task.into(),
+            current,
+            total,
+            label: label.into(),
+            stage: None,
+            detail: None,
+        }
+    }
+
+    pub fn with_stage(mut self, stage: impl Into<String>) -> Self {
+        self.stage = Some(stage.into());
+        self
+    }
+
+    pub fn with_detail(mut self, detail: Option<String>) -> Self {
+        self.detail = detail;
+        self
+    }
 }
 
 // ============================================================

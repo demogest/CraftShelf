@@ -75,9 +75,16 @@ pub async fn install_game_version(
         .db
         .get_setting("download_mirror")?
         .unwrap_or_else(|| "bmclapi".to_string());
-    version_installer::install_new_version(&state.db, state.storage.data_dir(), &req, &mirror, |evt| {
-        let _ = app.emit("task-progress", evt);
-    })
+    let app_for_evt = app.clone();
+    version_installer::install_new_version(
+        &state.db,
+        state.storage.data_dir(),
+        &req,
+        &mirror,
+        move |evt| {
+            let _ = app_for_evt.emit("task-progress", evt);
+        },
+    )
     .await
 }
 

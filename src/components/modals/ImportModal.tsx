@@ -1,6 +1,10 @@
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Download,
   ExternalLink,
   FolderOpen,
@@ -15,10 +19,11 @@ import {
   Play,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/tauri";
 import { resolveInstallableJavaMajor } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
@@ -45,10 +50,33 @@ const LOADER_OPTIONS = [
   { value: "quilt", label: "Quilt" },
 ];
 
+const DEPLOY_STAGES = [
+  { id: "env", label: "环境与加载器" },
+  { id: "bundled", label: "内置文件" },
+  { id: "remote", label: "联网补齐" },
+  { id: "preset", label: "关联预设" },
+] as const;
+
+const PRESET_ONLY_STAGES = [
+  { id: "bundled", label: "内置模组" },
+  { id: "remote", label: "联网补齐" },
+  { id: "preset", label: "创建预设" },
+] as const;
+
+function formatElapsedClock(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 export function ImportModal({ preview, onClose }: ImportModalProps) {
   const config = useAppStore((s) => s.config);
   const gameRoots = useAppStore((s) => s.gameRoots);
   const progress = useAppStore((s) => s.progress);
+  const progressStartedAt = useAppStore((s) => s.progressStartedAt);
+  const progressLastUpdatedAt = useAppStore((s) => s.progressLastUpdatedAt);
+  const progressLogs = useAppStore((s) => s.progressLogs);
   const accounts = useAppStore((s) => s.accounts);
   const launchProfile = useAppStore((s) => s.launchProfile);
   const addGameRoot = useAppStore((s) => s.addGameRoot);
@@ -86,11 +114,30 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
   const [importing, setImporting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [installStartedAt, setInstallStartedAt] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [showLogs, setShowLogs] = useState(false);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
   const [result, setResult] = useState<InstallModpackResult | null>(null);
   const [manualCompletedCount, setManualCompletedCount] = useState(0);
   const [completingManual, setCompletingManual] = useState(false);
 
   useEscapeKey(onClose, importing);
+
+  useEffect(() => {
+    if (!importing) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [importing]);
+
+  useEffect(() => {
+    if (showLogs && logEndRef.current) {
+      logEndRef.current.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [showLogs, progressLogs.length]);
 
   useEffect(() => {
     if (!selectedRootPath && activeRoot?.path) {
@@ -196,6 +243,8 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
     setImporting(true);
     setCancelling(false);
+    setShowLogs(false);
+    setInstallStartedAt(Date.now());
     try {
       const res = await installModpack({
         filePath: preview.filePath,
@@ -260,6 +309,34 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const progressPct =
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.current / progress.total) * 100))
+      : 0;
+
+  const stages = mode === "deploy_version" ? DEPLOY_STAGES : PRESET_ONLY_STAGES;
+  const activeStageIndex = useMemo(() => {
+    const stageId = progress?.stage;
+    if (stageId) {
+      const idx = stages.findIndex((s) => s.id === stageId);
+      if (idx >= 0) return idx;
+    }
+    if (mode === "deploy_version") {
+      if (progressPct >= 95) return 3;
+      if (progressPct >= 60) return 2;
+      if (progressPct >= 36) return 1;
+      return 0;
+    }
+    if (progressPct >= 95) return 2;
+    if (progressPct >= 56) return 1;
+    return 0;
+  }, [mode, progress?.stage, progressPct, stages]);
+
+  const effectiveStartMs = progressStartedAt ?? installStartedAt;
+  const elapsedSecs =
+    importing && effectiveStartMs !== null
+      ? Math.max(0, Math.floor((nowTick - effectiveStartMs) / 1000))
+      : 0;
+  const silentSecs =
+    importing && progressLastUpdatedAt !== null
+      ? Math.max(0, Math.floor((nowTick - progressLastUpdatedAt) / 1000))
       : 0;
 
   return (
@@ -493,8 +570,66 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         ) : importing ? (
           /* Stage 2: Installing Progress View */
           <>
-            <div className="modal-body py-8 space-y-5">
-              <div className="flex flex-col items-center text-center gap-2.5">
+            <div className="modal-body py-6 space-y-5">
+              {/* Stage Stepper */}
+              <ol
+                aria-label="部署阶段"
+                className="flex items-center justify-between gap-1.5 px-1"
+              >
+                {stages.map((st, idx) => {
+                  const isDone = idx < activeStageIndex || progressPct >= 100;
+                  const isCurrent = idx === activeStageIndex && progressPct < 100;
+                  return (
+                    <li
+                      key={st.id}
+                      className="flex-1 flex items-center gap-1.5 min-w-0"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-5 h-5 rounded-full grid place-items-center text-[10px] font-semibold shrink-0 transition-colors ${
+                            isDone
+                              ? "bg-emerald-500 text-white"
+                              : isCurrent
+                                ? "bg-emerald-500/15 text-[var(--accent-text)] ring-2 ring-emerald-500/40"
+                                : "bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]"
+                          }`}
+                        >
+                          {isDone ? (
+                            <Check className="w-3 h-3" />
+                          ) : isCurrent ? (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          ) : (
+                            idx + 1
+                          )}
+                        </span>
+                        <span
+                          className={`text-[11px] truncate ${
+                            isCurrent
+                              ? "font-semibold text-[var(--text-primary)]"
+                              : isDone
+                                ? "text-[var(--text-secondary)]"
+                                : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {st.label}
+                        </span>
+                      </div>
+                      {idx < stages.length - 1 && (
+                        <div
+                          className={`h-px flex-1 min-w-2 transition-colors ${
+                            idx < activeStageIndex
+                              ? "bg-emerald-500/60"
+                              : "bg-[var(--border-subtle)]"
+                          }`}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+
+              {/* Active Step Summary */}
+              <div className="flex flex-col items-center text-center gap-2">
                 <div className="w-12 h-12 rounded-2xl bg-emerald-500/12 text-emerald-500 flex items-center justify-center">
                   <Loader2 className="w-6 h-6 animate-spin" />
                 </div>
@@ -503,25 +638,112 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                     ? `正在部署整合包「${versionName || preview.name}」...`
                     : `正在导入预设「${versionName || preview.name}」...`}
                 </div>
-                <p className="text-xs text-[var(--text-secondary)] max-w-md truncate">
+                <p className="text-xs text-[var(--text-secondary)] max-w-md leading-relaxed line-clamp-2 break-words">
                   {progress?.label || "正在准备安装环境，优先使用整合包内置 JAR..."}
                 </p>
+                {progress?.detail && progress.detail !== progress.label && (
+                  <p className="text-[11px] font-mono text-[var(--text-muted)] max-w-md truncate">
+                    {progress.detail}
+                  </p>
+                )}
               </div>
 
-              <div className="space-y-1.5">
-                <div className="h-2 rounded-full bg-[var(--bg-elevated)] overflow-hidden border border-[var(--border-subtle)]">
+              {/* Progress Bar + Live Activity Metadata */}
+              <div className="space-y-2">
+                <div
+                  className="h-2 rounded-full bg-[var(--bg-elevated)] overflow-hidden border border-[var(--border-subtle)]"
+                  role="progressbar"
+                  aria-label={progress?.label || "部署进度"}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={progressPct}
+                >
                   <div
-                    className="h-full bg-emerald-500 transition-all duration-300"
+                    className="relative h-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-300 ease-out overflow-hidden"
                     style={{ width: `${Math.max(progressPct, 4)}%` }}
-                  />
+                  >
+                    {progressPct < 100 && (
+                      <div className="absolute inset-0 w-1/2 bg-gradient-to-r from-transparent via-white/30 to-transparent motion-safe:animate-[progressShimmer_1.6s_ease-in-out_infinite]" />
+                    )}
+                  </div>
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
-                  <span>优先使用内置 JAR，仅联网补齐缺失文件</span>
-                  <span>{progressPct}%</span>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                          silentSecs >= 10 ? "bg-amber-500" : "bg-emerald-500"
+                        }`}
+                      />
+                      <span className="text-[var(--text-secondary)]">
+                        {cancelling
+                          ? "正在中止..."
+                          : silentSecs >= 10
+                            ? `后台耗时处理中（已等待 ${silentSecs}s）`
+                            : "运行中"}
+                      </span>
+                    </span>
+                    <span className="opacity-40">·</span>
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      <Clock className="w-3 h-3" />
+                      已用时 {formatElapsedClock(elapsedSecs)}
+                    </span>
+                  </div>
+                  <span className="font-mono font-semibold text-[var(--accent-text)] shrink-0">
+                    {progressPct}%
+                  </span>
                 </div>
+              </div>
+
+              {/* Collapsible Live Log Panel */}
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowLogs((v) => !v)}
+                  aria-expanded={showLogs}
+                  className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Terminal className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    查看实时日志
+                    {progressLogs.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] text-[10px] font-mono text-[var(--text-muted)] tabular-nums">
+                        {progressLogs.length}
+                      </span>
+                    )}
+                  </span>
+                  {showLogs ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  )}
+                </button>
+                {showLogs && (
+                  <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-base)]/80 px-3 py-2 max-h-40 overflow-y-auto font-mono text-[11px] leading-relaxed space-y-0.5">
+                    {progressLogs.length === 0 ? (
+                      <div className="text-[var(--text-muted)]">等待后台输出进度信息...</div>
+                    ) : (
+                      progressLogs.map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="flex items-start gap-2 text-[var(--text-secondary)]"
+                        >
+                          <span className="text-[var(--text-muted)] shrink-0 select-none tabular-nums">
+                            {entry.time}
+                          </span>
+                          <span className="break-all">{entry.message}</span>
+                        </div>
+                      ))
+                    )}
+                    <div ref={logEndRef} />
+                  </div>
+                )}
               </div>
             </div>
             <div className="modal-footer">
+              <span className="mr-auto text-[11px] text-[var(--text-muted)]">
+                优先使用内置 JAR，仅联网补齐缺失文件
+              </span>
               <button
                 type="button"
                 disabled={cancelling}
@@ -529,7 +751,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                 className="btn btn-secondary"
               >
                 {cancelling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
-                {cancelling ? "正在取消..." : "取消安装"}
+                {cancelling ? "正在中止安装..." : "取消安装"}
               </button>
             </div>
           </>

@@ -19,7 +19,7 @@ use crate::core::modpack::{
     RemotePackFile,
 };
 use crate::core::storage::CasStorage;
-use crate::core::version_installer::{fetch_remote_addons, install_new_version};
+use crate::core::version_installer::{fetch_remote_addons, install_new_version_cancellable};
 use crate::core::version_scanner::validate_version_id;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -35,7 +35,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zip::ZipArchive;
 
@@ -227,6 +227,17 @@ where
 {
     let start = Instant::now();
     let on_progress = Arc::new(on_progress);
+    let deploy_mode = !req.mode.eq_ignore_ascii_case("preset_only");
+    let init_stage = if deploy_mode { "env" } else { "bundled" };
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            1,
+            100,
+            "正在读取并解析整合包清单...",
+        )
+        .with_stage(init_stage),
+    );
     let pack_path = PathBuf::from(req.file_path.trim());
     let parsed = {
         let p = pack_path.clone();
@@ -238,8 +249,6 @@ where
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(AppError::Other("用户已取消整合包安装".into()));
     }
-
-    let deploy_mode = !req.mode.eq_ignore_ascii_case("preset_only");
 
     // ------------------------------------------------------------------
     // Branch 1: preset_only (no MC version installation)
@@ -316,12 +325,15 @@ where
     // Auto-resolve loader_version when loader_kind is chosen without an explicit version
     if let Some(ref lk) = loader_kind {
         if loader_version.is_none() {
-            on_progress(ProgressEvent {
-                task: "install-modpack".to_string(),
-                current: 1,
-                total: 100,
-                label: format!("正在查询 Minecraft {mc_version} 兼容的 {lk} 推荐版本..."),
-            });
+            on_progress(
+                ProgressEvent::new(
+                    "install-modpack",
+                    2,
+                    100,
+                    format!("正在查询 Minecraft {mc_version} 兼容的 {lk} 推荐版本..."),
+                )
+                .with_stage("env"),
+            );
             let bundle = fetch_remote_addons(&mirror, &mc_version).await?;
             let list = match lk.as_str() {
                 "fabric" => &bundle.fabric,
@@ -349,12 +361,15 @@ where
     }
 
     // Step 1: Install isolated MC version + Loader (+ optional OptiFine)
-    on_progress(ProgressEvent {
-        task: "install-modpack".to_string(),
-        current: 5,
-        total: 100,
-        label: format!("正在安装 Minecraft {mc_version} 与加载器环境..."),
-    });
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            4,
+            100,
+            format!("正在安装 Minecraft {mc_version} 与加载器环境..."),
+        )
+        .with_stage("env"),
+    );
 
     let install_ver_req = InstallVersionRequest {
         root_path: root_str.clone(),
@@ -373,15 +388,21 @@ where
     };
 
     let prog_for_ver = on_progress.clone();
-    let ver_res = install_new_version(&db, storage.data_dir(), &install_ver_req, &mirror, move |evt| {
-        let pct = 5 + ((evt.current.saturating_mul(25)) / evt.total.max(1));
-        prog_for_ver(ProgressEvent {
-            task: "install-modpack".to_string(),
-            current: pct.min(30),
-            total: 100,
-            label: evt.label,
-        });
-    })
+    let ver_res = install_new_version_cancellable(
+        &db,
+        storage.data_dir(),
+        &install_ver_req,
+        &mirror,
+        Some(cancel_flag.clone()),
+        move |evt| {
+            let pct = 4 + ((evt.current.saturating_mul(31)) / evt.total.max(1));
+            prog_for_ver(
+                ProgressEvent::new("install-modpack", pct.min(35), 100, evt.label)
+                    .with_stage("env")
+                    .with_detail(evt.detail),
+            );
+        },
+    )
     .await?;
 
     notes.extend(ver_res.notes);
@@ -396,12 +417,15 @@ where
     }
 
     // Step 2: Bundled JARs & overrides FIRST ("优先使用整合包内置jar")
-    on_progress(ProgressEvent {
-        task: "install-modpack".to_string(),
-        current: 32,
-        total: 100,
-        label: "正在优先解压整合包内置 JAR 与覆盖配置...".to_string(),
-    });
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            36,
+            100,
+            "正在优先解压整合包内置 JAR 与覆盖配置...",
+        )
+        .with_stage("bundled"),
+    );
 
     let mut bundled_outcome = {
         let db_c = db.clone();
@@ -427,14 +451,13 @@ where
                 Some(&mods_dir_c),
                 Some(&vname_c),
                 &cancel_c,
-                move |cur, tot, label| {
-                    let pct = 32 + ((cur.saturating_mul(28)) / tot.max(1));
-                    prog_c(ProgressEvent {
-                        task: "install-modpack".to_string(),
-                        current: pct.min(60),
-                        total: 100,
-                        label,
-                    });
+                move |cur, tot, label, detail| {
+                    let pct = 36 + ((cur.saturating_mul(24)) / tot.max(1));
+                    prog_c(
+                        ProgressEvent::new("install-modpack", pct.min(60), 100, label)
+                            .with_stage("bundled")
+                            .with_detail(detail),
+                    );
                 },
             )
         })
@@ -470,6 +493,15 @@ where
                     .iter()
                     .any(|p| p.is_mod_jar && (p.sha512.is_some() || p.sha1.is_some() || p.fingerprint.is_some()));
                 if need_sha_lookup {
+                    on_progress(
+                        ProgressEvent::new(
+                            "install-modpack",
+                            61,
+                            100,
+                            "正在比对本地模组库以跳过已缓存文件...",
+                        )
+                        .with_stage("remote"),
+                    );
                     tauri::async_runtime::spawn_blocking(move || {
                         let _guard = cas_lock_c.read().ok();
                         build_cas_secondary_hash_index(&db_c, &storage_c)
@@ -524,6 +556,15 @@ where
             fs::create_dir_all(&dl_stage_dir)?;
 
             let total_dl = to_download.len();
+            on_progress(
+                ProgressEvent::new(
+                    "install-modpack",
+                    62,
+                    100,
+                    format!("准备联网补齐 {total_dl} 个缺失文件（并发下载中）..."),
+                )
+                .with_stage("remote"),
+            );
             let completed = Arc::new(AtomicUsize::new(0));
             let dl_results: Vec<(PendingRemoteDownload, AppResult<(PathBuf, crate::core::modpack::hash::FileHashes)>)> =
                 stream::iter(to_download.into_iter().enumerate())
@@ -552,13 +593,20 @@ where
                             .await
                             .map(|h| (tmp_dest, h));
                             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                            let pct = 62 + ((done.saturating_mul(30)) / total_dl.max(1));
-                            prog(ProgressEvent {
-                                task: "install-modpack".to_string(),
-                                current: pct.min(92),
-                                total: 100,
-                                label: format!("正在下载缺失模组 [{done}/{total_dl}] {}", item.display_name),
-                            });
+                            let pct = 62 + ((done.saturating_mul(28)) / total_dl.max(1));
+                            prog(
+                                ProgressEvent::new(
+                                    "install-modpack",
+                                    pct.min(90),
+                                    100,
+                                    format!("正在下载缺失模组 [{done}/{total_dl}] {}", item.display_name),
+                                )
+                                .with_stage("remote")
+                                .with_detail(Some(format!(
+                                    "[{done}/{total_dl}] {}",
+                                    item.file_name
+                                ))),
+                            );
                             (item, res)
                         }
                     })
@@ -572,6 +620,17 @@ where
             let cas_lock_c = cas_lock.clone();
             let ver_dir_c = ver_dir.clone();
             let mods_dir_c = mods_dir.clone();
+            let prog_commit = on_progress.clone();
+            let commit_total = dl_results.len().max(1);
+            prog_commit(
+                ProgressEvent::new(
+                    "install-modpack",
+                    90,
+                    100,
+                    format!("正在校验并入库已下载的 {commit_total} 个文件..."),
+                )
+                .with_stage("remote"),
+            );
             let commit_res = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, usize, Vec<(String, String, bool)>, Vec<ManualModItem>, Vec<String>)> {
                 let _guard = cas_lock_c
                     .read()
@@ -581,8 +640,22 @@ where
                 let mut new_preset_mods = Vec::new();
                 let mut new_manuals = Vec::new();
                 let mut new_failed = Vec::new();
+                let mut last_emit = Instant::now();
 
-                for (item, res) in dl_results {
+                for (idx, (item, res)) in dl_results.into_iter().enumerate() {
+                    if last_emit.elapsed() >= Duration::from_millis(180) || idx + 1 == commit_total {
+                        let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
+                        prog_commit(
+                            ProgressEvent::new(
+                                "install-modpack",
+                                pct,
+                                100,
+                                format!("正在校验并入库已下载文件 [{}/{commit_total}]", idx + 1),
+                            )
+                            .with_stage("remote"),
+                        );
+                        last_emit = Instant::now();
+                    }
                     match res {
                         Ok((tmp_file, hashes)) => {
                             if item.is_mod_jar {
@@ -675,12 +748,15 @@ where
     }
 
     // Step 4: Create linked CraftShelf preset (if requested)
-    on_progress(ProgressEvent {
-        task: "install-modpack".to_string(),
-        current: 95,
-        total: 100,
-        label: "正在建立关联模组预设并检查运行环境...".to_string(),
-    });
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            95,
+            100,
+            "正在建立关联模组预设并检查运行环境...",
+        )
+        .with_stage("preset"),
+    );
 
     let created_preset = if req.create_preset {
         let desired_preset_name = req
@@ -735,12 +811,15 @@ where
         ))
     };
 
-    on_progress(ProgressEvent {
-        task: "install-modpack".to_string(),
-        current: 100,
-        total: 100,
-        label: format!("整合包「{version_name}」部署完成"),
-    });
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            100,
+            100,
+            format!("整合包「{version_name}」部署完成"),
+        )
+        .with_stage("preset"),
+    );
 
     Ok(InstallModpackResult {
         mode: "deploy_version".to_string(),
@@ -776,12 +855,15 @@ async fn install_modpack_preset_only<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static,
 {
-    on_progress(ProgressEvent {
-        task: "install-modpack".to_string(),
-        current: 10,
-        total: 100,
-        label: "正在优先导入整合包内置 JAR 到模组库...".to_string(),
-    });
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            10,
+            100,
+            "正在优先导入整合包内置 JAR 到模组库...",
+        )
+        .with_stage("bundled"),
+    );
 
     let mut bundled_outcome = {
         let db_c = db.clone();
@@ -804,14 +886,13 @@ where
                 None,
                 None,
                 &cancel_c,
-                move |cur, tot, label| {
+                move |cur, tot, label, detail| {
                     let pct = 10 + ((cur.saturating_mul(45)) / tot.max(1));
-                    prog_c(ProgressEvent {
-                        task: "install-modpack".to_string(),
-                        current: pct.min(55),
-                        total: 100,
-                        label,
-                    });
+                    prog_c(
+                        ProgressEvent::new("install-modpack", pct.min(55), 100, label)
+                            .with_stage("bundled")
+                            .with_detail(detail),
+                    );
                 },
             )
         })
@@ -841,6 +922,15 @@ where
         let pending_mods: Vec<_> = pending_all.into_iter().filter(|p| p.is_mod_jar).collect();
         let mut to_download = Vec::new();
         if !pending_mods.is_empty() {
+            on_progress(
+                ProgressEvent::new(
+                    "install-modpack",
+                    56,
+                    100,
+                    "正在比对本地模组库以跳过已缓存文件...",
+                )
+                .with_stage("remote"),
+            );
             let cas_index = {
                 let db_c = db.clone();
                 let storage_c = storage.clone();
@@ -888,6 +978,15 @@ where
                 .join(format!("modpack-preset-dl-{}", Uuid::new_v4()));
             fs::create_dir_all(&dl_stage_dir)?;
             let total_dl = to_download.len();
+            on_progress(
+                ProgressEvent::new(
+                    "install-modpack",
+                    58,
+                    100,
+                    format!("准备联网下载 {total_dl} 个远程模组（并发下载中）..."),
+                )
+                .with_stage("remote"),
+            );
             let completed = Arc::new(AtomicUsize::new(0));
             let dl_results: Vec<_> = stream::iter(to_download.into_iter().enumerate())
                 .map(|(idx, item)| {
@@ -915,13 +1014,20 @@ where
                         .await
                         .map(|_| tmp_dest);
                         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                        let pct = 58 + ((done.saturating_mul(34)) / total_dl.max(1));
-                        prog(ProgressEvent {
-                            task: "install-modpack".to_string(),
-                            current: pct.min(92),
-                            total: 100,
-                            label: format!("正在下载远程模组 [{done}/{total_dl}] {}", item.display_name),
-                        });
+                        let pct = 58 + ((done.saturating_mul(32)) / total_dl.max(1));
+                        prog(
+                            ProgressEvent::new(
+                                "install-modpack",
+                                pct.min(90),
+                                100,
+                                format!("正在下载远程模组 [{done}/{total_dl}] {}", item.display_name),
+                            )
+                            .with_stage("remote")
+                            .with_detail(Some(format!(
+                                "[{done}/{total_dl}] {}",
+                                item.file_name
+                            ))),
+                        );
                         (item, res)
                     }
                 })
@@ -932,6 +1038,17 @@ where
             let db_c = db.clone();
             let storage_c = storage.clone();
             let cas_lock_c = cas_lock.clone();
+            let prog_commit = on_progress.clone();
+            let commit_total = dl_results.len().max(1);
+            prog_commit(
+                ProgressEvent::new(
+                    "install-modpack",
+                    90,
+                    100,
+                    format!("正在校验并入库已下载的 {commit_total} 个模组..."),
+                )
+                .with_stage("remote"),
+            );
             let commit_res = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, Vec<(String, String, bool)>, Vec<ManualModItem>, Vec<String>)> {
                 let _guard = cas_lock_c
                     .read()
@@ -940,7 +1057,21 @@ where
                 let mut p_mods = Vec::new();
                 let mut manuals = Vec::new();
                 let mut failed = Vec::new();
-                for (item, res) in dl_results {
+                let mut last_emit = Instant::now();
+                for (idx, (item, res)) in dl_results.into_iter().enumerate() {
+                    if last_emit.elapsed() >= Duration::from_millis(180) || idx + 1 == commit_total {
+                        let pct = 90 + (((idx + 1).saturating_mul(4)) / commit_total).min(4);
+                        prog_commit(
+                            ProgressEvent::new(
+                                "install-modpack",
+                                pct,
+                                100,
+                                format!("正在校验并入库已下载模组 [{}/{commit_total}]", idx + 1),
+                            )
+                            .with_stage("remote"),
+                        );
+                        last_emit = Instant::now();
+                    }
                     match res {
                         Ok(tmp_file) => {
                             let safe_name = match fs_safety::sanitize_single_filename(&item.file_name) {
@@ -1025,6 +1156,16 @@ where
         .or(parsed.loader)
         .unwrap_or_else(|| "mixed".to_string());
 
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            96,
+            100,
+            "正在创建关联模组预设...",
+        )
+        .with_stage("preset"),
+    );
+
     let preset = db.create_preset(&CreatePresetInput {
         name: preset_name,
         description: parsed.description,
@@ -1037,12 +1178,15 @@ where
     }
     let summary = db.get_preset_summary(&preset.id)?;
 
-    on_progress(ProgressEvent {
-        task: "install-modpack".to_string(),
-        current: 100,
-        total: 100,
-        label: format!("预设「{}」导入完成", summary.name),
-    });
+    on_progress(
+        ProgressEvent::new(
+            "install-modpack",
+            100,
+            100,
+            format!("预设「{}」导入完成", summary.name),
+        )
+        .with_stage("preset"),
+    );
 
     Ok(InstallModpackResult {
         mode: "preset_only".to_string(),
@@ -1078,7 +1222,7 @@ fn extract_bundled_and_overrides<F>(
     on_step: F,
 ) -> AppResult<BundledExtractOutcome>
 where
-    F: Fn(usize, usize, String),
+    F: Fn(usize, usize, String, Option<String>),
 {
     let file = File::open(pack_path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -1160,7 +1304,12 @@ where
             on_step(
                 idx + 1,
                 total,
-                format!("正在处理内置模组 {}", item.display_name.as_deref().unwrap_or(&safe_name)),
+                format!(
+                    "正在处理内置模组 [{}/{total}] {}",
+                    idx + 1,
+                    item.display_name.as_deref().unwrap_or(&safe_name)
+                ),
+                Some(safe_name),
             );
         }
         return Ok(outcome);
@@ -1220,6 +1369,7 @@ where
 
     let total = planned_ops.len().max(1);
     let need_secondary_hashes = !parsed.remote_files.is_empty();
+    let mut last_step_emit = Instant::now() - Duration::from_secs(1);
 
     for (idx, (zip_idx, target_rel, is_top_mod_jar)) in planned_ops.into_iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -1275,8 +1425,14 @@ where
                 .preset_mods
                 .push((actual_hash, safe_name.clone(), enabled));
 
-            if idx % 4 == 0 || idx + 1 == total {
-                on_step(idx + 1, total, format!("正在导入内置模组 {safe_name}"));
+            if idx == 0 || last_step_emit.elapsed() >= Duration::from_millis(120) || idx + 1 == total {
+                on_step(
+                    idx + 1,
+                    total,
+                    format!("正在导入内置模组 [{}/{total}] {safe_name}", idx + 1),
+                    Some(safe_name),
+                );
+                last_step_emit = Instant::now();
             }
         } else if let Some(vdir) = ver_dir {
             extract_entry_to_file_capped(
@@ -1292,8 +1448,14 @@ where
                 .installed_rel_paths
                 .insert(target_rel.to_ascii_lowercase());
             outcome.overrides_extracted += 1;
-            if idx % 20 == 0 || idx + 1 == total {
-                on_step(idx + 1, total, format!("正在解压覆盖文件 {target_rel}"));
+            if idx == 0 || last_step_emit.elapsed() >= Duration::from_millis(120) || idx + 1 == total {
+                on_step(
+                    idx + 1,
+                    total,
+                    format!("正在解压覆盖文件 [{}/{total}] {target_rel}", idx + 1),
+                    Some(target_rel),
+                );
+                last_step_emit = Instant::now();
             }
         }
     }
@@ -1379,12 +1541,15 @@ where
     if !cf_pairs.is_empty() {
         let api_key = get_curseforge_api_key(db)?;
         if let Some(key) = api_key {
-            on_progress(ProgressEvent {
-                task: "install-modpack".to_string(),
-                current: 61,
-                total: 100,
-                label: format!("正在通过 CurseForge 接口解析 {} 个模组元数据...", cf_pairs.len()),
-            });
+            on_progress(
+                ProgressEvent::new(
+                    "install-modpack",
+                    61,
+                    100,
+                    format!("正在通过 CurseForge 接口解析 {} 个模组元数据...", cf_pairs.len()),
+                )
+                .with_stage("remote"),
+            );
             let id_list: Vec<(u64, u64)> = cf_pairs.iter().map(|(p, f, _)| (*p, *f)).collect();
             match resolve_curseforge_files(&key, &id_list).await {
                 Ok(resolved_map) => {

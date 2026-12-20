@@ -34,6 +34,8 @@ const VARIANTS: Record<
 
 export function ProgressToast() {
   const progress = useAppStore((s) => s.progress);
+  const progressStartedAt = useAppStore((s) => s.progressStartedAt);
+  const pendingModpackPreview = useAppStore((s) => s.pendingModpackPreview);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const hasRunningGames = useAppStore((s) => s.runningGames.length > 0);
@@ -42,6 +44,18 @@ export function ProgressToast() {
 
   // Keep removed toasts mounted briefly so they can animate out.
   const [rendered, setRendered] = useState<RenderedToast[]>(toasts);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  const hideProgressForModal =
+    progress?.task === "install-modpack" && pendingModpackPreview !== null;
+  const visibleProgress = hideProgressForModal ? null : progress;
+
+  useEffect(() => {
+    if (!visibleProgress) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [visibleProgress?.task]);
 
   useEffect(() => {
     setRendered((prev) => {
@@ -72,39 +86,64 @@ export function ProgressToast() {
       ? "bottom-[244px]"
       : "bottom-14";
 
-  const hasTotal = Boolean(progress && progress.total > 0);
+  const hasTotal = Boolean(visibleProgress && visibleProgress.total > 0);
   const isPercentScaledTask =
-    progress?.task === "market-download" || progress?.task === "install-java";
+    visibleProgress?.task === "market-download" ||
+    visibleProgress?.task === "install-java" ||
+    visibleProgress?.task === "install-version" ||
+    visibleProgress?.task === "install-modpack" ||
+    visibleProgress?.task === "export-modpack" ||
+    (visibleProgress?.task === "launch-game" && visibleProgress.total === 100);
   const pct =
-    progress && progress.total > 0
-      ? Math.min(100, Math.round((progress.current / progress.total) * 100))
+    visibleProgress && visibleProgress.total > 0
+      ? Math.min(100, Math.round((visibleProgress.current / visibleProgress.total) * 100))
       : 0;
+  const elapsedSecs =
+    visibleProgress && progressStartedAt !== null
+      ? Math.max(0, Math.floor((nowTick - progressStartedAt) / 1000))
+      : 0;
+  const elapsedText =
+    elapsedSecs >= 60
+      ? `${Math.floor(elapsedSecs / 60)}m ${String(elapsedSecs % 60).padStart(2, "0")}s`
+      : `${elapsedSecs}s`;
 
-  if (!progress && rendered.length === 0) return null;
+  if (!visibleProgress && rendered.length === 0) return null;
 
   return (
     <div
       className={`fixed ${bottomOffsetClass} right-4 z-50 flex flex-col items-end gap-2 pointer-events-none w-[340px] max-w-[calc(100vw-2rem)] transition-[bottom] duration-200`}
     >
-      {progress && (
+      {visibleProgress && (
         <div
-          className="pointer-events-auto w-full rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] px-3.5 py-3 space-y-2.5 animate-toast-in"
+          className="pointer-events-auto w-full rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] px-3.5 py-3 space-y-2 animate-toast-in"
         >
           <div className="flex items-center gap-2.5 text-xs">
             <span className="w-7 h-7 rounded-lg bg-emerald-500/15 text-emerald-500 grid place-items-center shrink-0">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             </span>
-            <span className="flex-1 min-w-0 font-medium text-[var(--text-primary)] truncate">
-              {progress.label || "正在处理..."}
-            </span>
+            <div className="flex-1 min-w-0">
+              <div className="font-medium text-[var(--text-primary)] truncate">
+                {visibleProgress.label || "正在处理..."}
+              </div>
+              {visibleProgress.detail && visibleProgress.detail !== visibleProgress.label && (
+                <div className="text-[10px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+                  {visibleProgress.detail}
+                </div>
+              )}
+            </div>
             {hasTotal && (
-              <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0 tabular-nums">
+              <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0 tabular-nums text-right">
                 <span className="text-[var(--accent-text)] font-semibold">{pct}%</span>
                 {!isPercentScaledTask && (
                   <>
                     <span className="mx-1 opacity-50">·</span>
-                    {progress.current}/{progress.total}
+                    {visibleProgress.current}/{visibleProgress.total}
                   </>
+                )}
+                {elapsedSecs >= 3 && (
+                  <div className="text-[10px] text-[var(--text-muted)] opacity-80">
+                    {elapsedText}
+                  </div>
                 )}
               </span>
             )}
@@ -112,16 +151,20 @@ export function ProgressToast() {
           <div
             className="h-1.5 rounded-full bg-[var(--bg-elevated)] overflow-hidden"
             role="progressbar"
-            aria-label={progress.label || "正在处理"}
+            aria-label={visibleProgress.label || "正在处理"}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={hasTotal ? pct : undefined}
           >
             {hasTotal ? (
               <div
-                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-200 ease-out"
+                className="relative h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-200 ease-out overflow-hidden"
                 style={{ width: `${pct}%` }}
-              />
+              >
+                {pct > 0 && pct < 100 && (
+                  <div className="absolute inset-0 w-1/2 bg-gradient-to-r from-transparent via-white/30 to-transparent motion-safe:animate-[progressShimmer_1.6s_ease-in-out_infinite]" />
+                )}
+              </div>
             ) : (
               <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-emerald-500/0 via-emerald-500 to-emerald-500/0 motion-safe:animate-[progressIndeterminate_1.2s_ease-in-out_infinite]" />
             )}
