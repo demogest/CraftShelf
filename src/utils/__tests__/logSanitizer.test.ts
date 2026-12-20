@@ -37,6 +37,18 @@ describe("sanitizeLogLine", () => {
       "password=secret-pass",
       "token payload eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c done",
       "hash $2b$10$secretbcryptvalue",
+      "id_token=secret-id-token",
+      "client_secret=secret-client-secret",
+      `{"token":"secret-json-token"}`,
+      "--token secret-cli-token",
+      "session_token=secret-session-token",
+      "auth_token: secret-auth-token",
+      "xbl_token=secret-xbl",
+      "xsts_token=secret-xsts",
+      "cookie: session_cookie=secret-cookie",
+      "pwd=secret-pwd",
+      "passphrase: secret-phrase",
+      "https://example.com/cb?token=secret-query-token",
     ];
     for (const line of secrets) {
       const cleaned = sanitizeLogLine(line);
@@ -60,10 +72,17 @@ describe("sanitizeLogLine", () => {
     assert.equal(sanitizeLogLine("Connecting to 192.168.1.42:25565"), "Connecting to [IP]:25565");
     assert.equal(sanitizeLogLine("Connecting to 2001:db8::1"), "Connecting to [IP]");
     assert.equal(sanitizeLogLine("Connecting to ::1"), "Connecting to [IP]");
+    assert.equal(sanitizeLogLine("Connecting to [::1]:25565"), "Connecting to [[IP]]:25565");
+    assert.equal(sanitizeLogLine("Connecting to [2001:db8::1]:25565"), "Connecting to [[IP]]:25565");
+    assert.equal(sanitizeLogLine("Connecting to ::ffff:192.168.1.42"), "Connecting to [IP]");
+    assert.equal(sanitizeLogLine("Connecting to fe80::1%eth0"), "Connecting to [IP]");
     assert.equal(
       sanitizeLogLine("[12:34:56] [main/INFO]: Loading Minecraft 1.21.4 via String::valueOf"),
       "[12:34:56] [main/INFO]: Loading Minecraft 1.21.4 via String::valueOf",
     );
+    const javaMethodRefs =
+      "at net.minecraft.Foo::bar Objects::equals List::copyOf Stream::add Function::apply";
+    assert.equal(sanitizeLogLine(javaMethodRefs), javaMethodRefs);
   });
 
   it("handles empty and oversized lines safely", () => {

@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Database,
-  ExternalLink,
   FileCode2,
   FolderOpen,
   Globe2,
@@ -161,6 +160,7 @@ export function InstanceWorkspaceModal({
 
   const assetReqId = useRef(0);
   const worldsReqId = useRef(0);
+  const backupsReqId = useRef(0);
   const configsReqId = useRef(0);
   const configReadReqId = useRef(0);
   const shotsReqId = useRef(0);
@@ -264,15 +264,20 @@ export function InstanceWorkspaceModal({
 
   const loadBackups = useCallback(
     async (saveName: string) => {
+      const reqId = ++backupsReqId.current;
       setBackupsLoadingWorld(saveName);
       try {
         const res = await api.listWorldSaveBackups(version.versionDir, saveName);
+        if (reqId !== backupsReqId.current) return;
         applyListingMeta(res);
         setWorldBackups((prev) => ({ ...prev, [saveName]: res.items }));
       } catch (e) {
+        if (reqId !== backupsReqId.current) return;
         pushToast("error", `读取备份列表失败: ${formatError(e)}`);
       } finally {
-        setBackupsLoadingWorld((prev) => (prev === saveName ? null : prev));
+        if (reqId === backupsReqId.current) {
+          setBackupsLoadingWorld((prev) => (prev === saveName ? null : prev));
+        }
       }
     },
     [version.versionDir, applyListingMeta, pushToast],
@@ -345,7 +350,6 @@ export function InstanceWorkspaceModal({
       void loadAssets(tab, null);
     } else if (tab === "datapacks") {
       void loadWorlds();
-      void loadAssets("datapacks", selectedDatapackWorld || null);
     } else if (tab === "saves") {
       void loadWorlds();
     } else if (tab === "configs") {
@@ -353,7 +357,13 @@ export function InstanceWorkspaceModal({
     } else if (tab === "screenshots") {
       void loadScreenshots();
     }
-  }, [tab, selectedDatapackWorld, loadAssets, loadWorlds, loadConfigs, loadScreenshots]);
+  }, [tab, loadAssets, loadWorlds, loadConfigs, loadScreenshots]);
+
+  useEffect(() => {
+    if (tab !== "datapacks") return;
+    setConfirmDeleteAsset(null);
+    void loadAssets("datapacks", selectedDatapackWorld || null);
+  }, [tab, selectedDatapackWorld, loadAssets]);
 
   const handleToggleAsset = async (
     kind: "shaderpacks" | "resourcepacks" | "datapacks",
@@ -483,7 +493,15 @@ export function InstanceWorkspaceModal({
   };
 
   const handleSaveConfig = async () => {
-    if (!selectedConfigPath || !configDirty) return;
+    if (
+      !selectedConfigPath ||
+      !configDirty ||
+      configSaving ||
+      configContentLoading ||
+      Boolean(configContentError)
+    ) {
+      return;
+    }
     setConfigSaving(true);
     try {
       await api.saveInstanceConfig(version.versionDir, selectedConfigPath, configDraft);
@@ -1065,7 +1083,14 @@ export function InstanceWorkspaceModal({
                 <button
                   type="button"
                   disabled={configContentLoading || configSaving}
-                  onClick={() => void openConfigFile(selectedConfigPath)}
+                  onClick={() => {
+                    const run = () => void openConfigFile(selectedConfigPath);
+                    if (configDirty) {
+                      setPendingDiscardAction(() => run);
+                      return;
+                    }
+                    run();
+                  }}
                   className="btn btn-sm btn-secondary"
                 >
                   <RefreshCw className={configContentLoading ? "animate-spin" : ""} />
@@ -1194,11 +1219,11 @@ export function InstanceWorkspaceModal({
                 >
                   <button
                     type="button"
-                    onClick={() => openPath(shot.path)}
+                    onClick={() => openPath(joinPath(resolvedGameDir, "screenshots"))}
                     className="h-24 flex flex-col items-center justify-center gap-1.5 bg-[var(--bg-app)]/70 hover:bg-[var(--accent-soft)]/40 text-[var(--text-muted)] hover:text-[var(--accent-text)] transition-colors"
                   >
                     <ImageIcon className="w-6 h-6" />
-                    <span className="text-[10px]">使用系统查看器打开</span>
+                    <span className="text-[10px]">打开所在文件夹</span>
                   </button>
                   <div className="p-2.5 space-y-2 flex-1 flex flex-col justify-between">
                     <div className="min-w-0">
@@ -1233,11 +1258,11 @@ export function InstanceWorkspaceModal({
                         <>
                           <button
                             type="button"
-                            onClick={() => openPath(shot.path)}
+                            onClick={() => openPath(joinPath(resolvedGameDir, "screenshots"))}
                             className="btn btn-sm btn-secondary"
                           >
-                            <ExternalLink />
-                            打开
+                            <FolderOpen />
+                            所在文件夹
                           </button>
                           <button
                             type="button"
@@ -1301,11 +1326,11 @@ export function InstanceWorkspaceModal({
                       <>
                         <button
                           type="button"
-                          onClick={() => openPath(shot.path)}
+                          onClick={() => openPath(joinPath(resolvedGameDir, "screenshots"))}
                           className="btn btn-sm btn-secondary"
                         >
-                          <ExternalLink />
-                          打开
+                          <FolderOpen />
+                          所在文件夹
                         </button>
                         <button
                           type="button"
@@ -1463,6 +1488,11 @@ export function InstanceWorkspaceModal({
                     警告：未勾选备份，删除后该存档将无法恢复！
                   </p>
                 )}
+                {isGameDirRunning && (
+                  <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-300 font-medium">
+                    检测到该游戏目录正在运行中，请先关闭游戏后再删除存档。
+                  </p>
+                )}
               </div>
               <div className="modal-footer">
                 <button
@@ -1521,6 +1551,11 @@ export function InstanceWorkspaceModal({
                 <p className="text-[11px] text-[var(--warning)]">
                   当前存档目录将被该备份内容替换。如有未备份的新进度，建议先点击「ZIP 备份」。
                 </p>
+                {isGameDirRunning && (
+                  <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-300 font-medium">
+                    检测到该游戏目录正在运行中，请先关闭游戏后再还原存档。
+                  </p>
+                )}
               </div>
               <div className="modal-footer">
                 <button

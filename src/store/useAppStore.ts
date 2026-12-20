@@ -147,6 +147,7 @@ interface AppStore {
   gameInstances: Record<string, GameInstanceMeta>;
   showConsole: boolean;
   crashReport: CrashAnalysisReport | null;
+  crashReportInstanceId: string | null;
   showCrashReportModal: boolean;
   crashAnalyzing: boolean;
   lastCrashContext: LastCrashContext | null;
@@ -310,6 +311,7 @@ let hasScheduledStartupUpdateCheck = false;
 let hasAutoOpenedAppUpdateModal = false;
 const exitedInstanceIds = new Set<string>();
 const manualStopInstanceIds = new Set<string>();
+let crashAnalysisSeq = 0;
 
 function recordManualStop(instanceId: string) {
   manualStopInstanceIds.add(instanceId);
@@ -442,6 +444,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   gameInstances: {},
   showConsole: false,
   crashReport: null,
+  crashReportInstanceId: null,
   showCrashReportModal: false,
   crashAnalyzing: false,
   lastCrashContext: null,
@@ -2044,6 +2047,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       : state.gameLogs;
     const recentLogs = instanceLogs.slice(-300).map((l) => l.line);
 
+    const seq = ++crashAnalysisSeq;
     set({ crashAnalyzing: true });
     try {
       const report = await api.analyzeGameCrash(
@@ -2053,9 +2057,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
         launchedAtMs,
         recentLogs,
       );
+      if (seq !== crashAnalysisSeq) {
+        return null;
+      }
       const shouldShow = opts.openModal ? true : !hasOpenModalDialog();
       set({
         crashReport: report,
+        crashReportInstanceId: targetId,
         crashAnalyzing: false,
         showCrashReportModal: shouldShow,
       });
@@ -2063,12 +2071,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
         get().pushToast("info", "已生成崩溃诊断报告，关闭当前窗口后可在控制台点击查看", {
           action: {
             label: "查看报告",
-            onClick: () => set({ showCrashReportModal: true }),
+            onClick: () => {
+              if (get().crashReport === report) {
+                set({ showCrashReportModal: true });
+              }
+            },
           },
         });
       }
       return report;
     } catch (e) {
+      if (seq !== crashAnalysisSeq) {
+        return null;
+      }
       set({ crashAnalyzing: false });
       get().pushToast("error", `崩溃诊断失败: ${String(e)}`);
       return null;
@@ -2077,7 +2092,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   openCrashReportModal: () => {
     const state = get();
-    if (state.crashReport) {
+    if (
+      state.crashReport &&
+      state.lastCrashContext &&
+      state.crashReportInstanceId === state.lastCrashContext.instanceId
+    ) {
       set({ showCrashReportModal: true });
     } else if (state.lastCrashContext) {
       void get().analyzeCrashForInstance({
@@ -2092,7 +2111,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   closeCrashReportModal: () => set({ showCrashReportModal: false }),
 
-  dismissLastCrash: () => set({ lastCrashContext: null, crashReport: null, showCrashReportModal: false }),
+  dismissLastCrash: () => {
+    crashAnalysisSeq += 1;
+    set({
+      lastCrashContext: null,
+      crashReport: null,
+      crashReportInstanceId: null,
+      crashAnalyzing: false,
+      showCrashReportModal: false,
+    });
+  },
 
   checkForAppUpdates: async (silent = false) => {
     if (get().checkingAppUpdate) {

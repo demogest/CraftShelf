@@ -959,8 +959,12 @@ export function VersionsView() {
       {workspaceTarget && (
         <InstanceWorkspaceModal
           version={
-            installedVersions.find((v) => v.id === workspaceTarget.version.id) ??
-            workspaceTarget.version
+            installedVersions.find(
+              (v) =>
+                v.id === workspaceTarget.version.id &&
+                normalizePathForCompare(v.rootPath) ===
+                  normalizePathForCompare(workspaceTarget.version.rootPath),
+            ) ?? workspaceTarget.version
           }
           initialTab={workspaceTarget.initialTab}
           onClose={() => setWorkspaceTarget(null)}

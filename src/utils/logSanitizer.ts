@@ -13,6 +13,29 @@ const CREDENTIAL_MARKERS = [
   "refresh_token",
   "refresh-token",
   "refresh token",
+  "idtoken",
+  "id_token",
+  "id-token",
+  "id token",
+  "session_token",
+  "session-token",
+  "session token",
+  "authtoken",
+  "auth_token",
+  "auth-token",
+  "auth token",
+  "xbl_token",
+  "xsts_token",
+  "mc_token",
+  "user_token",
+  "--token ",
+  "--token=",
+  "token=",
+  "\"token\"",
+  "clientsecret",
+  "client_secret",
+  "client-secret",
+  "client secret",
   "bearer ",
   "bearer\t",
   "bearer:",
@@ -32,10 +55,17 @@ const CREDENTIAL_MARKERS = [
   "x_api_key",
   "authorization:",
   "authorization=",
+  "cookie:",
+  "set-cookie:",
+  "cookie=",
   "password=",
   "password:",
   "passwd=",
   "passwd:",
+  "passphrase=",
+  "passphrase:",
+  "pwd=",
+  "pwd:",
   "$2a$",
   "$2b$",
   "$2y$",
@@ -46,10 +76,17 @@ const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\
 const DASHED_UUID_RE =
   /(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])/g;
 const COMPACT_UUID_RE = /(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])/g;
-const IPV4_RE =
-  /(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])/g;
+const IPV4_PART = String.raw`(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)`;
+const IPV4_RE = new RegExp(
+  String.raw`(?<![0-9.])(?:${IPV4_PART}\.){3}${IPV4_PART}(?![0-9.])`,
+  "g",
+);
+const IPV6_MAPPED_RE = new RegExp(
+  String.raw`(?<![0-9a-zA-Z_:])(?:(?:[0-9a-fA-F]{1,4}:){1,5}|::)(?:[fF]{4}:)?(?:${IPV4_PART}\.){3}${IPV4_PART}(?:%[0-9a-zA-Z_.-]+)?(?![0-9a-zA-Z_.:])`,
+  "g",
+);
 const IPV6_RE =
-  /(?<![0-9a-fA-F:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){2,7}:|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6})(?![0-9a-fA-F:])/g;
+  /(?<![0-9a-zA-Z_:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){2,7}:|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6})(?:%[0-9a-zA-Z_.-]+)?(?![0-9a-zA-Z_:])/g;
 
 function findEarliestCredentialMarker(lowerLine: string): number {
   let earliest = -1;
@@ -79,6 +116,7 @@ export function sanitizeLogLine(line: string): string {
     .replace(JWT_RE, "[凭据已隐藏]")
     .replace(DASHED_UUID_RE, "[UUID]")
     .replace(COMPACT_UUID_RE, "[UUID]")
+    .replace(IPV6_MAPPED_RE, "[IP]")
     .replace(IPV4_RE, "[IP]")
     .replace(IPV6_RE, "[IP]");
 

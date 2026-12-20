@@ -26,6 +26,7 @@ export function GameConsoleDrawer() {
   const stopRunningGame = useAppStore((s) => s.stopRunningGame);
   const pushToast = useAppStore((s) => s.pushToast);
   const crashReport = useAppStore((s) => s.crashReport);
+  const crashReportInstanceId = useAppStore((s) => s.crashReportInstanceId);
   const crashAnalyzing = useAppStore((s) => s.crashAnalyzing);
   const lastCrashContext = useAppStore((s) => s.lastCrashContext);
   const analyzeCrashForInstance = useAppStore((s) => s.analyzeCrashForInstance);
@@ -136,7 +137,12 @@ export function GameConsoleDrawer() {
         : lastCrashContext?.instanceId ??
           instanceOptions[instanceOptions.length - 1]?.instanceId ??
           null;
-    if (targetId && crashReport && targetId === lastCrashContext?.instanceId) {
+    if (
+      targetId &&
+      crashReport &&
+      crashReportInstanceId === targetId &&
+      lastCrashContext?.instanceId === targetId
+    ) {
       openCrashReportModal();
       return;
     }
