@@ -23,7 +23,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
-import type { MarketProject, MarketSearchResult } from "../types";
+import { canBatchInstall, marketProjectModes } from "../types";
+import type { MarketProject, MarketSearchRequest, MarketSearchResult } from "../types";
 import { formatCount } from "../utils/format";
 import { isSupportedExternalLink } from "../utils/externalLinks";
 import { buildInstallTargetOptions, normalizeMarketLoader } from "../utils/installTargets";
@@ -92,7 +93,9 @@ export function DiscoverView() {
   const [searchFocused, setSearchFocused] = useState(false);
   const [searchNonce, setSearchNonce] = useState(0);
   const [source, setSource] = useState<"all" | "modrinth" | "curseforge">("all");
-  const [projectType, setProjectType] = useState<"mod" | "shader" | "resourcepack">("mod");
+  const [projectType, setProjectType] = useState<MarketSearchRequest["projectType"]>("mod");
+  const showLoader = projectType === "mod" || projectType === "modpack";
+  const batchEnabled = canBatchInstall(projectType);
   const [mcVersion, setMcVersion] = useState(activeTarget?.mcVersion ?? "");
   const [loader, setLoader] = useState(normalizeMarketLoader(activeTarget?.loader || "all"));
   const [sortBy, setSortBy] = useState<"relevance" | "downloads" | "updated" | "follows">(
@@ -100,11 +103,11 @@ export function DiscoverView() {
   );
   const [page, setPage] = useState(1);
 
-  const [result, setResult] = useState<MarketSearchResult | null>(null);
-  const [resultPage, setResultPage] = useState(1);
+  const [result, setResult] = useState<{ key: string; page: number; data: MarketSearchResult } | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [selectedProject, setSelectedProject] = useState<MarketProject | null>(null);
+  const modes = selectedProject && marketProjectModes(selectedProject);
   const [queuedMap, setQueuedMap] = useState<Map<string, MarketProject>>(() => new Map());
   const [showBatchModal, setShowBatchModal] = useState(false);
   const [confirmedMaxPageEntry, setConfirmedMaxPageEntry] = useState<{
@@ -140,6 +143,7 @@ export function DiscoverView() {
   const queuedList = useMemo(() => Array.from(queuedMap.values()), [queuedMap]);
 
   const toggleQueueProject = useCallback((proj: MarketProject) => {
+    if (!canBatchInstall(proj.projectType)) return;
     const key = projectQueueKey(proj);
     setQueuedMap((prev) => {
       const next = new Map(prev);
@@ -166,16 +170,19 @@ export function DiscoverView() {
     });
   }, []);
 
-  const activeResult = resultPage === page ? result : null;
+  const activeResult = result?.page === page && result.key === searchKey ? result.data : null;
+  const queueableItems = useMemo(
+    () => activeResult?.items.filter((p) => canBatchInstall(p.projectType)) ?? [],
+    [activeResult],
+  );
 
   const allPageQueued = useMemo(() => {
-    const items = activeResult?.items ?? [];
-    return items.length > 0 && items.every((p) => queuedMap.has(projectQueueKey(p)));
-  }, [activeResult, queuedMap]);
+    return queueableItems.length > 0 && queueableItems.every((p) => queuedMap.has(projectQueueKey(p)));
+  }, [queueableItems, queuedMap]);
 
   const toggleSelectPage = () => {
-    const items = activeResult?.items ?? [];
-    if (items.length === 0) return;
+    const items = queueableItems;
+    if (!batchEnabled || items.length === 0) return;
     setQueuedMap((prev) => {
       const next = new Map(prev);
       if (allPageQueued) {
@@ -207,15 +214,14 @@ export function DiscoverView() {
         source,
         projectType,
         mcVersion: mcVersion.trim() || null,
-        loader: projectType === "mod" && loader !== "all" ? loader : null,
+        loader: showLoader && loader !== "all" ? loader : null,
         sortBy,
         page,
         pageSize: 18,
       })
       .then((res) => {
         if (reqId !== requestIdRef.current) return;
-        setResult(res);
-        setResultPage(page);
+        setResult({ key: searchKey, page, data: res });
         if (page > 1 && res.items.length === 0 && res.warnings.length === 0) {
           setConfirmedMaxPageEntry((prev) => {
             const current =
@@ -256,6 +262,7 @@ export function DiscoverView() {
     committedQuery,
     source,
     projectType,
+    showLoader,
     mcVersion,
     loader,
     sortBy,
@@ -332,7 +339,7 @@ export function DiscoverView() {
               onChange={(e) => setQuery(e.target.value)}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setSearchFocused(false)}
-              placeholder="搜索模组、光影或材质，或粘贴资源链接..."
+              placeholder="搜索资源名称或粘贴资源链接…"
               aria-label="搜索在线资源"
               className="input h-8 pl-8 pr-7 bg-[var(--bg-elevated)]"
             />
@@ -361,33 +368,39 @@ export function DiscoverView() {
         <button type="button" className="btn btn-secondary btn-sm shrink-0" onClick={openLinkImportModal}>
           <Link2 /> 链接导入
         </button>
-        <div className="ml-auto shrink-0">
-          <Tooltip
-            content={activeTarget ? `下载的资源将安装到：${activeTarget.label}` : null}
-            side="bottom"
-          >
-            <label className="h-8 flex items-center gap-1.5 pl-2.5 pr-1.5 rounded-[var(--radius-md)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] text-xs transition-colors min-w-0">
-              <Download className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
-              <span className="text-[var(--text-muted)] shrink-0">安装到</span>
-              <select
-                value={targetValue}
-                onChange={(e) => handleTargetChange(e.target.value)}
-                aria-label="安装目标"
-                className="min-w-0 bg-transparent text-[var(--text-primary)] font-medium focus:outline-none focus-visible:outline-none max-w-[170px] lg:max-w-[210px] truncate"
-              >
-                {targetOptions.map((opt) => (
-                  <option
-                    key={opt.value}
-                    value={opt.value}
-                    className="bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                  >
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </Tooltip>
-        </div>
+        {batchEnabled ? (
+          <div className="ml-auto shrink-0">
+            <Tooltip
+              content={activeTarget ? `下载的资源将安装到：${activeTarget.label}` : null}
+              side="bottom"
+            >
+              <label className="h-8 flex items-center gap-1.5 pl-2.5 pr-1.5 rounded-[var(--radius-md)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] text-xs transition-colors min-w-0">
+                <Download className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                <span className="text-[var(--text-muted)] shrink-0">安装到</span>
+                <select
+                  value={targetValue}
+                  onChange={(e) => handleTargetChange(e.target.value)}
+                  aria-label="安装目标"
+                  className="min-w-0 bg-transparent text-[var(--text-primary)] font-medium focus:outline-none focus-visible:outline-none max-w-[170px] lg:max-w-[210px] truncate"
+                >
+                  {targetOptions.map((opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      className="bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </Tooltip>
+          </div>
+        ) : (
+          <span className="ml-auto shrink-0 text-xs text-[var(--text-muted)]">
+            {projectType === "modpack" ? "在详情页下载并导入整合包" : "在详情页选择游戏版本和存档"}
+          </span>
+        )}
       </header>
 
       {/* Row 2: 40px Compact Filter Strip */}
@@ -401,8 +414,10 @@ export function DiscoverView() {
           {(
             [
               ["mod", "模组"],
+              ["modpack", "整合包"],
               ["shader", "光影"],
               ["resourcepack", "材质"],
+              ["datapack", "数据包"],
             ] as const
           ).map(([t, label]) => (
             <button
@@ -445,8 +460,7 @@ export function DiscoverView() {
           )}
         </select>
 
-        {/* Loader (Mods only) */}
-        {projectType === "mod" && (
+        {showLoader && (
           <select
             value={loader}
             onChange={(e) => {
@@ -634,14 +648,14 @@ export function DiscoverView() {
                 <RefreshCw />
                 重试
               </button>
-              {page > 1 && result && resultPage !== page && (
+              {page > 1 && result?.key === searchKey && result.page !== page && (
                 <button
                   type="button"
-                  onClick={() => setPage(resultPage)}
+                  onClick={() => setPage(result.page)}
                   className="btn btn-secondary"
                 >
                   <ChevronLeft />
-                  返回第 {resultPage} 页
+                  返回第 {result.page} 页
                 </button>
               )}
             </div>
@@ -703,7 +717,8 @@ export function DiscoverView() {
               {activeResult.items.map((proj) => {
                 const isMr = proj.source === "modrinth";
                 const qKey = projectQueueKey(proj);
-                const isQueued = queuedMap.has(qKey);
+                const queueable = batchEnabled && canBatchInstall(proj.projectType);
+                const isQueued = queueable && queuedMap.has(qKey);
                 return (
                   <div
                     key={`${proj.source}-${proj.id}`}
@@ -721,7 +736,7 @@ export function DiscoverView() {
                             icon: <Info className="w-3.5 h-3.5" />,
                             onSelect: () => setSelectedProject(proj),
                           },
-                          {
+                          ...(queueable ? [{
                             id: "mkt-queue",
                             label: isQueued ? "移出批量安装队列" : "加入批量安装队列",
                             icon: isQueued ? (
@@ -730,7 +745,7 @@ export function DiscoverView() {
                               <Plus className="w-3.5 h-3.5" />
                             ),
                             onSelect: () => toggleQueueProject(proj),
-                          },
+                          }] : []),
                           {
                             id: "mkt-open-url",
                             label: "在浏览器打开原站页面",
@@ -776,7 +791,7 @@ export function DiscoverView() {
                             {(proj.name.trim().slice(0, 2) || "M").toUpperCase()}
                           </div>
                         )}
-                        <Tooltip content={isQueued ? "移出批量安装" : "勾选批量安装"}>
+                        {queueable && <Tooltip content={isQueued ? "移出批量安装" : "勾选批量安装"}>
                           <button
                             type="button"
                             role="checkbox"
@@ -796,7 +811,7 @@ export function DiscoverView() {
                           >
                             <Check className="w-3 h-3" strokeWidth={3} />
                           </button>
-                        </Tooltip>
+                        </Tooltip>}
                       </div>
 
                       <div className="min-w-0 flex-1">
@@ -874,14 +889,14 @@ export function DiscoverView() {
                   </strong>{" "}
                   项结果 · 第 {page} / {totalPages} 页
                 </span>
-                <button
+                {batchEnabled && queueableItems.length > 0 && <button
                   type="button"
                   onClick={toggleSelectPage}
                   className="btn btn-sm btn-ghost text-[var(--text-secondary)]"
                 >
                   {allPageQueued ? <CheckSquare className="text-[var(--accent)]" /> : <Square />}
                   {allPageQueued ? "取消本页勾选" : "勾选本页批量安装"}
-                </button>
+                </button>}
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -909,7 +924,7 @@ export function DiscoverView() {
       </div>
 
       {/* Docked Batch Install Bar (appears only when >=1 project is queued) */}
-      {queuedList.length > 0 && activeTarget && (
+      {batchEnabled && queuedList.length > 0 && activeTarget && (
         <div
           role="region"
           aria-label="批量安装队列"
@@ -948,9 +963,11 @@ export function DiscoverView() {
         </div>
       )}
 
-      {selectedProject && activeTarget && (
+      {selectedProject && modes && activeTarget && (
         <ProjectDetailModal
           project={selectedProject}
+          allowTargetSwitch={modes.supportsDatapackMode}
+          {...modes}
           target={activeTarget}
           defaultMcVersion={mcVersion}
           defaultLoader={loader}

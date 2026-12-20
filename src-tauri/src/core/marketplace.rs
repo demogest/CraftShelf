@@ -368,18 +368,19 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
     let known_loaders = [
         "fabric", "forge", "neoforge", "quilt", "iris", "optifine", "datapack",
     ];
-    let loaders: Vec<String> = hit
-        .get("loaders")
-        .or_else(|| hit.get("categories"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str())
-                .filter(|s| known_loaders.contains(&s.to_lowercase().as_str()))
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Search hits can split loader tags between fields, even when display_categories omits them.
+    let mut loaders = Vec::new();
+    for tag in ["loaders", "categories", "display_categories"]
+        .iter()
+        .filter_map(|key| hit.get(*key)?.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let loader = tag.to_ascii_lowercase();
+        if known_loaders.contains(&loader.as_str()) && !loaders.contains(&loader) {
+            loaders.push(loader);
+        }
+    }
 
     let game_versions: Vec<String> = hit
         .get("game_versions")
@@ -392,12 +393,27 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         })
         .unwrap_or_default();
 
-    let ptype = hit
+    let mut ptype = hit
         .get("project_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or(default_type)
-        .to_string();
-    let url_seg = match ptype.as_str() {
+        .and_then(Value::as_str)
+        .unwrap_or(default_type);
+    if matches!(ptype, "mod" | "datapack") && matches!(default_type, "mod" | "datapack") {
+        let pack_tag = loaders.iter().any(|l| l == "datapack");
+        if pack_tag || ptype == "datapack" || default_type == "datapack" {
+            if !pack_tag {
+                loaders.push("datapack".into());
+            }
+            let has_mod = loaders
+                .iter()
+                .any(|l| matches!(l.as_str(), "fabric" | "forge" | "neoforge" | "quilt"));
+            ptype = if has_mod && default_type == "mod" {
+                "mod"
+            } else {
+                "datapack"
+            };
+        }
+    }
+    let url_seg = match ptype {
         "modpack" => "modpack",
         "datapack" => "datapack",
         "plugin" => "plugin",
@@ -420,7 +436,7 @@ pub fn parse_modrinth_hit(hit: &Value, default_type: &str) -> Option<MarketProje
         categories,
         loaders,
         game_versions,
-        project_type: ptype,
+        project_type: ptype.into(),
         page_url: format!("https://modrinth.com/{url_seg}/{slug}"),
     })
 }
@@ -541,12 +557,16 @@ pub fn parse_curseforge_mod(item: &Value, project_type: &str) -> Option<MarketPr
     })
 }
 
-async fn search_modrinth(
-    client: &Client,
-    req: &MarketSearchRequest,
-    effective_query: &str,
-) -> AppResult<(Vec<MarketProject>, usize)> {
-    let mut facets: Vec<Vec<String>> = vec![vec![format!("project_type:{}", req.project_type)]];
+fn modrinth_search_facets(req: &MarketSearchRequest) -> Vec<Vec<String>> {
+    // Modrinth v2 also indexes datapacks as mods. A single facet group is an OR.
+    let mut facets = if req.project_type == "datapack" {
+        vec![vec![
+            "categories:datapack".into(),
+            "project_type:datapack".into(),
+        ]]
+    } else {
+        vec![vec![format!("project_type:{}", req.project_type)]]
+    };
     if let Some(mc) = req
         .mc_version
         .as_deref()
@@ -555,7 +575,7 @@ async fn search_modrinth(
     {
         facets.push(vec![format!("versions:{mc}")]);
     }
-    if req.project_type == "mod" {
+    if matches!(req.project_type.as_str(), "mod" | "modpack") {
         if let Some(loader) = req
             .loader
             .as_deref()
@@ -571,6 +591,15 @@ async fn search_modrinth(
         }
     }
 
+    facets
+}
+
+async fn search_modrinth(
+    client: &Client,
+    req: &MarketSearchRequest,
+    effective_query: &str,
+) -> AppResult<(Vec<MarketProject>, usize)> {
+    let facets = modrinth_search_facets(req);
     let index = match req.sort_by.as_str() {
         "downloads" => "downloads",
         "updated" => "updated",
@@ -628,12 +657,10 @@ fn search_window(page: usize, page_size: usize, limit: usize) -> AppResult<(usiz
     Ok((offset, size.min(limit - offset)))
 }
 
-async fn search_curseforge(
-    client: &Client,
-    api_key: &str,
+fn curseforge_search_params(
     req: &MarketSearchRequest,
     effective_query: &str,
-) -> AppResult<(Vec<MarketProject>, usize)> {
+) -> AppResult<Vec<(&'static str, String)>> {
     let class_id = curseforge_class_id(&req.project_type);
     let sort_field = match req.sort_by.as_str() {
         "downloads" => "6",
@@ -662,7 +689,7 @@ async fn search_curseforge(
     {
         params.push(("gameVersion", mc.to_string()));
     }
-    if req.project_type == "mod" {
+    if matches!(req.project_type.as_str(), "mod" | "modpack") {
         if let Some(loader) = req.loader.as_deref() {
             if let Some(lt) = curseforge_loader_type(loader) {
                 params.push(("modLoaderType", lt.to_string()));
@@ -670,6 +697,16 @@ async fn search_curseforge(
         }
     }
 
+    Ok(params)
+}
+
+async fn search_curseforge(
+    client: &Client,
+    api_key: &str,
+    req: &MarketSearchRequest,
+    effective_query: &str,
+) -> AppResult<(Vec<MarketProject>, usize)> {
+    let params = curseforge_search_params(req, effective_query)?;
     let clean_key = sanitize_curseforge_key(api_key);
     let resp = client
         .get(format!("{CURSEFORGE_API}/mods/search"))
@@ -2935,6 +2972,76 @@ mod link_install_tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn search_request(kind: &str) -> MarketSearchRequest {
+        MarketSearchRequest {
+            query: String::new(),
+            source: "all".into(),
+            project_type: kind.into(),
+            mc_version: Some("1.21.1".into()),
+            loader: Some("fabric".into()),
+            sort_by: "downloads".into(),
+            page: 1,
+            page_size: 18,
+        }
+    }
+
+    #[test]
+    fn catalog_modrinth_facets_use_loader_only_for_modpacks_and_mods() {
+        assert_eq!(
+            modrinth_search_facets(&search_request("modpack")),
+            [
+                ["project_type:modpack"],
+                ["versions:1.21.1"],
+                ["categories:fabric"]
+            ]
+        );
+        assert_eq!(
+            modrinth_search_facets(&search_request("datapack")),
+            vec![
+                vec!["categories:datapack", "project_type:datapack"],
+                vec!["versions:1.21.1"]
+            ]
+        );
+    }
+
+    #[test]
+    fn catalog_curseforge_classes_and_loader_filters() {
+        for (kind, class, loader) in [("modpack", "4471", Some("4")), ("datapack", "6945", None)] {
+            let params: HashMap<_, _> = curseforge_search_params(&search_request(kind), "")
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(params["classId"], class);
+            assert_eq!(params["gameVersion"], "1.21.1");
+            assert_eq!(params.get("modLoaderType").map(String::as_str), loader);
+        }
+    }
+
+    #[test]
+    fn catalog_dual_mode_merges_categories_and_loaders_and_follows_search_mode() {
+        let hit = json!({
+            "project_id":"P", "project_type":"mod", "slug":"terralith",
+            "loaders":["Fabric"], "categories":["fabric","worldgen","datapack"],
+            "display_categories":["worldgen"]
+        });
+        for kind in ["mod", "datapack"] {
+            let p = parse_modrinth_hit(&hit, kind).unwrap();
+            assert_eq!(p.project_type, kind);
+            assert_eq!(p.page_url, format!("https://modrinth.com/{kind}/terralith"));
+            assert_eq!(p.loaders, ["fabric", "datapack"]);
+        }
+    }
+
+    #[test]
+    fn catalog_datapack_only_mod_is_never_queued_as_a_mod() {
+        let hit = json!({"id":"P","project_type":"mod","categories":["datapack"]});
+        for kind in ["datapack", "mod"] {
+            let p = parse_modrinth_hit(&hit, kind).unwrap();
+            assert_eq!(p.project_type, "datapack");
+            assert_eq!(p.loaders, ["datapack"]);
+        }
+    }
+
     fn datapack_request(version: &Path) -> InstallMarketItemRequest {
         // Older clients don't send targetSaveName.
         serde_json::from_value(json!({
@@ -2981,12 +3088,16 @@ mod link_install_tests {
             "mod",
         ] {
             let p = parse_modrinth_hit(
-                &json!({"project_id":"P","categories":["datapack","worldgen"]}),
+                &json!({"project_id":"P","categories":["fabric","worldgen"]}),
                 kind,
             )
             .unwrap();
             assert_eq!(p.page_url, format!("https://modrinth.com/{kind}/P"));
-            assert_eq!(p.loaders, ["datapack"]);
+            if kind == "datapack" {
+                assert_eq!(p.loaders, ["fabric", "datapack"]);
+            } else {
+                assert_eq!(p.loaders, ["fabric"]);
+            }
         }
     }
 
