@@ -3063,4 +3063,33 @@ mod launcher_regressions {
         assert!(crashed);
         Ok(())
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn java_can_read_argfile_while_launch_guard_holds_handle() -> AppResult<()> {
+        let java_check = Command::new("java")
+            .arg("-version")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if !matches!(java_check, Ok(ref o) if o.status.success()) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let argfile_path = dir.path().join(".craftshelf-jdk-test.args");
+        let guard = create_launch_argfile(&argfile_path, b"-version\n")?;
+        let out = Command::new("java")
+            .env("JDK_JAVA_OPTIONS", "-Dcraftshelf.test=1")
+            .arg(format!("@{}", guard.path.display()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "java @argfile failed while LaunchArgFile held handle open: stderr={stderr}"
+        );
+        assert!(argfile_path.exists(), "argfile should persist until guard drops");
+        drop(guard);
+        assert!(!argfile_path.exists(), "argfile must be removed when guard drops");
+        Ok(())
+    }
 }
