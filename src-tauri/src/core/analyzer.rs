@@ -191,26 +191,81 @@ fn version(raw: &str) -> Option<Version<'_>> {
     })
 }
 
+fn matches_maven_interval(v: &Version<'_>, interval: &str) -> Option<bool> {
+    let interval = interval.trim();
+    if !(interval.starts_with(['[', '(']) && interval.ends_with([']', ')'])) {
+        return None;
+    }
+    let bounds = &interval[1..interval.len() - 1];
+    let Some((lo, hi)) = bounds.split_once(',') else {
+        if !(interval.starts_with('[') && interval.ends_with(']')) {
+            return None;
+        }
+        return Some(v == &version(bounds)?);
+    };
+    let above = lo.trim().is_empty()
+        || if interval.starts_with('[') {
+            v >= &version(lo)?
+        } else {
+            v > &version(lo)?
+        };
+    let below = hi.trim().is_empty()
+        || if interval.ends_with(']') {
+            v <= &version(hi)?
+        } else {
+            v < &version(hi)?
+        };
+    Some(above && below)
+}
+
+fn matches_maven_range_set(v: &Version<'_>, spec: &str) -> Option<bool> {
+    let mut rest = spec.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut matched = false;
+    let mut had_unknown = false;
+    loop {
+        rest = rest.trim_start();
+        if !rest.starts_with(['[', '(']) {
+            return None;
+        }
+        let close = rest[1..].find([']', ')'])? + 1;
+        let interval = &rest[..=close];
+        match matches_maven_interval(v, interval) {
+            Some(true) => matched = true,
+            Some(false) => {}
+            None => had_unknown = true,
+        }
+        rest = rest[close + 1..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(',')?;
+    }
+    if matched {
+        Some(true)
+    } else if had_unknown {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+fn is_maven_soft_version(range: &str) -> bool {
+    let r = range.trim();
+    !r.is_empty()
+        && !r.contains(['[', ']', '(', ')', ',', '>', '<', '=', '^', '~', '*', '|'])
+        && !r.contains(char::is_whitespace)
+        && !r.ends_with(".x")
+        && !r.ends_with(".X")
+        && !matches!(r, "x" | "X")
+}
+
 fn matches_clause(v: &Version<'_>, clause: &str) -> Option<bool> {
     let clause = clause.trim();
     if clause.starts_with(['[', '(']) && clause.ends_with([']', ')']) {
-        let bounds = &clause[1..clause.len() - 1];
-        let Some((lo, hi)) = bounds.split_once(',') else {
-            return Some(v == &version(bounds)?);
-        };
-        let above = lo.trim().is_empty()
-            || if clause.starts_with('[') {
-                v >= &version(lo)?
-            } else {
-                v > &version(lo)?
-            };
-        let below = hi.trim().is_empty()
-            || if clause.ends_with(']') {
-                v <= &version(hi)?
-            } else {
-                v < &version(hi)?
-            };
-        return Some(above && below);
+        return matches_maven_range_set(v, clause);
     }
     let mut matched = false;
     for term in clause.split_whitespace() {
@@ -269,6 +324,21 @@ pub(crate) fn version_matches(actual: &str, range: &str) -> Option<bool> {
         }
     }
     result
+}
+
+pub(crate) fn version_matches_for_loader(
+    actual: &str,
+    range: &str,
+    loader: Option<&str>,
+) -> Option<bool> {
+    let uses_maven_range = loader
+        .is_some_and(|l| l.eq_ignore_ascii_case("forge") || l.eq_ignore_ascii_case("neoforge"));
+    if uses_maven_range && is_maven_soft_version(range) {
+        // In Apache Maven VersionRange (used by Forge/NeoForge mods.toml), a bare version
+        // without brackets (e.g. "4.8.2") is a soft/recommended requirement that accepts any version.
+        return Some(true);
+    }
+    version_matches(actual, range)
 }
 
 pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<PresetIssue> {
@@ -373,11 +443,13 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
                     .into_iter()
                     .find_map(|alias| providers.get(&alias))
             });
+            let dep_loader = dep.loader.as_deref().or_else(|| {
+                effective_loader_for_target(&item.mod_info, preset_loader, has_connector)
+            });
             if let Some(found) = found {
-                if found
-                    .iter()
-                    .all(|(v, _)| version_matches(v, &dep.version_range) == Some(false))
-                {
+                if found.iter().all(|(v, _)| {
+                    version_matches_for_loader(v, &dep.version_range, dep_loader) == Some(false)
+                }) {
                     let versions = found.iter().map(|p| p.0).collect::<Vec<_>>().join(" / ");
                     issues.push(PresetIssue {
                         severity: "error".into(),

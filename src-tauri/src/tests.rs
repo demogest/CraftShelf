@@ -2743,3 +2743,209 @@ displayName = "Cloth Config v15 API"
         "non-connector NeoForge preset should not report bogus missing_dependency for incompatible Fabric mod: {plain_issues:?}"
     );
 }
+
+#[test]
+fn test_forge_maven_soft_version_and_multi_range_dependency_checks() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let storage = CasStorage::new(&data_dir).unwrap();
+    let db = Database::open(&storage.db_path()).unwrap();
+
+    // 1. Real-world repro: Egg's Zombies declares bare `versionRange="4.8.2"` in mods.toml
+    // (Maven soft requirement -> matches any version, including geckolib 4.8.6).
+    let geckolib_jar = create_test_jar(
+        &src,
+        "geckolib-forge-1.20.1-4.8.6.jar",
+        &[(
+            "META-INF/mods.toml",
+            br#"
+modLoader="javafml"
+loaderVersion="[47,)"
+[[mods]]
+modId="geckolib"
+version="4.8.6"
+displayName="GeckoLib 4"
+[[dependencies.geckolib]]
+modId="forge"
+mandatory=true
+versionRange="[47.1,)"
+"#,
+        )],
+    );
+    let eggs_zombies_jar = create_test_jar(
+        &src,
+        "EggsZombies-1.20.1-1.0.jar",
+        &[(
+            "META-INF/mods.toml",
+            br#"
+modLoader="javafml"
+loaderVersion="[47,)"
+[[mods]]
+modId="eggszombies"
+version="1.0"
+displayName="Egg's Zombies"
+[[dependencies.eggszombies]]
+modId="forge"
+mandatory=true
+versionRange="[47,)"
+[[dependencies.eggszombies]]
+modId="geckolib"
+mandatory=true
+versionRange="4.8.2"
+"#,
+        )],
+    );
+    // 2. Hard exact Maven range `[4.8.2]` must still report version_conflict against 4.8.6.
+    let exact_req_jar = create_test_jar(
+        &src,
+        "ExactGeckoUser-1.20.1-1.0.jar",
+        &[(
+            "META-INF/mods.toml",
+            br#"
+modLoader="javafml"
+loaderVersion="[47,)"
+[[mods]]
+modId="exactgeckouser"
+version="1.0"
+displayName="Exact Gecko User"
+[[dependencies.exactgeckouser]]
+modId="geckolib"
+mandatory=true
+versionRange="[4.8.2]"
+"#,
+        )],
+    );
+    // 3. Multi-interval Maven range `(,4.8.0],[4.8.5,)` should match 4.8.6, while `(,4.8.0],[4.9.0,)` conflicts.
+    let multi_ok_jar = create_test_jar(
+        &src,
+        "MultiOk-1.20.1-1.0.jar",
+        &[(
+            "META-INF/mods.toml",
+            br#"
+modLoader="javafml"
+loaderVersion="[47,)"
+[[mods]]
+modId="multiok"
+version="1.0"
+displayName="Multi Ok"
+[[dependencies.multiok]]
+modId="geckolib"
+mandatory=true
+versionRange="(,4.8.0],[4.8.5,)"
+"#,
+        )],
+    );
+    let multi_bad_jar = create_test_jar(
+        &src,
+        "MultiBad-1.20.1-1.0.jar",
+        &[(
+            "META-INF/mods.toml",
+            br#"
+modLoader="javafml"
+loaderVersion="[47,)"
+[[mods]]
+modId="multibad"
+version="1.0"
+displayName="Multi Bad"
+[[dependencies.multibad]]
+modId="geckolib"
+mandatory=true
+versionRange="(,4.8.0],[4.9.0,)"
+"#,
+        )],
+    );
+
+    let forge_preset = db
+        .create_preset(&CreatePresetInput {
+            name: "Forge Soft Req".into(),
+            description: String::new(),
+            mc_version: "1.20.1".into(),
+            loader: "forge".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+    import_jar_paths(
+        &db,
+        &storage,
+        &[geckolib_jar, eggs_zombies_jar, multi_ok_jar],
+        Some(&forge_preset.id),
+        |_| {},
+    )
+    .unwrap();
+    let mods = db.get_preset_mods(&forge_preset.id).unwrap();
+    let issues = analyze_preset("forge", &mods);
+    assert!(
+        issues.is_empty(),
+        "Forge bare versionRange (Maven soft requirement) and matching multi-interval range should not conflict, got: {issues:?}"
+    );
+
+    // Adding hard-exact `[4.8.2]` and mismatched multi-interval `(,4.8.0],[4.9.0,)` should conflict.
+    import_jar_paths(
+        &db,
+        &storage,
+        &[exact_req_jar, multi_bad_jar],
+        Some(&forge_preset.id),
+        |_| {},
+    )
+    .unwrap();
+    let strict_mods = db.get_preset_mods(&forge_preset.id).unwrap();
+    let strict_issues = analyze_preset("forge", &strict_mods);
+    assert!(
+        strict_issues
+            .iter()
+            .any(|i| i.kind == "version_conflict" && i.message.contains("Exact Gecko User")),
+        "Maven bracketed [4.8.2] must still report version_conflict, got: {strict_issues:?}"
+    );
+    assert!(
+        strict_issues
+            .iter()
+            .any(|i| i.kind == "version_conflict" && i.message.contains("Multi Bad")),
+        "Maven multi-interval (,4.8.0],[4.9.0,) must report version_conflict for 4.8.6, got: {strict_issues:?}"
+    );
+
+    // 4. Fabric bare version `4.8.2` must REMAIN an exact match requirement (conflict against 4.8.6).
+    let fab_gecko = create_test_jar(
+        &src,
+        "geckolib-fabric-1.20.1-4.8.6.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"geckolib","version":"4.8.6","name":"GeckoLib 4"}"#,
+        )],
+    );
+    let fab_dep = create_test_jar(
+        &src,
+        "fab-exact-dep-1.0.jar",
+        &[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"fabexact","version":"1.0","name":"Fab Exact","depends":{"geckolib":"4.8.2"}}"#,
+        )],
+    );
+    let fab_preset = db
+        .create_preset(&CreatePresetInput {
+            name: "Fabric Exact".into(),
+            description: String::new(),
+            mc_version: "1.20.1".into(),
+            loader: "fabric".into(),
+            accent_color: "#10B981".into(),
+        })
+        .unwrap();
+    import_jar_paths(
+        &db,
+        &storage,
+        &[fab_gecko, fab_dep],
+        Some(&fab_preset.id),
+        |_| {},
+    )
+    .unwrap();
+    let fab_mods = db.get_preset_mods(&fab_preset.id).unwrap();
+    let fab_issues = analyze_preset("fabric", &fab_mods);
+    assert!(
+        fab_issues
+            .iter()
+            .any(|i| i.kind == "version_conflict" && i.message.contains("Fab Exact")),
+        "Fabric bare version must remain exact match and report version_conflict, got: {fab_issues:?}"
+    );
+}
