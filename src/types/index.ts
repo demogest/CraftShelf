@@ -642,6 +642,19 @@ export function canBatchInstall(projectType: string): boolean {
   return projectType === "mod" || projectType === "shader" || projectType === "resourcepack";
 }
 
+export function effectiveMarketLoader(
+  projectType: string,
+  loaders: string[],
+  preferred: string,
+): string | null {
+  const isMod = projectType === "mod";
+  if (preferred !== "all" && (!isMod || preferred.toLowerCase() !== "datapack") && loaders.includes(preferred)) {
+    return preferred;
+  }
+  if (isMod) return loaders.find((l) => l.toLowerCase() !== "datapack") ?? null;
+  return loaders[0] ?? null;
+}
+
 export function matchesMarketFileMode(projectType: string, fileName: string): boolean {
   if (projectType === "mod") return fileName.toLowerCase().endsWith(".jar");
   if (projectType === "datapack") return fileName.toLowerCase().endsWith(".zip");

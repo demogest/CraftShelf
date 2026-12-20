@@ -52,7 +52,7 @@ export function buildSearchPaginationKey(input: SearchPaginationKeyInput): strin
     input.source,
     input.projectType,
     input.mcVersion.trim(),
-    input.projectType === "mod" ? input.loader : "all",
+    input.projectType === "mod" || input.projectType === "modpack" ? input.loader : "all",
     input.sortBy,
   ]);
 }

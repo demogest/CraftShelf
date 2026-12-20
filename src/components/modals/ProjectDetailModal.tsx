@@ -19,7 +19,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { DependencyPlan, MarketProject, MarketVersionFile, WorldSaveInfo } from "../../types";
-import { datapackSaveTarget, matchesMarketFileMode } from "../../types";
+import { datapackSaveTarget, effectiveMarketLoader, matchesMarketFileMode } from "../../types";
 import { formatBytes, formatCount, formatDateTime, getAvatarGradient } from "../../utils/format";
 import { buildInstallTargetOptions, type InstallTargetOption } from "../../utils/installTargets";
 import { Tooltip } from "../ui/Tooltip";
@@ -83,6 +83,9 @@ export function ProjectDetailModal({
   const saves = saveList?.dir === saveDir && saveList.target === target.value ? saveList.worlds : null;
   const saveName = datapackSaveTarget(saves, saveChoice);
   const missingSave = isDatapack && saveName === undefined;
+  const saveHint = missingSave && saves && saves.length > 1
+    ? "请先选择目标存档或全局 datapacks/ 目录"
+    : null;
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveRetry, setSaveRetry] = useState(0);
 
@@ -191,9 +194,7 @@ export function ProjectDetailModal({
       : chosen.gameVersions[0] || null
     : null;
   const effectiveLoader = chosen
-    ? !showAllVersions && defaultLoader !== "all" && chosen.loaders.includes(defaultLoader)
-      ? defaultLoader
-      : chosen.loaders[0] ?? null
+    ? effectiveMarketLoader(projectType, chosen.loaders, showAllVersions ? "all" : defaultLoader)
     : null;
 
   // Live recursive dependency resolution whenever chosen version changes!
@@ -963,7 +964,7 @@ export function ProjectDetailModal({
             <span className="mr-auto min-w-0 truncate text-[11px] text-[var(--text-muted)]">
               {chosen && projectType === "mod" && installDeps && selectedDepObjects.length > 0
                 ? `本次将安装主模组 + ${selectedDepObjects.length} 个勾选的前置模组`
-                : ""}
+                : saveHint}
             </span>
             <button type="button" disabled={installing} onClick={onClose} className="btn btn-ghost">
               关闭
@@ -974,7 +975,7 @@ export function ProjectDetailModal({
                   ? "数据目录已迁移，请先重启应用后再执行写入操作"
                   : missingVersionDirForPack && !installing
                     ? "请先选择具体的游戏版本"
-                    : null
+                    : saveHint
               }
             >
               <span className="inline-flex">

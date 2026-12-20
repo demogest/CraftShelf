@@ -126,7 +126,7 @@ export function DiscoverView() {
         mcVersion,
         loader,
         sortBy,
-      }) + (projectType === "modpack" ? `:${loader}` : ""),
+      }),
     [committedQuery, source, projectType, mcVersion, loader, sortBy],
   );
   const confirmedMaxPage =

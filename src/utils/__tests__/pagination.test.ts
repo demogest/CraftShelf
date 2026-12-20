@@ -162,7 +162,21 @@ describe("confirmedMaxPage empty-page capping", () => {
     assert.equal(info.isOutOfRangeEmptyPage, false);
   });
 
-  it("builds distinct search cache keys across all filter fields and normalizes non-mod loader", () => {
+  it("separates modpack pages by loader but ignores the loader for datapacks", () => {
+    const key = (projectType: string, loader: string) =>
+      buildSearchPaginationKey({
+        query: "world",
+        source: "all",
+        projectType,
+        mcVersion: "1.21.1",
+        loader,
+        sortBy: "downloads",
+      });
+    assert.notEqual(key("modpack", "fabric"), key("modpack", "forge"));
+    assert.equal(key("datapack", "fabric"), key("datapack", "forge"));
+  });
+
+  it("builds distinct search cache keys across active filter fields", () => {
     const base = buildSearchPaginationKey({
       query: "sodium",
       source: "all",

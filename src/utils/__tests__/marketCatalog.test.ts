@@ -3,9 +3,24 @@ import { test } from "node:test";
 import {
   canBatchInstall,
   datapackSaveTarget,
+  effectiveMarketLoader,
   matchesMarketFileMode,
   marketProjectModes,
 } from "../../types/index.ts";
+
+test("mod dependency resolution skips datapack tags when falling back to a loader", () => {
+  assert.equal(effectiveMarketLoader("mod", ["datapack", "fabric"], "all"), "fabric");
+  assert.equal(effectiveMarketLoader("mod", ["DataPack", "forge"], "quilt"), "forge");
+  assert.equal(effectiveMarketLoader("mod", ["datapack"], "all"), null);
+  assert.equal(effectiveMarketLoader("mod", [], "fabric"), null);
+});
+
+test("loader selection respects a supported preference and keeps datapack mode intact", () => {
+  const loaders = ["datapack", "fabric", "neoforge"];
+  assert.equal(effectiveMarketLoader("mod", loaders, "neoforge"), "neoforge");
+  assert.equal(effectiveMarketLoader("mod", loaders, "datapack"), "fabric");
+  assert.equal(effectiveMarketLoader("datapack", loaders, "all"), "datapack");
+});
 
 test("normal queues accept neither modpacks nor datapacks without a save picker", () => {
   for (const kind of ["modpack", "datapack"]) assert.equal(canBatchInstall(kind), false);

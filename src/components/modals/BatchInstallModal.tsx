@@ -14,7 +14,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { MarketProject, MarketVersionFile } from "../../types";
-import { canBatchInstall, marketProjectModes, matchesMarketFileMode } from "../../types";
+import { canBatchInstall, effectiveMarketLoader, marketProjectModes, matchesMarketFileMode } from "../../types";
 import { formatBytes } from "../../utils/format";
 import type { InstallTargetOption } from "../DiscoverView";
 import { Tooltip } from "../ui/Tooltip";
@@ -282,12 +282,9 @@ export function BatchInstallModal({
           trimmedMc && chosen.gameVersions.includes(trimmedMc)
             ? trimmedMc
             : chosen.gameVersions[0] || null;
-        const effectiveLoader =
-          row.project.projectType !== "mod"
-            ? null
-            : loader !== "all" && chosen.loaders.includes(loader)
-              ? loader
-              : chosen.loaders[0] ?? null;
+        const effectiveLoader = row.project.projectType === "mod"
+          ? effectiveMarketLoader("mod", chosen.loaders, loader)
+          : null;
 
         setRows((prev) =>
           prev.map((r) =>
