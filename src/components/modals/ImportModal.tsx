@@ -35,6 +35,7 @@ import type {
   RemoteMcVersion,
 } from "../../types";
 import { formatBytes, getLoaderStyle, joinPath } from "../../utils/format";
+import { classifyModpackInstallResult } from "../../utils/modpackOutcome";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ImportModalProps {
@@ -119,8 +120,16 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const [showLogs, setShowLogs] = useState(false);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const [result, setResult] = useState<InstallModpackResult | null>(null);
+  const [confirmLaunchWithIssues, setConfirmLaunchWithIssues] = useState(false);
   const [manualCompletedCount, setManualCompletedCount] = useState(0);
   const [completingManual, setCompletingManual] = useState(false);
+
+  const resultOutcome = useMemo(
+    () => (result ? classifyModpackInstallResult(result) : null),
+    [result],
+  );
+  const needsLaunchConfirmation =
+    resultOutcome !== null && resultOutcome.outcome !== "success";
 
   useEscapeKey(onClose, importing);
 
@@ -244,6 +253,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
     setImporting(true);
     setCancelling(false);
     setShowLogs(false);
+    setConfirmLaunchWithIssues(false);
     setInstallStartedAt(Date.now());
     try {
       const res = await installModpack({
@@ -294,6 +304,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
   const handleLaunchNow = async () => {
     if (!result?.rootPath || !result?.versionId) return;
+    if (needsLaunchConfirmation && !confirmLaunchWithIssues) return;
     const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
     const req = {
       rootPath: result.rootPath,
@@ -353,13 +364,39 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         {/* Header */}
         <div className="modal-header">
           <div className="flex items-start gap-3 min-w-0">
-            <div className="modal-icon bg-emerald-500/12 text-emerald-500">
-              {result ? <CheckCircle2 className="w-4 h-4" /> : <FolderUp className="w-4 h-4" />}
+            <div
+              className={`modal-icon ${
+                resultOutcome
+                  ? resultOutcome.outcome === "success"
+                    ? "bg-emerald-500/12 text-emerald-500"
+                    : resultOutcome.outcome === "failed"
+                      ? "bg-rose-500/12 text-[var(--danger)]"
+                      : "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                  : "bg-emerald-500/12 text-emerald-500"
+              }`}
+            >
+              {resultOutcome ? (
+                resultOutcome.outcome === "success" ? (
+                  <CheckCircle2 className="w-4 h-4" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4" />
+                )
+              ) : (
+                <FolderUp className="w-4 h-4" />
+              )}
             </div>
             <div className="min-w-0">
               <h2 id="import-modal-title" className="modal-title flex items-center gap-2">
                 <span className="truncate">
-                  {result ? "整合包部署完成" : "导入整合包"}
+                  {resultOutcome
+                    ? resultOutcome.outcome === "success"
+                      ? "整合包部署完成"
+                      : resultOutcome.outcome === "failed"
+                        ? "整合包部署失败"
+                        : resultOutcome.outcome === "partial_success"
+                          ? "整合包部分部署完成"
+                          : "整合包待手动补齐"
+                    : "导入整合包"}
                 </span>
                 <span className="badge badge-accent text-[10px] shrink-0">
                   {preview.formatLabel}
@@ -384,21 +421,45 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         </div>
 
         {/* Stage 3: Result View */}
-        {result ? (
+        {result && resultOutcome ? (
           <>
             <div className="modal-body space-y-4">
-              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+              <div
+                role={resultOutcome.outcome === "success" ? "status" : "alert"}
+                className={`p-3.5 rounded-xl border space-y-1.5 ${
+                  resultOutcome.outcome === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/25"
+                    : resultOutcome.outcome === "failed"
+                      ? "bg-rose-500/10 border-rose-500/30"
+                      : "bg-amber-500/10 border-amber-500/30"
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--accent-text)] flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4" />
-                    {result.mode === "deploy_version"
-                      ? `版本「${result.versionId}」已部署完毕`
-                      : `预设「${result.preset?.name}」已导入完成`}
+                  <span
+                    className={`font-semibold flex items-center gap-1.5 ${
+                      resultOutcome.outcome === "success"
+                        ? "text-[var(--accent-text)]"
+                        : resultOutcome.outcome === "failed"
+                          ? "text-[var(--danger)]"
+                          : "text-amber-700 dark:text-amber-300"
+                    }`}
+                  >
+                    {resultOutcome.outcome === "success" ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                    )}
+                    {resultOutcome.title}
                   </span>
                   <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
                     耗时 {(result.elapsedMs / 1000).toFixed(1)}s
                   </span>
                 </div>
+                {resultOutcome.outcome !== "success" && (
+                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                    {resultOutcome.description}
+                  </p>
+                )}
                 <p className="text-xs text-[var(--text-secondary)]">
                   内置 JAR 入库 <strong className="text-[var(--text-primary)]">{result.bundledModsInstalled}</strong> ·
                   本地复用 <strong className="text-[var(--text-primary)]">{result.reusedFromLibrary}</strong> ·
@@ -511,7 +572,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
               {/* Failed files */}
               {result.failedFiles.length > 0 && (
-                <div className="callout callout-warning space-y-1">
+                <div className="callout callout-danger space-y-1" role="alert">
                   <div className="font-medium">
                     {result.failedFiles.length} 个文件未能自动拉取：
                   </div>
@@ -524,6 +585,36 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                   </div>
                 </div>
               )}
+
+              {/* Explicit confirmation before launching with unresolved issues */}
+              {needsLaunchConfirmation &&
+                result.mode === "deploy_version" &&
+                result.versionId &&
+                result.rootPath && (
+                  <label className="well px-3 py-2.5 flex items-start gap-2.5 cursor-pointer text-xs border-amber-500/35 bg-amber-500/5">
+                    <input
+                      type="checkbox"
+                      checked={confirmLaunchWithIssues}
+                      onChange={(e) => setConfirmLaunchWithIssues(e.target.checked)}
+                      className="mt-0.5 accent-amber-500 shrink-0"
+                    />
+                    <span className="text-[var(--text-secondary)] leading-relaxed">
+                      我已了解仍有{" "}
+                      {resultOutcome.failedCount > 0 && (
+                        <strong className="text-[var(--danger)]">
+                          {resultOutcome.failedCount} 个失败文件
+                        </strong>
+                      )}
+                      {resultOutcome.failedCount > 0 && resultOutcome.manualRequiredCount > 0 && "、"}
+                      {resultOutcome.manualRequiredCount > 0 && (
+                        <strong className="text-amber-600 dark:text-amber-400">
+                          {resultOutcome.manualRequiredCount} 个待手动补齐模组
+                        </strong>
+                      )}
+                      ，仍确认忽略风险并直接启动游戏
+                    </span>
+                  </label>
+                )}
             </div>
 
             <div className="modal-footer">
@@ -538,19 +629,30 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                       setActiveView("versions");
                       onClose();
                     }}
-                    className="btn btn-secondary"
+                    className={needsLaunchConfirmation ? "btn btn-primary" : "btn btn-secondary"}
                   >
                     <Gamepad2 className="w-3.5 h-3.5" />
-                    查看游戏版本
+                    {needsLaunchConfirmation ? "前往处理游戏版本" : "查看游戏版本"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleLaunchNow()}
-                    className="btn btn-primary"
+                  <Tooltip
+                    content={
+                      needsLaunchConfirmation && !confirmLaunchWithIssues
+                        ? "请先勾选上方风险确认框后再启动"
+                        : null
+                    }
                   >
-                    <Play className="w-3.5 h-3.5" />
-                    立即启动游玩
-                  </button>
+                    <span className="inline-flex">
+                      <button
+                        type="button"
+                        disabled={needsLaunchConfirmation && !confirmLaunchWithIssues}
+                        onClick={() => void handleLaunchNow()}
+                        className={needsLaunchConfirmation ? "btn btn-secondary" : "btn btn-primary"}
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {needsLaunchConfirmation ? "仍要启动" : "立即启动游玩"}
+                      </button>
+                    </span>
+                  </Tooltip>
                 </>
               ) : result.preset ? (
                 <button

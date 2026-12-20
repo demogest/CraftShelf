@@ -27,6 +27,7 @@ import type { MarketProject, MarketSearchResult } from "../types";
 import { formatCount } from "../utils/format";
 import { isSupportedExternalLink } from "../utils/externalLinks";
 import { buildInstallTargetOptions, normalizeMarketLoader } from "../utils/installTargets";
+import { computePagination, getNextPage, getPrevPage } from "../utils/pagination";
 import { BatchInstallModal, projectQueueKey } from "./modals/BatchInstallModal";
 import { ProjectDetailModal } from "./modals/ProjectDetailModal";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -229,7 +230,17 @@ export function DiscoverView() {
   };
 
   const pageSize = 18;
-  const totalPages = result ? Math.max(1, Math.ceil(result.totalHits / pageSize)) : 1;
+  const pagination = useMemo(
+    () =>
+      computePagination({
+        page,
+        pageSize,
+        totalHits: result?.totalHits ?? 0,
+        itemCount: result?.items.length ?? 0,
+      }),
+    [page, result?.totalHits, result?.items.length],
+  );
+  const totalPages = pagination.displayTotalPages;
   const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
   const showHotChips = query.trim() === "" || searchFocused;
 
@@ -539,25 +550,56 @@ export function DiscoverView() {
             </div>
           </div>
         ) : !result || result.items.length === 0 ? (
-          <div className="empty-state py-16">
-            <div className="empty-state-icon">
-              <Compass />
+          pagination.isOutOfRangeEmptyPage ? (
+            <div className="empty-state py-16" role="status">
+              <div className="empty-state-icon">
+                <Compass />
+              </div>
+              <p className="empty-state-title">第 {page} 页暂无结果</p>
+              <p className="max-w-sm">
+                聚合搜索的总页数可能随数据源变化（当前可用约 {totalPages} 页），你可以返回上一可用页重新浏览。
+              </p>
+              <div className="flex items-center gap-2 mt-1">
+                <button
+                  type="button"
+                  onClick={() => setPage(pagination.fallbackPage)}
+                  className="btn btn-primary"
+                >
+                  <ChevronLeft />
+                  返回第 {pagination.fallbackPage} 页
+                </button>
+                {pagination.fallbackPage > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setPage(1)}
+                    className="btn btn-secondary"
+                  >
+                    回到第 1 页
+                  </button>
+                )}
+              </div>
             </div>
-            <p className="empty-state-title">未找到符合条件的资源</p>
-            <p className="max-w-sm">
-              试试清空版本号筛选、更换关键词，或在「设置 → 下载与服务」中配置 CurseForge API Key。
-            </p>
-            {!hasCfKey && (
-              <button
-                type="button"
-                onClick={() => openSettings("downloads")}
-                className="btn btn-secondary mt-1"
-              >
-                <KeyRound />
-                配置 CurseForge Key
-              </button>
-            )}
-          </div>
+          ) : (
+            <div className="empty-state py-16">
+              <div className="empty-state-icon">
+                <Compass />
+              </div>
+              <p className="empty-state-title">未找到符合条件的资源</p>
+              <p className="max-w-sm">
+                试试清空版本号筛选、更换关键词，或在「设置 → 下载与服务」中配置 CurseForge API Key。
+              </p>
+              {!hasCfKey && (
+                <button
+                  type="button"
+                  onClick={() => openSettings("downloads")}
+                  className="btn btn-secondary mt-1"
+                >
+                  <KeyRound />
+                  配置 CurseForge Key
+                </button>
+              )}
+            </div>
+          )
         ) : (
           <>
             <div className="grid grid-cols-1 @[580px]:grid-cols-2 @[920px]:grid-cols-3 gap-2.5">
@@ -747,8 +789,8 @@ export function DiscoverView() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={!pagination.hasPrev}
+                  onClick={() => setPage((p) => getPrevPage(p, totalPages))}
                   className="btn btn-secondary"
                 >
                   <ChevronLeft />
@@ -756,8 +798,8 @@ export function DiscoverView() {
                 </button>
                 <button
                   type="button"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => p + 1)}
+                  disabled={!pagination.hasNext}
+                  onClick={() => setPage((p) => getNextPage(p, totalPages, pagination.hasNext))}
                   className="btn btn-secondary"
                 >
                   下一页

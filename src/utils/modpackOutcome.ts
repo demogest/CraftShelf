@@ -1,0 +1,177 @@
+import type { InstallModpackResult } from "../types";
+
+export type ModpackInstallOutcome =
+  | "success"
+  | "partial_success"
+  | "manual_required"
+  | "cancelled"
+  | "failed";
+
+export interface ModpackOutcomeSummary {
+  outcome: ModpackInstallOutcome;
+  title: string;
+  description: string;
+  toastType: "success" | "info" | "error";
+  toastMessage: string;
+  requiresUserReview: boolean;
+  shouldOfferDirectLaunch: boolean;
+  failedCount: number;
+  manualRequiredCount: number;
+}
+
+export function isModpackCancelError(error: unknown): boolean {
+  if (error === null || error === undefined) return false;
+  const msg = String(error).trim();
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return msg.includes("已取消") || lower.includes("cancel") || lower.includes("aborted");
+}
+
+function getTargetLabel(result: InstallModpackResult): string {
+  if (result.mode === "deploy_version" && result.versionId) {
+    return `整合包「${result.versionId}」`;
+  }
+  if (result.preset?.name) {
+    return `预设「${result.preset.name}」`;
+  }
+  return "整合包";
+}
+
+function hasAnyInstalledContent(result: InstallModpackResult): boolean {
+  return (
+    result.bundledModsInstalled > 0 ||
+    result.reusedFromLibrary > 0 ||
+    result.downloadedMods > 0 ||
+    result.overridesExtracted > 0 ||
+    Boolean(result.versionId) ||
+    Boolean(result.preset)
+  );
+}
+
+export function classifyModpackInstallResult(
+  result: InstallModpackResult | null,
+  error?: unknown,
+): ModpackOutcomeSummary {
+  if (error !== undefined && error !== null) {
+    const rawMsg = String(error).trim() || "未知错误";
+    if (isModpackCancelError(error)) {
+      return {
+        outcome: "cancelled",
+        title: "已取消整合包部署",
+        description: rawMsg,
+        toastType: "info",
+        toastMessage: rawMsg,
+        requiresUserReview: false,
+        shouldOfferDirectLaunch: false,
+        failedCount: 0,
+        manualRequiredCount: 0,
+      };
+    }
+    return {
+      outcome: "failed",
+      title: "整合包部署失败",
+      description: rawMsg,
+      toastType: "error",
+      toastMessage: `整合包安装失败: ${rawMsg}`,
+      requiresUserReview: true,
+      shouldOfferDirectLaunch: false,
+      failedCount: 0,
+      manualRequiredCount: 0,
+    };
+  }
+
+  if (!result) {
+    return {
+      outcome: "failed",
+      title: "整合包部署失败",
+      description: "未收到有效的部署结果。",
+      toastType: "error",
+      toastMessage: "整合包安装失败: 未收到有效的部署结果",
+      requiresUserReview: true,
+      shouldOfferDirectLaunch: false,
+      failedCount: 0,
+      manualRequiredCount: 0,
+    };
+  }
+
+  const failedCount = result.failedFiles?.length ?? 0;
+  const manualRequiredCount = result.manualRequiredMods?.length ?? 0;
+  const targetLabel = getTargetLabel(result);
+
+  if (failedCount > 0 && manualRequiredCount === 0 && !hasAnyInstalledContent(result)) {
+    return {
+      outcome: "failed",
+      title: "整合包部署失败",
+      description: `全部 ${failedCount} 个文件处理失败，未能完成安装。`,
+      toastType: "error",
+      toastMessage: `${targetLabel}安装失败：${failedCount} 个文件未能处理`,
+      requiresUserReview: true,
+      shouldOfferDirectLaunch: false,
+      failedCount,
+      manualRequiredCount,
+    };
+  }
+
+  if (failedCount > 0) {
+    const details =
+      manualRequiredCount > 0
+        ? `有 ${failedCount} 个文件拉取失败，且另有 ${manualRequiredCount} 个受限模组待手动补齐`
+        : `有 ${failedCount} 个文件未能自动拉取`;
+    return {
+      outcome: "partial_success",
+      title:
+        result.mode === "deploy_version" && result.versionId
+          ? `版本「${result.versionId}」部分部署完成`
+          : `${targetLabel}部分导入完成`,
+      description: `${details}。请先核查下方清单，确认无缺失关键模组后再启动游戏。`,
+      toastType: "info",
+      toastMessage: `${targetLabel}部分完成：${details}`,
+      requiresUserReview: true,
+      shouldOfferDirectLaunch: false,
+      failedCount,
+      manualRequiredCount,
+    };
+  }
+
+  if (manualRequiredCount > 0) {
+    return {
+      outcome: "manual_required",
+      title: "需要手动补齐受限模组",
+      description: `仍有 ${manualRequiredCount} 个受限模组需手动下载并补齐，直接启动可能导致缺少模组或崩溃。`,
+      toastType: "info",
+      toastMessage: `${targetLabel}已导入，但有 ${manualRequiredCount} 个受限模组待手动补齐`,
+      requiresUserReview: true,
+      shouldOfferDirectLaunch: false,
+      failedCount,
+      manualRequiredCount,
+    };
+  }
+
+  if (result.mode === "deploy_version" && result.versionId) {
+    return {
+      outcome: "success",
+      title: `版本「${result.versionId}」已部署完毕`,
+      description: "所有整合包文件已完整部署，可直接启动游玩。",
+      toastType: "success",
+      toastMessage: `整合包「${result.versionId}」已部署完成`,
+      requiresUserReview: false,
+      shouldOfferDirectLaunch: true,
+      failedCount: 0,
+      manualRequiredCount: 0,
+    };
+  }
+
+  return {
+    outcome: "success",
+    title: result.preset?.name ? `预设「${result.preset.name}」已导入完成` : "整合包已导入完成",
+    description: "所有模组已完整导入。",
+    toastType: "success",
+    toastMessage: result.preset
+      ? `已导入预设「${result.preset.name}」（内置 ${result.bundledModsInstalled}，复用 ${result.reusedFromLibrary}，下载 ${result.downloadedMods}）`
+      : "整合包已导入完成",
+    requiresUserReview: false,
+    shouldOfferDirectLaunch: true,
+    failedCount: 0,
+    manualRequiredCount: 0,
+  };
+}

@@ -14,6 +14,12 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { ModUpdateItem, PresetSummary } from "../../types";
 import { formatBytes } from "../../utils/format";
+import {
+  createCheckingState,
+  resolveUpdateCheckError,
+  resolveUpdateCheckSuccess,
+  type UpdateCheckState,
+} from "../../utils/updateCheckState";
 import { Tooltip } from "../ui/Tooltip";
 
 interface UpdateModsModalProps {
@@ -25,14 +31,19 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
   const pushToast = useAppStore((s) => s.pushToast);
   const setProgress = useAppStore((s) => s.setProgress);
   const refreshAll = useAppStore((s) => s.refreshAll);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
-  const [checking, setChecking] = useState(true);
-  const [updates, setUpdates] = useState<ModUpdateItem[]>([]);
+  const [checkState, setCheckState] = useState<UpdateCheckState<ModUpdateItem>>(() =>
+    createCheckingState<ModUpdateItem>(),
+  );
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [applying, setApplying] = useState(false);
   const [failedWarnings, setFailedWarnings] = useState<string[]>([]);
   const [checkNonce, setCheckNonce] = useState(0);
   const mountedRef = useRef(true);
+
+  const checking = checkState.status === "checking";
+  const updates = checkState.updates;
 
   useEscapeKey(onClose, applying);
 
@@ -45,20 +56,23 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
 
   useEffect(() => {
     let cancelled = false;
-    setChecking(true);
+    setCheckState(createCheckingState<ModUpdateItem>());
+    setSelected(new Set());
     setFailedWarnings([]);
     api
       .checkPresetUpdates(preset.id)
       .then((list) => {
         if (cancelled) return;
-        setUpdates(list);
-        setSelected(new Set(list.map((u) => u.modHash)));
+        const resolved = resolveUpdateCheckSuccess(list);
+        setCheckState(resolved);
+        setSelected(new Set(resolved.updates.map((u) => u.modHash)));
       })
       .catch((e) => {
-        if (!cancelled) pushToast("error", `检查更新失败: ${String(e)}`);
-      })
-      .finally(() => {
-        if (!cancelled) setChecking(false);
+        if (cancelled) return;
+        const resolved = resolveUpdateCheckError<ModUpdateItem>(e);
+        setCheckState(resolved);
+        setSelected(new Set());
+        pushToast("error", `检查更新失败: ${resolved.error}`);
       });
     return () => {
       cancelled = true;
@@ -75,6 +89,10 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
   };
 
   const handleApply = async () => {
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再升级模组");
+      return;
+    }
     const picked = updates
       .filter((u) => selected.has(u.modHash))
       .map((u) => ({
@@ -151,12 +169,30 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
         </div>
 
         <div className="modal-body">
-          {checking ? (
+          {checkState.status === "checking" ? (
             <div className="empty-state py-12" role="status">
               <Loader2 className="w-6 h-6 animate-spin text-[var(--accent)]" />
               <span>正在计算本地模组 SHA-512 并查询最新版本...</span>
             </div>
-          ) : updates.length === 0 ? (
+          ) : checkState.status === "error" ? (
+            <div className="empty-state py-10" role="alert">
+              <div className="empty-state-icon bg-rose-500/12 border-rose-500/25 text-[var(--danger)]">
+                <AlertTriangle />
+              </div>
+              <div className="empty-state-title">检查模组更新失败</div>
+              <p className="text-[11px] max-w-md text-[var(--text-secondary)] break-words leading-relaxed">
+                {checkState.error}
+              </p>
+              <button
+                type="button"
+                onClick={() => setCheckNonce((n) => n + 1)}
+                className="btn btn-primary mt-1"
+              >
+                <RefreshCw />
+                重试检查
+              </button>
+            </div>
+          ) : checkState.status === "up_to_date" ? (
             <div className="empty-state">
               <div className="empty-state-icon bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)]">
                 <CheckCircle2 />
@@ -259,7 +295,7 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
         </div>
 
         <div className="modal-footer">
-          {updates.length > 0 && !checking && (
+          {checkState.status === "has_updates" && !checking && (
             <span className="mr-auto text-[11px] text-[var(--text-muted)] tabular-nums">
               已选 {selected.size} 项 · 可升级 {updates.length} 项
             </span>
@@ -267,12 +303,20 @@ export function UpdateModsModal({ preset, onClose }: UpdateModsModalProps) {
           <button type="button" onClick={onClose} className="btn btn-ghost">
             关闭
           </button>
-          {updates.length > 0 && (
-            <Tooltip content={selected.size === 0 && !applying ? "请至少勾选一个模组" : null}>
+          {checkState.status === "has_updates" && (
+            <Tooltip
+              content={
+                migrationPendingRestart
+                  ? "数据目录已迁移，请先重启应用后再执行写入操作"
+                  : selected.size === 0 && !applying
+                    ? "请至少勾选一个模组"
+                    : null
+              }
+            >
               <span className="inline-flex">
                 <button
                   type="button"
-                  disabled={applying || selected.size === 0}
+                  disabled={applying || selected.size === 0 || Boolean(migrationPendingRestart)}
                   onClick={() => void handleApply()}
                   className="btn btn-primary"
                 >

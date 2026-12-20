@@ -102,6 +102,8 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
   const openAppUpdateModal = useAppStore((s) => s.openAppUpdateModal);
   const clearIgnoredAppUpdate = useAppStore((s) => s.clearIgnoredAppUpdate);
   const saveUpdateSettings = useAppStore((s) => s.saveUpdateSettings);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
+  const setMigrationPendingRestart = useAppStore((s) => s.setMigrationPendingRestart);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
 
@@ -123,8 +125,8 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
 
   // Storage tab state
   const [migrating, setMigrating] = useState(false);
-  const [migratedPath, setMigratedPath] = useState<string | null>(null);
   const [confirmRestartWithGames, setConfirmRestartWithGames] = useState(false);
+  const migrationLocked = Boolean(migrationPendingRestart);
 
   // Updates tab state
   const [updateChannel, setUpdateChannel] = useState<"stable" | "ci">(() =>
@@ -278,6 +280,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
   };
 
   const handleMigrateDataDir = async (usePortable: boolean) => {
+    if (migrationLocked) return;
     let targetDir: string | null = null;
     if (!usePortable) {
       targetDir = await api.pickFolder("选择新的 CraftShelf 数据与模组仓库目录（可放在 D:/E: 盘）");
@@ -286,10 +289,11 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     setMigrating(true);
     try {
       const res = await api.migrateDataDir(targetDir, usePortable);
-      setMigratedPath(res.newDataDir);
+      setMigrationPendingRestart(res);
       pushToast(
-        "success",
-        `已迁移 ${res.copiedFiles} 个仓库与数据库文件至 ${res.newDataDir}，点击「立即重启」即可生效`,
+        "info",
+        `已迁移 ${res.copiedFiles} 个仓库与数据库文件至 ${res.newDataDir}，已暂停当前会话写入，请点击「立即重启」生效`,
+        { durationMs: 8000 },
       );
     } catch (e) {
       pushToast("error", `迁移失败: ${String(e)}`);
@@ -860,7 +864,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                     </button>
                     <button
                       type="button"
-                      disabled={savingLaunch}
+                      disabled={savingLaunch || migrationLocked}
                       onClick={() => void handleSaveLaunchProfile()}
                       className="btn btn-primary"
                     >
@@ -896,13 +900,13 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                         placeholder="例如：C:\Users\...\AppData\Roaming\.minecraft\mods"
                         className="input h-8 flex-1 min-w-0 font-mono text-[11px]"
                       />
-                      <button type="button" onClick={() => void handleBrowse()} className="btn btn-secondary">
+                      <button type="button" disabled={migrationLocked} onClick={() => void handleBrowse()} className="btn btn-secondary">
                         <FolderOpen />
                         浏览...
                       </button>
                       <button
                         type="button"
-                        disabled={!dirInput.trim()}
+                        disabled={!dirInput.trim() || migrationLocked}
                         onClick={() => void handleSaveManual()}
                         className="btn btn-primary"
                       >
@@ -998,7 +1002,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                       <span className="inline-flex shrink-0">
                         <button
                           type="button"
-                          disabled={scanning || !dirInput.trim()}
+                          disabled={scanning || !dirInput.trim() || migrationLocked}
                           onClick={() => void handleScanIntoPreset()}
                           className="btn btn-secondary"
                         >
@@ -1191,7 +1195,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                       <div className="flex items-center gap-2 flex-wrap">
                         <button
                           type="button"
-                          disabled={migrating}
+                          disabled={migrating || migrationLocked}
                           onClick={() => void handleMigrateDataDir(true)}
                           className="btn btn-soft"
                         >
@@ -1200,7 +1204,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                         </button>
                         <button
                           type="button"
-                          disabled={migrating}
+                          disabled={migrating || migrationLocked}
                           onClick={() => void handleMigrateDataDir(false)}
                           className="btn btn-secondary"
                         >
@@ -1209,13 +1213,22 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                         </button>
                       </div>
 
-                      {migratedPath && (
-                        <div className="callout callout-success flex-col gap-2" role="status">
+                      {migrationPendingRestart && (
+                        <div className="callout callout-warning flex-col gap-2" role="alert">
                           <div className="w-full flex items-center justify-between gap-3">
-                            <span className="flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--accent-text)]">
-                              <CheckCircle2 className="w-4 h-4 shrink-0" />
-                              <span className="truncate" title={migratedPath}>
-                                已迁至：{migratedPath}（重启后切换生效）
+                            <span className="flex items-start gap-1.5 min-w-0 text-[11px] text-[var(--text-primary)]">
+                              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--warning)]" />
+                              <span className="min-w-0 space-y-0.5">
+                                <span className="block font-semibold">
+                                  已迁移待重启 · 当前会话已暂停写入操作
+                                </span>
+                                <span
+                                  className="block truncate font-mono text-[10px] text-[var(--text-secondary)]"
+                                  title={migrationPendingRestart.newDataDir}
+                                >
+                                  新目录：{migrationPendingRestart.newDataDir}（已复制{" "}
+                                  {migrationPendingRestart.copiedFiles} 个文件）
+                                </span>
                               </span>
                             </span>
                             <button
@@ -1231,6 +1244,9 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                               {confirmRestartWithGames ? "确认强制重启" : "立即重启生效"}
                             </button>
                           </div>
+                          <p className="w-full text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                            为防止数据继续写入旧目录导致不一致，重启前已锁定预设、模组库与配置写入。
+                          </p>
                           {runningGames.length > 0 && (
                             <div className="w-full flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300">
                               <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
