@@ -339,9 +339,16 @@ export const api = {
     invoke<ProtocolHandlerStatus>("register_protocol_handler", { scheme }),
   unregisterProtocolHandler: (scheme: string) =>
     invoke<ProtocolHandlerStatus>("unregister_protocol_handler", { scheme }),
+  getMrpackAssociationStatus: () =>
+    invoke<ProtocolHandlerStatus>("get_mrpack_association_status"),
+  registerMrpackAssociation: () =>
+    invoke<ProtocolHandlerStatus>("register_mrpack_association"),
+  unregisterMrpackAssociation: () =>
+    invoke<ProtocolHandlerStatus>("unregister_mrpack_association"),
   setProtocolPromptDismissed: (dismissed: boolean) =>
     invoke<AppConfig>("set_protocol_prompt_dismissed", { dismissed }),
   takePendingDeepLinks: () => invoke<string[]>("take_pending_deep_links"),
+  takePendingModpackFiles: () => invoke<string[]>("take_pending_modpack_files"),
   resolveExternalLink: (url: string) => invoke<ResolvedExternalLink>("resolve_external_link", { url }),
   listVersionSaves: (versionDir: string) => invoke<WorldSaveInfo[]>("list_version_saves", { versionDir }),
   downloadMarketModpack: (req: DownloadMarketModpackRequest) =>
@@ -504,6 +511,8 @@ export const api = {
     listen<ProgressEvent>("task-progress", (e) => handler(e.payload)),
   onDeepLinkReceived: (handler: (url: string) => void): Promise<UnlistenFn> =>
     listen<string>("deep-link-received", (e) => handler(e.payload)),
+  onModpackFileReceived: (handler: (filePath: string) => void): Promise<UnlistenFn> =>
+    listen<string>("modpack-file-received", (e) => handler(e.payload)),
   onGameLog: (handler: (evt: GameLogEvent) => void): Promise<UnlistenFn> =>
     listen<GameLogEvent>("game-log", (e) => handler(e.payload)),
   onGameExit: (handler: (evt: GameExitEvent) => void): Promise<UnlistenFn> =>

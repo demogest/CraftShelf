@@ -764,7 +764,14 @@ export interface DependencyPlan {
 
 export interface ProtocolHandlerStatus {
   scheme: string;
-  state: "registered_current" | "registered_stale" | "owned_by_other" | "unregistered" | "unsupported_os" | string;
+  state:
+    | "registered_current"
+    | "registered_stale"
+    | "owned_by_other"
+    | "unregistered"
+    | "bundle_managed"
+    | "unsupported_os"
+    | string;
   currentCommand: string | null;
   ownerLabel: string | null;
   hasBackup: boolean;

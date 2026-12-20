@@ -1,0 +1,210 @@
+name: CraftShelf Cross-Platform CI
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      package_bundles:
+        description: "Build platform installer bundles (macOS app/dmg, Linux deb/appimage)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build-and-verify:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos-arm64
+            label: Build & Verify (macOS Apple Silicon)
+            bundles: app,dmg
+            bundle_glob: |
+              src-tauri/target/release/bundle/dmg/*.dmg
+              src-tauri/target/release/bundle/macos/*.app
+          - os: ubuntu-22.04
+            platform: linux-x64
+            label: Build & Verify (Ubuntu 22.04 x64)
+            bundles: deb,appimage
+            bundle_glob: |
+              src-tauri/target/release/bundle/deb/*.deb
+              src-tauri/target/release/bundle/appimage/*.AppImage
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsecret-tools \
+            gnome-keyring \
+            dbus-x11 \
+            patchelf \
+            libfuse2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Validate version consistency
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag") {
+            pwsh -NoProfile -File scripts/check-version.ps1 -ExpectedTag $env:GITHUB_REF_NAME
+          } else {
+            pwsh -NoProfile -File scripts/check-version.ps1
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Check Rust formatting (non-blocking)
+        continue-on-error: true
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets
+
+      - name: Run Rust unit tests
+        if: runner.os != 'Linux'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Run Rust unit tests (Linux with headless Secret Service)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${RUNNER_TEMP}/xdg-runtime}"
+          mkdir -p "${XDG_RUNTIME_DIR}" "${HOME}/.local/share/keyrings"
+          chmod 700 "${XDG_RUNTIME_DIR}"
+          if command -v setcap >/dev/null 2>&1; then
+            sudo setcap -r /usr/bin/gnome-keyring-daemon || true
+          fi
+          dbus-run-session -- bash -euo pipefail -c '
+            set +u
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets)"
+            eval "$(printf "\n" | gnome-keyring-daemon --start --components=secrets)"
+            export GNOME_KEYRING_CONTROL="${GNOME_KEYRING_CONTROL:-}"
+            set -u
+            printf "ci-smoke" | secret-tool store --label="CraftShelf CI Smoke" application craftshelf_ci smoke 1
+            test "$(secret-tool lookup application craftshelf_ci smoke 1)" = "ci-smoke"
+            secret-tool clear application craftshelf_ci smoke 1
+            cargo test --manifest-path src-tauri/Cargo.toml --locked
+          '
+
+      - name: Resolve packaging mode
+        id: pkg_mode
+        run: |
+          SHOULD_BUNDLE="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            SHOULD_BUNDLE="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.package_bundles }}" == "true" ]]; then
+            SHOULD_BUNDLE="true"
+          fi
+          if [[ "${RUNNER_OS}" == "macOS" && ! -f "src-tauri/icons/icon.icns" ]]; then
+            if [[ "${SHOULD_BUNDLE}" == "true" ]]; then
+              echo "::warning::src-tauri/icons/icon.icns is missing; switching macOS job to --no-bundle build verification (no installer bundle produced)."
+            fi
+            SHOULD_BUNDLE="false"
+          fi
+          echo "should_bundle=${SHOULD_BUNDLE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build Tauri installer bundles
+        if: steps.pkg_mode.outputs.should_bundle == 'true'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CRAFTSHELF_UPDATER_PUBLIC_KEY}" ]]; then
+            unset CRAFTSHELF_UPDATER_PUBLIC_KEY
+          fi
+          if [[ -z "${CRAFTSHELF_UPDATER_REPO}" ]]; then
+            unset CRAFTSHELF_UPDATER_REPO
+          fi
+          npm run tauri -- build --ci --bundles "${{ matrix.bundles }}" -- --locked
+
+      - name: Verify Tauri release build (--no-bundle)
+        if: steps.pkg_mode.outputs.should_bundle != 'true'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CRAFTSHELF_UPDATER_PUBLIC_KEY}" ]]; then
+            unset CRAFTSHELF_UPDATER_PUBLIC_KEY
+          fi
+          if [[ -z "${CRAFTSHELF_UPDATER_REPO}" ]]; then
+            unset CRAFTSHELF_UPDATER_REPO
+          fi
+          npm run tauri -- build --ci --no-bundle -- --locked
+
+      - name: Upload build bundles
+        if: steps.pkg_mode.outputs.should_bundle == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: craftshelf-${{ matrix.platform }}
+          path: ${{ matrix.bundle_glob }}
+          if-no-files-found: error
+          retention-days: 14

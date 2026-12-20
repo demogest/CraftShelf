@@ -7,11 +7,15 @@ pub mod models;
 #[cfg(test)]
 mod tests;
 
+use crate::core::env_detector::display_path;
 use crate::core::game_launcher::RunningGameRegistry;
-use crate::core::protocol_handler::extract_deep_link_from_args;
+use crate::core::protocol_handler::{
+    extract_launch_payload_from_args, extract_launch_payload_from_args_with_cwd, LaunchPayload,
+};
 use crate::core::storage::{resolve_effective_data_dir, CasStorage};
 use crate::db::Database;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
@@ -24,7 +28,9 @@ pub struct AppState {
     pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub pending_deep_links: Arc<Mutex<VecDeque<String>>>,
+    pub pending_modpack_files: Arc<Mutex<VecDeque<String>>>,
     pub frontend_ready: Arc<AtomicBool>,
+    pub modpack_frontend_ready: Arc<AtomicBool>,
     pub market_modpack_download_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub version_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub addon_attach_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -35,30 +41,53 @@ pub struct AppState {
 pub fn run() {
     // The single-instance callback may arrive before setup manages AppState.
     let pending_deep_links = Arc::new(Mutex::new(VecDeque::new()));
+    let pending_modpack_files = Arc::new(Mutex::new(VecDeque::new()));
     let frontend_ready = Arc::new(AtomicBool::new(false));
+    let modpack_frontend_ready = Arc::new(AtomicBool::new(false));
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = {
         let pending = pending_deep_links.clone();
+        let pending_packs = pending_modpack_files.clone();
         let ready = frontend_ready.clone();
+        let packs_ready = modpack_frontend_ready.clone();
         builder.plugin(tauri_plugin_single_instance::init(
-            move |app, argv, _cwd| {
+            move |app, argv, cwd| {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
-                if let Some(url) = extract_deep_link_from_args(argv.into_iter().skip(1)) {
-                    // Serialize the readiness check with the initial drain.
-                    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if ready.load(std::sync::atomic::Ordering::Acquire) {
-                        drop(queue);
-                        if let Err(err) = app.emit("deep-link-received", url) {
-                            eprintln!("发送深链事件失败: {err}");
+                let cwd_path = (!cwd.trim().is_empty()).then(|| Path::new(cwd.as_str()));
+                match extract_launch_payload_from_args_with_cwd(
+                    argv.into_iter().skip(1),
+                    cwd_path,
+                ) {
+                    Some(LaunchPayload::DeepLink(url)) => {
+                        // Serialize the readiness check with the initial drain.
+                        let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if ready.load(std::sync::atomic::Ordering::Acquire) {
+                            drop(queue);
+                            if let Err(err) = app.emit("deep-link-received", url) {
+                                eprintln!("发送深链事件失败: {err}");
+                            }
+                        } else {
+                            queue.push_back(url);
                         }
-                    } else {
-                        queue.push_back(url);
                     }
+                    Some(LaunchPayload::ModpackFile(path)) => {
+                        let file_path = display_path(&path);
+                        let mut queue = pending_packs.lock().unwrap_or_else(|e| e.into_inner());
+                        if packs_ready.load(std::sync::atomic::Ordering::Acquire) {
+                            drop(queue);
+                            if let Err(err) = app.emit("modpack-file-received", file_path) {
+                                eprintln!("发送整合包文件事件失败: {err}");
+                            }
+                        } else {
+                            queue.push_back(file_path);
+                        }
+                    }
+                    None => {}
                 }
             },
         ))
@@ -67,8 +96,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
-            if let Some(url) = extract_deep_link_from_args(std::env::args().skip(1)) {
-                pending_deep_links.lock().unwrap_or_else(|e| e.into_inner()).push_front(url);
+            match extract_launch_payload_from_args(std::env::args().skip(1)) {
+                Some(LaunchPayload::DeepLink(url)) => {
+                    pending_deep_links
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_front(url);
+                }
+                Some(LaunchPayload::ModpackFile(path)) => {
+                    pending_modpack_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_front(display_path(&path));
+                }
+                None => {}
             }
             let default_app_data = app
                 .path()
@@ -127,7 +168,9 @@ pub fn run() {
                 ms_login_cancel: Arc::new(Mutex::new(None)),
                 app_update_cancel: Arc::new(Mutex::new(None)),
                 pending_deep_links,
+                pending_modpack_files,
                 frontend_ready,
+                modpack_frontend_ready,
                 market_modpack_download_cancel: Arc::new(Mutex::new(None)),
                 version_install_cancel: Arc::new(Mutex::new(None)),
                 addon_attach_cancel: Arc::new(Mutex::new(None)),
@@ -280,8 +323,12 @@ pub fn run() {
             commands::protocol::get_protocol_handler_statuses,
             commands::protocol::register_protocol_handler,
             commands::protocol::unregister_protocol_handler,
+            commands::protocol::get_mrpack_association_status,
+            commands::protocol::register_mrpack_association,
+            commands::protocol::unregister_mrpack_association,
             commands::protocol::set_protocol_prompt_dismissed,
             commands::protocol::take_pending_deep_links,
+            commands::protocol::take_pending_modpack_files,
             commands::protocol::resolve_external_link,
             commands::market::list_version_saves,
             commands::market::download_market_modpack,

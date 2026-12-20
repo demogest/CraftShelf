@@ -87,19 +87,27 @@ pub fn builtin_ms_client_id() -> Option<&'static str> {
 
 /// Atomically encrypt and persist the user's CurseForge API key (or clear both encrypted & legacy keys).
 pub fn set_curseforge_api_key(db: &Database, api_key: Option<&str>) -> AppResult<()> {
-    match api_key.map(str::trim).filter(|s| !s.is_empty()) {
+    let previous = db.get_setting(SETTING_CURSEFORGE_API_KEY_ENC)?;
+    let new_encrypted = match api_key.map(str::trim).filter(|s| !s.is_empty()) {
         Some(plain) => {
             let encrypted = auth_crypto::encrypt_secret(plain)?;
             db.set_settings_atomic(&[
                 (SETTING_CURSEFORGE_API_KEY_ENC, Some(&encrypted)),
                 (SETTING_CURSEFORGE_API_KEY_LEGACY, None),
             ])?;
+            Some(encrypted)
         }
         None => {
             db.set_settings_atomic(&[
                 (SETTING_CURSEFORGE_API_KEY_ENC, None),
                 (SETTING_CURSEFORGE_API_KEY_LEGACY, None),
             ])?;
+            None
+        }
+    };
+    if let Some(old) = previous.as_deref() {
+        if new_encrypted.as_deref() != Some(old) {
+            let _ = auth_crypto::delete_secret(old);
         }
     }
     Ok(())

@@ -108,6 +108,7 @@ interface AppStore {
   pendingImportPreview: ImportPreview | null;
   pendingModpackPreview: ModpackPreview | null;
   protocolStatuses: ProtocolHandlerStatus[];
+  mrpackAssocStatus: ProtocolHandlerStatus | null;
   showLinkImportModal: boolean;
   activeExternalLink: ResolvedExternalLink | null;
   resolvingExternalUrl: string | null;
@@ -244,6 +245,9 @@ interface AppStore {
   refreshProtocolStatuses: () => Promise<void>;
   registerProtocolHandler: (scheme: string) => Promise<boolean>;
   unregisterProtocolHandler: (scheme: string) => Promise<boolean>;
+  refreshMrpackAssocStatus: () => Promise<void>;
+  registerMrpackAssociation: () => Promise<boolean>;
+  unregisterMrpackAssociation: () => Promise<boolean>;
   setProtocolPromptDismissed: (dismissed: boolean) => Promise<boolean>;
   openProtocolPrompt: () => void;
   closeProtocolPrompt: () => void;
@@ -413,6 +417,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pendingImportPreview: null,
   pendingModpackPreview: null,
   protocolStatuses: [],
+  mrpackAssocStatus: null,
   showLinkImportModal: false,
   activeExternalLink: null,
   resolvingExternalUrl: null,
@@ -1202,6 +1207,31 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   registerProtocolHandler: (scheme) => changeProtocolHandler(scheme, true),
   unregisterProtocolHandler: (scheme) => changeProtocolHandler(scheme, false),
+  refreshMrpackAssocStatus: async () => {
+    try {
+      set({ mrpackAssocStatus: await api.getMrpackAssociationStatus() });
+    } catch (e) {
+      get().pushToast("error", `读取 .mrpack 文件关联状态失败：${String(e)}`);
+    }
+  },
+  registerMrpackAssociation: async () => {
+    try {
+      set({ mrpackAssocStatus: await api.registerMrpackAssociation() });
+      return true;
+    } catch (e) {
+      get().pushToast("error", `关联 .mrpack 文件失败：${String(e)}`);
+      return false;
+    }
+  },
+  unregisterMrpackAssociation: async () => {
+    try {
+      set({ mrpackAssocStatus: await api.unregisterMrpackAssociation() });
+      return true;
+    } catch (e) {
+      get().pushToast("error", `取消 .mrpack 文件关联失败：${String(e)}`);
+      return false;
+    }
+  },
   setProtocolPromptDismissed: async (dismissed) => {
     if (get().migrationPendingRestart) {
       get().pushToast("info", MIGRATION_LOCK_MESSAGE);
