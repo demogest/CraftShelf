@@ -35,6 +35,11 @@ import type {
   RemoteMcVersion,
 } from "../../types";
 import { formatBytes, getLoaderStyle, joinPath } from "../../utils/format";
+import {
+  classifyModpackInstallResult,
+  getManualModKey,
+  reconcileManualModCompletion,
+} from "../../utils/modpackOutcome";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ImportModalProps {
@@ -89,6 +94,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const selectPreset = useAppStore((s) => s.selectPreset);
   const pushToast = useAppStore((s) => s.pushToast);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const activeRoot =
     gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
@@ -119,8 +125,41 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const [showLogs, setShowLogs] = useState(false);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const [result, setResult] = useState<InstallModpackResult | null>(null);
-  const [manualCompletedCount, setManualCompletedCount] = useState(0);
+  const [confirmLaunchWithIssues, setConfirmLaunchWithIssues] = useState(false);
+  const [completedManualKeys, setCompletedManualKeys] = useState<Set<string>>(() => new Set());
   const [completingManual, setCompletingManual] = useState(false);
+
+  const matchedManualCount = useMemo(() => {
+    if (!result) return 0;
+    let count = 0;
+    result.manualRequiredMods.forEach((m, idx) => {
+      if (completedManualKeys.has(getManualModKey(m, idx))) count += 1;
+    });
+    return Math.min(result.manualRequiredMods.length, count);
+  }, [result, completedManualKeys]);
+
+  const remainingManualCount = result
+    ? Math.max(0, result.manualRequiredMods.length - matchedManualCount)
+    : 0;
+
+  const effectiveResult = useMemo(() => {
+    if (!result) return null;
+    if (completedManualKeys.size === 0) return result;
+    const remainingMods = result.manualRequiredMods.filter(
+      (m, idx) => !completedManualKeys.has(getManualModKey(m, idx)),
+    );
+    return {
+      ...result,
+      manualRequiredMods: remainingMods,
+    };
+  }, [result, completedManualKeys]);
+
+  const resultOutcome = useMemo(
+    () => (effectiveResult ? classifyModpackInstallResult(effectiveResult) : null),
+    [effectiveResult],
+  );
+  const needsLaunchConfirmation =
+    resultOutcome !== null && resultOutcome.outcome !== "success";
 
   useEscapeKey(onClose, importing);
 
@@ -244,6 +283,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
     setImporting(true);
     setCancelling(false);
     setShowLogs(false);
+    setConfirmLaunchWithIssues(false);
     setInstallStartedAt(Date.now());
     try {
       const res = await installModpack({
@@ -260,6 +300,8 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         downloadRemoteInPresetMode: downloadRemoteInPreset,
       });
       if (res) {
+        setCompletedManualKeys(new Set());
+        setConfirmLaunchWithIssues(false);
         setResult(res);
       }
     } finally {
@@ -275,6 +317,10 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
   const handleCompleteManualPick = async () => {
     if (!result?.versionDir) return;
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再补齐模组");
+      return;
+    }
     const files = await api.pickJarFiles();
     if (files.length === 0) return;
     setCompletingManual(true);
@@ -285,7 +331,19 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         files,
       );
       if (res) {
-        setManualCompletedCount((c) => c + res.addedCount + res.reusedCount);
+        const update = reconcileManualModCompletion(
+          result.manualRequiredMods,
+          completedManualKeys,
+          files,
+          res,
+        );
+        setCompletedManualKeys(update.nextCompletedKeys);
+        if (update.unmatchedSuccessCount > 0 && update.remainingCount > 0) {
+          pushToast(
+            "info",
+            `已入库 ${update.unmatchedSuccessCount} 个未匹配待补齐文件名的模组，仍有 ${update.remainingCount} 个受限模组待核对`,
+          );
+        }
       }
     } finally {
       setCompletingManual(false);
@@ -294,6 +352,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
   const handleLaunchNow = async () => {
     if (!result?.rootPath || !result?.versionId) return;
+    if (needsLaunchConfirmation && !confirmLaunchWithIssues) return;
     const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
     const req = {
       rootPath: result.rootPath,
@@ -353,13 +412,41 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         {/* Header */}
         <div className="modal-header">
           <div className="flex items-start gap-3 min-w-0">
-            <div className="modal-icon bg-emerald-500/12 text-emerald-500">
-              {result ? <CheckCircle2 className="w-4 h-4" /> : <FolderUp className="w-4 h-4" />}
+            <div
+              className={`modal-icon ${
+                resultOutcome
+                  ? resultOutcome.outcome === "success"
+                    ? "bg-emerald-500/12 text-emerald-500"
+                    : resultOutcome.outcome === "failed"
+                      ? "bg-rose-500/12 text-[var(--danger)]"
+                      : "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                  : "bg-emerald-500/12 text-emerald-500"
+              }`}
+            >
+              {resultOutcome ? (
+                resultOutcome.outcome === "success" ? (
+                  <CheckCircle2 className="w-4 h-4" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4" />
+                )
+              ) : (
+                <FolderUp className="w-4 h-4" />
+              )}
             </div>
             <div className="min-w-0">
               <h2 id="import-modal-title" className="modal-title flex items-center gap-2">
                 <span className="truncate">
-                  {result ? "整合包部署完成" : "导入整合包"}
+                  {resultOutcome
+                    ? resultOutcome.outcome === "success"
+                      ? "整合包部署完成"
+                      : resultOutcome.outcome === "failed"
+                        ? "整合包部署失败"
+                        : resultOutcome.outcome === "partial_success"
+                          ? "整合包部分部署完成"
+                          : resultOutcome.outcome === "cancelled"
+                            ? "已取消整合包部署"
+                            : "整合包待手动补齐"
+                    : "导入整合包"}
                 </span>
                 <span className="badge badge-accent text-[10px] shrink-0">
                   {preview.formatLabel}
@@ -384,21 +471,45 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         </div>
 
         {/* Stage 3: Result View */}
-        {result ? (
+        {result && resultOutcome ? (
           <>
             <div className="modal-body space-y-4">
-              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+              <div
+                role={resultOutcome.outcome === "success" ? "status" : "alert"}
+                className={`p-3.5 rounded-xl border space-y-1.5 ${
+                  resultOutcome.outcome === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/25"
+                    : resultOutcome.outcome === "failed"
+                      ? "bg-rose-500/10 border-rose-500/30"
+                      : "bg-amber-500/10 border-amber-500/30"
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--accent-text)] flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4" />
-                    {result.mode === "deploy_version"
-                      ? `版本「${result.versionId}」已部署完毕`
-                      : `预设「${result.preset?.name}」已导入完成`}
+                  <span
+                    className={`font-semibold flex items-center gap-1.5 ${
+                      resultOutcome.outcome === "success"
+                        ? "text-[var(--accent-text)]"
+                        : resultOutcome.outcome === "failed"
+                          ? "text-[var(--danger)]"
+                          : "text-amber-700 dark:text-amber-300"
+                    }`}
+                  >
+                    {resultOutcome.outcome === "success" ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                    )}
+                    {resultOutcome.title}
                   </span>
                   <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
                     耗时 {(result.elapsedMs / 1000).toFixed(1)}s
                   </span>
                 </div>
+                {resultOutcome.outcome !== "success" && (
+                  <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                    {resultOutcome.description}
+                  </p>
+                )}
                 <p className="text-xs text-[var(--text-secondary)]">
                   内置 JAR 入库 <strong className="text-[var(--text-primary)]">{result.bundledModsInstalled}</strong> ·
                   本地复用 <strong className="text-[var(--text-primary)]">{result.reusedFromLibrary}</strong> ·
@@ -458,60 +569,98 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
               {result.manualRequiredMods.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1.5 text-xs">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      以下 {result.manualRequiredMods.length} 个受限模组需手动下载补齐
-                      {manualCompletedCount > 0 && (
-                        <span className="badge badge-accent">已补齐 {manualCompletedCount} 个</span>
+                    <span
+                      className={`font-semibold flex items-center gap-1.5 text-xs ${
+                        remainingManualCount === 0
+                          ? "text-[var(--accent-text)]"
+                          : "text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {remainingManualCount === 0 ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      )}
+                      {remainingManualCount === 0
+                        ? `全部 ${result.manualRequiredMods.length} 个受限模组已补齐`
+                        : matchedManualCount > 0
+                          ? `剩余 ${remainingManualCount} 个受限模组待手动下载补齐`
+                          : `以下 ${result.manualRequiredMods.length} 个受限模组需手动下载补齐`}
+                      {matchedManualCount > 0 && remainingManualCount > 0 && (
+                        <span className="badge badge-accent">
+                          已补齐 {matchedManualCount} / {result.manualRequiredMods.length}
+                        </span>
                       )}
                     </span>
                     {result.versionDir && (
-                      <button
-                        type="button"
-                        disabled={completingManual}
-                        onClick={() => void handleCompleteManualPick()}
-                        className="btn btn-sm btn-soft"
+                      <Tooltip
+                        content={
+                          migrationPendingRestart
+                            ? "数据目录已迁移，请先重启应用后再执行写入操作"
+                            : null
+                        }
                       >
-                        {completingManual ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <FolderUp className="w-3.5 h-3.5" />
-                        )}
-                        选择已下载 .jar 补齐
-                      </button>
+                        <span className="inline-flex">
+                          <button
+                            type="button"
+                            disabled={completingManual || Boolean(migrationPendingRestart)}
+                            onClick={() => void handleCompleteManualPick()}
+                            className="btn btn-sm btn-soft"
+                          >
+                            {completingManual ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <FolderUp className="w-3.5 h-3.5" />
+                            )}
+                            选择已下载 .jar 补齐
+                          </button>
+                        </span>
+                      </Tooltip>
                     )}
                   </div>
                   <div className="well max-h-40 overflow-y-auto divide-y divide-[var(--border-subtle)]">
-                    {result.manualRequiredMods.map((m, idx) => (
-                      <div
-                        key={`${m.projectId ?? idx}-${m.fileId ?? idx}`}
-                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-medium text-[var(--text-primary)] truncate">
-                            {m.name}
-                          </div>
-                          <div className="text-[11px] text-[var(--text-muted)] truncate">
-                            {m.fileName} · {m.reason}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void api.openExternalUrl(m.downloadPageUrl)}
-                          className="btn btn-sm btn-ghost shrink-0"
+                    {result.manualRequiredMods.map((m, idx) => {
+                      const modKey = getManualModKey(m, idx);
+                      const isCompleted = completedManualKeys.has(modKey);
+                      return (
+                        <div
+                          key={modKey}
+                          className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                         >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          去下载
-                        </button>
-                      </div>
-                    ))}
+                          <div className="min-w-0">
+                            <div className="font-medium text-[var(--text-primary)] truncate flex items-center gap-1.5">
+                              <span className="truncate">{m.name}</span>
+                              {isCompleted && (
+                                <span className="badge badge-accent text-[10px] shrink-0">
+                                  <Check className="w-2.5 h-2.5" />
+                                  已补齐
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--text-muted)] truncate">
+                              {m.fileName} · {m.reason}
+                            </div>
+                          </div>
+                          {!isCompleted && (
+                            <button
+                              type="button"
+                              onClick={() => void api.openExternalUrl(m.downloadPageUrl)}
+                              className="btn btn-sm btn-ghost shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              去下载
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
               {/* Failed files */}
               {result.failedFiles.length > 0 && (
-                <div className="callout callout-warning space-y-1">
+                <div className="callout callout-danger space-y-1" role="alert">
                   <div className="font-medium">
                     {result.failedFiles.length} 个文件未能自动拉取：
                   </div>
@@ -524,6 +673,37 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                   </div>
                 </div>
               )}
+
+              {/* Explicit confirmation before launching with unresolved issues */}
+              {needsLaunchConfirmation &&
+                resultOutcome.outcome !== "failed" &&
+                result.mode === "deploy_version" &&
+                result.versionId &&
+                result.rootPath && (
+                  <label className="well px-3 py-2.5 flex items-start gap-2.5 cursor-pointer text-xs border-amber-500/35 bg-amber-500/5">
+                    <input
+                      type="checkbox"
+                      checked={confirmLaunchWithIssues}
+                      onChange={(e) => setConfirmLaunchWithIssues(e.target.checked)}
+                      className="mt-0.5 accent-amber-500 shrink-0"
+                    />
+                    <span className="text-[var(--text-secondary)] leading-relaxed">
+                      我已了解仍有{" "}
+                      {resultOutcome.failedCount > 0 && (
+                        <strong className="text-[var(--danger)]">
+                          {resultOutcome.failedCount} 个失败文件
+                        </strong>
+                      )}
+                      {resultOutcome.failedCount > 0 && resultOutcome.manualRequiredCount > 0 && "、"}
+                      {resultOutcome.manualRequiredCount > 0 && (
+                        <strong className="text-amber-600 dark:text-amber-400">
+                          {resultOutcome.manualRequiredCount} 个待手动补齐模组
+                        </strong>
+                      )}
+                      ，仍确认忽略风险并直接启动游戏
+                    </span>
+                  </label>
+                )}
             </div>
 
             <div className="modal-footer">
@@ -538,19 +718,32 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                       setActiveView("versions");
                       onClose();
                     }}
-                    className="btn btn-secondary"
+                    className={needsLaunchConfirmation ? "btn btn-primary" : "btn btn-secondary"}
                   >
                     <Gamepad2 className="w-3.5 h-3.5" />
-                    查看游戏版本
+                    {needsLaunchConfirmation ? "前往处理游戏版本" : "查看游戏版本"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleLaunchNow()}
-                    className="btn btn-primary"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    立即启动游玩
-                  </button>
+                  {resultOutcome.outcome !== "failed" && (
+                    <Tooltip
+                      content={
+                        needsLaunchConfirmation && !confirmLaunchWithIssues
+                          ? "请先勾选上方风险确认框后再启动"
+                          : null
+                      }
+                    >
+                      <span className="inline-flex">
+                        <button
+                          type="button"
+                          disabled={needsLaunchConfirmation && !confirmLaunchWithIssues}
+                          onClick={() => void handleLaunchNow()}
+                          className={needsLaunchConfirmation ? "btn btn-secondary" : "btn btn-primary"}
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          {needsLaunchConfirmation ? "仍要启动" : "立即启动游玩"}
+                        </button>
+                      </span>
+                    </Tooltip>
+                  )}
                 </>
               ) : result.preset ? (
                 <button

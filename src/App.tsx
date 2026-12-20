@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Box, Compass, FolderUp, Gamepad2, Link2, Loader2, Plus, Wand2 } from "lucide-react";
+import { AlertTriangle, Box, Compass, FolderUp, Gamepad2, Link2, Loader2, Plus, RotateCcw, Wand2 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api/tauri";
@@ -77,6 +77,10 @@ export default function App() {
   const linkActive = useAppStore((s) => !!(s.activeExternalLink || s.resolvingExternalUrl));
   const linkDialogOpen = linkActive || showLinkImportModal || showProtocolPrompt;
   const promptChecked = useAppStore((s) => s.protocolPromptCheckedThisSession);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
+  const runningGames = useAppStore((s) => s.runningGames);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const [confirmBannerRestart, setConfirmBannerRestart] = useState(false);
   const [deepLinks, setDeepLinks] = useState<string[]>([]);
   const [linksReady, setLinksReady] = useState(false);
 
@@ -315,9 +319,56 @@ export default function App() {
     [currentDetail],
   );
 
+  const awaitingForceRestart = confirmBannerRestart && runningGames.length > 0;
+
+  const handleRestartAfterMigration = async () => {
+    if (runningGames.length > 0 && !confirmBannerRestart) {
+      setConfirmBannerRestart(true);
+      return;
+    }
+    try {
+      await api.restartApp();
+    } catch (e) {
+      pushToast("error", `重启应用失败: ${String(e)}`);
+    }
+  };
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
       <TitleBar />
+
+      {migrationPendingRestart && (
+        <div
+          role="alert"
+          className="shrink-0 px-4 py-2 bg-amber-500/12 border-b border-amber-500/35 flex items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0 text-[var(--text-primary)]">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="min-w-0 truncate">
+              数据目录已迁至{" "}
+              <span className="font-mono">{migrationPendingRestart.newDataDir}</span>
+              ，为防止继续写入旧目录，当前会话已暂停写入操作。
+              {awaitingForceRestart && (
+                <span className="ml-1 text-amber-700 dark:text-amber-300 font-medium">
+                  （仍有 {runningGames.length} 个游戏运行中，再次点击将强制重启）
+                </span>
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleRestartAfterMigration()}
+            className={`btn btn-sm shrink-0 ${
+              awaitingForceRestart
+                ? "text-white font-semibold bg-amber-500 hover:bg-amber-400"
+                : "btn-primary"
+            }`}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {awaitingForceRestart ? "确认强制重启" : "立即重启生效"}
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden" inert={linkDialogOpen}>
         <Sidebar

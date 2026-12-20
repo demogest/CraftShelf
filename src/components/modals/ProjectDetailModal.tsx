@@ -57,6 +57,7 @@ export function ProjectDetailModal({
   const presets = useAppStore((s) => s.presets);
   const installedVersions = useAppStore((s) => s.installedVersions);
   const scanning = useAppStore((s) => s.versionsLoading || s.envLoading);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const [projectType, setProjectType] = useState(project.projectType);
   const isModpack = projectType === "modpack";
@@ -287,6 +288,10 @@ export function ProjectDetailModal({
   };
 
   const handleInstall = async () => {
+    if (!isModpack && migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再下载安装");
+      return;
+    }
     if (!chosen || !chosen.downloadUrl) {
       pushToast("error", "该版本未提供直链，请点击「原站页面」在浏览器下载后拖入窗口");
       return;
@@ -951,16 +956,18 @@ export function ProjectDetailModal({
             </button>
             <Tooltip
               content={
-                missingVersionDirForPack && !installing
-                  ? "请先选择具体的游戏版本"
-                  : null
+                !isModpack && migrationPendingRestart
+                  ? "数据目录已迁移，请先重启应用后再执行写入操作"
+                  : missingVersionDirForPack && !installing
+                    ? "请先选择具体的游戏版本"
+                    : null
               }
             >
               <span className="inline-flex">
                 <button
                   type="button"
                   disabled={loading || installing || !chosen || missingVersionDirForPack || resolvingDeps ||
-                    wrongFormat || (isDatapack && !saves)}
+                    wrongFormat || (isDatapack && !saves) || (!isModpack && Boolean(migrationPendingRestart))}
                   onClick={() => void handleInstall()}
                   className="btn btn-primary"
                 >

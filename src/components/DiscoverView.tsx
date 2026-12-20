@@ -27,6 +27,13 @@ import type { MarketProject, MarketSearchResult } from "../types";
 import { formatCount } from "../utils/format";
 import { isSupportedExternalLink } from "../utils/externalLinks";
 import { buildInstallTargetOptions, normalizeMarketLoader } from "../utils/installTargets";
+import {
+  buildSearchPaginationKey,
+  computePagination,
+  getNextPage,
+  getPrevPage,
+  recordEmptyPageBound,
+} from "../utils/pagination";
 import { BatchInstallModal, projectQueueKey } from "./modals/BatchInstallModal";
 import { ProjectDetailModal } from "./modals/ProjectDetailModal";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -94,11 +101,41 @@ export function DiscoverView() {
   const [page, setPage] = useState(1);
 
   const [result, setResult] = useState<MarketSearchResult | null>(null);
+  const [resultPage, setResultPage] = useState(1);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [selectedProject, setSelectedProject] = useState<MarketProject | null>(null);
   const [queuedMap, setQueuedMap] = useState<Map<string, MarketProject>>(() => new Map());
   const [showBatchModal, setShowBatchModal] = useState(false);
+  const [confirmedMaxPageEntry, setConfirmedMaxPageEntry] = useState<{
+    key: string;
+    hasCfKey: boolean;
+    maxPage: number;
+  } | null>(null);
   const requestIdRef = useRef(0);
+  const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
+  const searchKey = useMemo(
+    () =>
+      buildSearchPaginationKey({
+        query: committedQuery,
+        source,
+        projectType,
+        mcVersion,
+        loader,
+        sortBy,
+      }),
+    [committedQuery, source, projectType, mcVersion, loader, sortBy],
+  );
+  const confirmedMaxPage =
+    confirmedMaxPageEntry &&
+    confirmedMaxPageEntry.key === searchKey &&
+    confirmedMaxPageEntry.hasCfKey === hasCfKey
+      ? confirmedMaxPageEntry.maxPage
+      : null;
+
+  useEffect(() => {
+    setConfirmedMaxPageEntry(null);
+  }, [searchKey, hasCfKey]);
 
   const queuedList = useMemo(() => Array.from(queuedMap.values()), [queuedMap]);
 
@@ -129,13 +166,15 @@ export function DiscoverView() {
     });
   }, []);
 
+  const activeResult = resultPage === page ? result : null;
+
   const allPageQueued = useMemo(() => {
-    const items = result?.items ?? [];
+    const items = activeResult?.items ?? [];
     return items.length > 0 && items.every((p) => queuedMap.has(projectQueueKey(p)));
-  }, [result, queuedMap]);
+  }, [activeResult, queuedMap]);
 
   const toggleSelectPage = () => {
-    const items = result?.items ?? [];
+    const items = activeResult?.items ?? [];
     if (items.length === 0) return;
     setQueuedMap((prev) => {
       const next = new Map(prev);
@@ -161,6 +200,7 @@ export function DiscoverView() {
   useEffect(() => {
     const reqId = ++requestIdRef.current;
     setSearching(true);
+    setSearchError(null);
     api
       .searchMarket({
         query: committedQuery,
@@ -175,10 +215,37 @@ export function DiscoverView() {
       .then((res) => {
         if (reqId !== requestIdRef.current) return;
         setResult(res);
+        setResultPage(page);
+        if (page > 1 && res.items.length === 0 && res.warnings.length === 0) {
+          setConfirmedMaxPageEntry((prev) => {
+            const current =
+              prev && prev.key === searchKey && prev.hasCfKey === hasCfKey
+                ? prev.maxPage
+                : null;
+            const nextCap = recordEmptyPageBound(
+              current,
+              page,
+              res.items.length,
+              res.warnings.length > 0,
+            );
+            return nextCap !== null ? { key: searchKey, hasCfKey, maxPage: nextCap } : prev;
+          });
+        } else if (res.items.length > 0) {
+          setConfirmedMaxPageEntry((prev) =>
+            prev &&
+            prev.key === searchKey &&
+            prev.hasCfKey === hasCfKey &&
+            page > prev.maxPage
+              ? null
+              : prev,
+          );
+        }
       })
       .catch((e) => {
         if (reqId !== requestIdRef.current) return;
-        pushToast("error", `搜索失败: ${String(e)}`);
+        const msg = String(e);
+        setSearchError(msg);
+        pushToast("error", `搜索失败: ${msg}`);
       })
       .finally(() => {
         if (reqId === requestIdRef.current) {
@@ -193,7 +260,8 @@ export function DiscoverView() {
     loader,
     sortBy,
     page,
-    config?.hasCurseforgeApiKey,
+    searchKey,
+    hasCfKey,
     searchNonce,
     pushToast,
   ]);
@@ -229,8 +297,18 @@ export function DiscoverView() {
   };
 
   const pageSize = 18;
-  const totalPages = result ? Math.max(1, Math.ceil(result.totalHits / pageSize)) : 1;
-  const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
+  const pagination = useMemo(
+    () =>
+      computePagination({
+        page,
+        pageSize,
+        totalHits: activeResult?.totalHits ?? 0,
+        itemCount: activeResult?.items.length ?? 0,
+        confirmedMaxPage,
+      }),
+    [page, activeResult?.totalHits, activeResult?.items.length, confirmedMaxPage],
+  );
+  const totalPages = pagination.displayTotalPages;
   const showHotChips = query.trim() === "" || searchFocused;
 
   return (
@@ -467,11 +545,11 @@ export function DiscoverView() {
         )}
 
         {/* Subtle 1-line Chinese expansion note */}
-        {result?.expandedQuery && (
+        {activeResult?.expandedQuery && (
           <div className="flex items-center justify-between gap-3 text-[11px] text-[var(--text-muted)]">
             <span className="truncate min-w-0">
               同时检索：
-              <span className="font-mono text-[var(--text-secondary)]">{result.expandedQuery}</span>
+              <span className="font-mono text-[var(--text-secondary)]">{activeResult.expandedQuery}</span>
             </span>
             <button
               type="button"
@@ -489,7 +567,7 @@ export function DiscoverView() {
         )}
 
         {/* Warnings */}
-        {result?.warnings.map((w, i) => (
+        {activeResult?.warnings.map((w, i) => (
           <div
             key={i}
             role="alert"
@@ -538,30 +616,91 @@ export function DiscoverView() {
               ))}
             </div>
           </div>
-        ) : !result || result.items.length === 0 ? (
-          <div className="empty-state py-16">
-            <div className="empty-state-icon">
-              <Compass />
+        ) : searchError ? (
+          <div className="empty-state py-16" role="alert">
+            <div className="empty-state-icon bg-rose-500/12 border-rose-500/25 text-[var(--danger)]">
+              <AlertCircle />
             </div>
-            <p className="empty-state-title">未找到符合条件的资源</p>
-            <p className="max-w-sm">
-              试试清空版本号筛选、更换关键词，或在「设置 → 下载与服务」中配置 CurseForge API Key。
+            <p className="empty-state-title">加载第 {page} 页失败</p>
+            <p className="max-w-md text-[11px] break-words leading-relaxed">
+              {searchError}
             </p>
-            {!hasCfKey && (
+            <div className="flex items-center gap-2 mt-1">
               <button
                 type="button"
-                onClick={() => openSettings("downloads")}
-                className="btn btn-secondary mt-1"
+                onClick={() => setSearchNonce((n) => n + 1)}
+                className="btn btn-primary"
               >
-                <KeyRound />
-                配置 CurseForge Key
+                <RefreshCw />
+                重试
               </button>
-            )}
+              {page > 1 && result && resultPage !== page && (
+                <button
+                  type="button"
+                  onClick={() => setPage(resultPage)}
+                  className="btn btn-secondary"
+                >
+                  <ChevronLeft />
+                  返回第 {resultPage} 页
+                </button>
+              )}
+            </div>
           </div>
+        ) : !activeResult || activeResult.items.length === 0 ? (
+          pagination.isOutOfRangeEmptyPage ? (
+            <div className="empty-state py-16" role="status">
+              <div className="empty-state-icon">
+                <Compass />
+              </div>
+              <p className="empty-state-title">第 {page} 页暂无结果</p>
+              <p className="max-w-sm">
+                聚合搜索的总页数可能随数据源变化（当前可用约 {totalPages} 页），你可以返回上一可用页重新浏览。
+              </p>
+              <div className="flex items-center gap-2 mt-1">
+                <button
+                  type="button"
+                  onClick={() => setPage(pagination.fallbackPage)}
+                  className="btn btn-primary"
+                >
+                  <ChevronLeft />
+                  返回第 {pagination.fallbackPage} 页
+                </button>
+                {pagination.fallbackPage > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setPage(1)}
+                    className="btn btn-secondary"
+                  >
+                    回到第 1 页
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="empty-state py-16">
+              <div className="empty-state-icon">
+                <Compass />
+              </div>
+              <p className="empty-state-title">未找到符合条件的资源</p>
+              <p className="max-w-sm">
+                试试清空版本号筛选、更换关键词，或在「设置 → 下载与服务」中配置 CurseForge API Key。
+              </p>
+              {!hasCfKey && (
+                <button
+                  type="button"
+                  onClick={() => openSettings("downloads")}
+                  className="btn btn-secondary mt-1"
+                >
+                  <KeyRound />
+                  配置 CurseForge Key
+                </button>
+              )}
+            </div>
+          )
         ) : (
           <>
             <div className="grid grid-cols-1 @[580px]:grid-cols-2 @[920px]:grid-cols-3 gap-2.5">
-              {result.items.map((proj) => {
+              {activeResult.items.map((proj) => {
                 const isMr = proj.source === "modrinth";
                 const qKey = projectQueueKey(proj);
                 const isQueued = queuedMap.has(qKey);
@@ -731,7 +870,7 @@ export function DiscoverView() {
                 <span className="tabular-nums">
                   共匹配约{" "}
                   <strong className="font-semibold text-[var(--text-primary)]">
-                    {formatCount(result.totalHits)}
+                    {formatCount(activeResult.totalHits)}
                   </strong>{" "}
                   项结果 · 第 {page} / {totalPages} 页
                 </span>
@@ -747,8 +886,8 @@ export function DiscoverView() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={!pagination.hasPrev}
+                  onClick={() => setPage((p) => getPrevPage(p, totalPages))}
                   className="btn btn-secondary"
                 >
                   <ChevronLeft />
@@ -756,8 +895,8 @@ export function DiscoverView() {
                 </button>
                 <button
                   type="button"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => p + 1)}
+                  disabled={!pagination.hasNext}
+                  onClick={() => setPage((p) => getNextPage(p, totalPages, pagination.hasNext))}
                   className="btn btn-secondary"
                 >
                   下一页

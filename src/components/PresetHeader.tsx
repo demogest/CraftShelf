@@ -23,6 +23,7 @@ import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, PresetDetail } from "../types";
 import { formatBytes, getLoaderStyle, normalizePathForCompare } from "../utils/format";
+import { isMigrationLocked, MIGRATION_LOCK_MESSAGE } from "../utils/migrationGuards";
 import { PageHeader } from "./layout/PageHeader";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { Tooltip } from "./ui/Tooltip";
@@ -58,6 +59,8 @@ export function PresetHeader({
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
   const runningGames = useAppStore((s) => s.runningGames);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
+  const migrationLocked = isMigrationLocked(migrationPendingRestart);
   const setShowConsole = useAppStore((s) => s.setShowConsole);
 
   const [issuesExpanded, setIssuesExpanded] = useState(false);
@@ -223,15 +226,17 @@ export function PresetHeader({
           )}
           <Tooltip
             content={
-              launchingVersionId
-                ? "已有游戏正在启动，请稍候"
-                : `同步本预设并启动游戏版本 ${matchedVersion.id}`
+              migrationLocked
+                ? MIGRATION_LOCK_MESSAGE
+                : launchingVersionId
+                  ? "已有游戏正在启动，请稍候"
+                  : `同步本预设并启动游戏版本 ${matchedVersion.id}`
             }
           >
             <span className="inline-flex">
               <button
                 type="button"
-                disabled={Boolean(launchingVersionId)}
+                disabled={Boolean(launchingVersionId) || migrationLocked}
                 onClick={() =>
                   void launchGameVersion({
                     rootPath: matchedVersion.rootPath,
@@ -254,13 +259,17 @@ export function PresetHeader({
       return (
         <Tooltip
           content={
-            launchingVersionId ? "已有游戏正在启动，请稍候" : `启动游戏版本 ${matchedVersion.id}`
+            migrationLocked
+              ? MIGRATION_LOCK_MESSAGE
+              : launchingVersionId
+                ? "已有游戏正在启动，请稍候"
+                : `启动游戏版本 ${matchedVersion.id}`
           }
         >
           <span className="inline-flex">
             <button
               type="button"
-              disabled={Boolean(launchingVersionId)}
+              disabled={Boolean(launchingVersionId) || migrationLocked}
               onClick={() =>
                 void launchGameVersion({
                   rootPath: matchedVersion.rootPath,

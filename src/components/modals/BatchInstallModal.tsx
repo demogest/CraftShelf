@@ -59,6 +59,7 @@ export function BatchInstallModal({
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
   const applyPresetNow = useAppStore((s) => s.applyPresetNow);
   const pushToast = useAppStore((s) => s.pushToast);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const [rows, setRows] = useState<QueueRowState[]>(() =>
     projects.map((project) => ({
@@ -235,6 +236,10 @@ export function BatchInstallModal({
   };
 
   const handleStartBatch = async () => {
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再批量安装");
+      return;
+    }
     if (running || installableRows.length === 0) return;
     cancelRef.current = false;
     setRunning(true);
@@ -600,7 +605,7 @@ export function BatchInstallModal({
               </button>
               <button
                 type="button"
-                disabled={resolvingCount > 0 || installableRows.length === 0}
+                disabled={resolvingCount > 0 || installableRows.length === 0 || Boolean(migrationPendingRestart)}
                 onClick={() => void handleStartBatch()}
                 className="btn btn-primary"
               >
