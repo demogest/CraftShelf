@@ -1,8 +1,9 @@
 use crate::core::app_updater;
 use crate::core::updater_config::{
     normalize_and_validate_custom_mirror, parse_semver_version, validate_mirror_mode,
-    MIRROR_MODE_CUSTOM, SETTING_UPDATE_AUTO_CHECK, SETTING_UPDATE_CUSTOM_FALLBACK,
-    SETTING_UPDATE_CUSTOM_MIRROR_URL, SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
+    validate_update_channel, MIRROR_MODE_CUSTOM, SETTING_UPDATE_AUTO_CHECK,
+    SETTING_UPDATE_CHANNEL, SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
+    SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -97,13 +98,21 @@ pub fn save_update_settings(
 
     let auto_check_val = if input.auto_check { "1" } else { "0" };
     let fallback_val = if input.custom_fallback { "1" } else { "0" };
+    let validated_channel = match input.channel.as_deref() {
+        Some(ch) if !ch.trim().is_empty() => Some(validate_update_channel(ch)?),
+        _ => None,
+    };
 
-    state.db.set_settings_atomic(&[
+    let mut pairs: Vec<(&str, Option<&str>)> = vec![
         (SETTING_UPDATE_AUTO_CHECK, Some(auto_check_val)),
         (SETTING_UPDATE_MIRROR_MODE, Some(mode)),
         (SETTING_UPDATE_CUSTOM_MIRROR_URL, normalized_custom.as_deref()),
         (SETTING_UPDATE_CUSTOM_FALLBACK, Some(fallback_val)),
-    ])?;
+    ];
+    if let Some(ch) = validated_channel {
+        pairs.push((SETTING_UPDATE_CHANNEL, Some(ch)));
+    }
+    state.db.set_settings_atomic(&pairs)?;
 
     let dir = state.storage.data_dir().to_string_lossy().to_string();
     state.db.get_config(&dir)
@@ -140,8 +149,9 @@ pub fn set_ignored_update_version(
 pub async fn test_update_mirror(
     mode: String,
     custom_url: Option<String>,
+    channel: Option<String>,
 ) -> AppResult<MirrorTestResult> {
-    app_updater::test_mirror_connection(&mode, custom_url.as_deref()).await
+    app_updater::test_mirror_connection(&mode, custom_url.as_deref(), channel.as_deref()).await
 }
 
 #[cfg(test)]

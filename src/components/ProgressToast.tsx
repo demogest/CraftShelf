@@ -148,9 +148,23 @@ export function ProgressToast() {
               <Icon className="w-3.5 h-3.5" />
             </span>
             <span className="sr-only">{v.label}：</span>
-            <span className="flex-1 min-w-0 py-0.5 leading-5 text-[var(--text-primary)] break-words">
-              {t.message}
-            </span>
+            <div className="flex-1 min-w-0 py-0.5 space-y-1.5">
+              <div className="leading-5 text-[var(--text-primary)] break-words">{t.message}</div>
+              {t.action && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      t.action?.onClick();
+                      dismissToast(t.id);
+                    }}
+                    className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    {t.action.label} →
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               aria-label="关闭通知"
@@ -163,7 +177,9 @@ export function ProgressToast() {
               <span
                 aria-hidden="true"
                 className={`absolute left-0 bottom-0 h-0.5 w-full origin-left opacity-60 ${v.bar}`}
-                style={{ animation: `toastCountdown ${TOAST_LIFETIME_MS}ms linear both` }}
+                style={{
+                  animation: `toastCountdown ${t.durationMs ?? TOAST_LIFETIME_MS}ms linear both`,
+                }}
               />
             )}
           </div>

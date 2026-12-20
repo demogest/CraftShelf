@@ -11,6 +11,10 @@ on:
         description: "Build NSIS installer and clean Portable ZIP artifacts"
         type: boolean
         default: true
+      publish_ci_release:
+        description: "Publish build to rolling CI update channel (ci-latest)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,14 +29,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
 
+    outputs:
+      should_publish_ci: ${{ steps.pkg_mode.outputs.is_ci_release }}
+      ci_version: ${{ steps.ci_channel.outputs.ci_version }}
+      short_sha: ${{ steps.ci_channel.outputs.short_sha }}
+
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      IS_PACKAGE: >-
-        ${{
-          (github.event_name == 'push' && github.ref_type == 'tag') ||
-          (github.event_name == 'workflow_dispatch' && inputs.package_release_assets == true)
-        }}
 
     defaults:
       run:
@@ -81,6 +85,49 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Evaluate CI channel release trigger
+        id: ci_channel
+        env:
+          EVENT_BEFORE: ${{ github.event.before || '' }}
+          FORCE_CI_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ci_release == true }}
+        run: |
+          $isBranchPush = ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "branch" -and ($env:GITHUB_REF_NAME -eq "master" -or $env:GITHUB_REF_NAME -eq "main"))
+          if ($isBranchPush -or $env:FORCE_CI_PUBLISH -eq "true") {
+            $triggerArgs = @("scripts/check-ci-release-trigger.mjs", "--after", "HEAD", "--github-output", $env:GITHUB_OUTPUT)
+            if (-not [string]::IsNullOrWhiteSpace($env:EVENT_BEFORE)) {
+              $triggerArgs += @("--before", $env:EVENT_BEFORE)
+            }
+            if ($env:FORCE_CI_PUBLISH -eq "true") {
+              $triggerArgs += "--force"
+            }
+            node @triggerArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "should_release=false"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "ci_version="
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "short_sha="
+          }
+
+      - name: Resolve packaging mode
+        id: pkg_mode
+        env:
+          BASE_VERSION: ${{ steps.version.outputs.version }}
+          CI_SHOULD_RELEASE: ${{ steps.ci_channel.outputs.should_release }}
+          CI_VERSION: ${{ steps.ci_channel.outputs.ci_version }}
+          DISPATCH_PACKAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.package_release_assets == true }}
+        run: |
+          $isStable = ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME.StartsWith("v"))
+          $isCi = (-not $isStable) -and ($env:CI_SHOULD_RELEASE -eq "true")
+          $isPackage = $isStable -or $isCi -or ($env:DISPATCH_PACKAGE -eq "true")
+          $channel = if ($isCi) { "ci" } else { "stable" }
+          $effectiveVersion = if ($isCi -and -not [string]::IsNullOrWhiteSpace($env:CI_VERSION)) { $env:CI_VERSION } else { $env:BASE_VERSION }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_stable_release=" + ($isStable.ToString().ToLowerInvariant()))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_ci_release=" + ($isCi.ToString().ToLowerInvariant()))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_package=" + ($isPackage.ToString().ToLowerInvariant()))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("release_channel=" + $channel)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("effective_version=" + $effectiveVersion)
+          Write-Host "Packaging mode: is_package=$isPackage | channel=$channel | version=$effectiveVersion"
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -98,7 +145,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Verify Tauri release compilation (CI)
-        if: env.IS_PACKAGE != 'true'
+        if: steps.pkg_mode.outputs.is_package != 'true'
         env:
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
@@ -112,12 +159,15 @@ jobs:
           npm run tauri -- build --ci --no-bundle -- --locked
 
       - name: Build Windows NSIS installer
-        if: env.IS_PACKAGE == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true'
         env:
           CRAFTSHELF_MS_CLIENT_ID: ${{ secrets.CRAFTSHELF_MS_CLIENT_ID || vars.CRAFTSHELF_MS_CLIENT_ID || '' }}
           CRAFTSHELF_MS_AUTH_ENABLED: ${{ vars.CRAFTSHELF_MS_AUTH_ENABLED || 'false' }}
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+          CRAFTSHELF_BUILD_VERSION: ${{ steps.pkg_mode.outputs.effective_version }}
+          CRAFTSHELF_BUILD_CHANNEL: ${{ steps.pkg_mode.outputs.release_channel }}
+          CRAFTSHELF_BUILD_COMMIT: ${{ steps.ci_channel.outputs.short_sha }}
         run: |
           $id = $env:CRAFTSHELF_MS_CLIENT_ID
           if ([string]::IsNullOrWhiteSpace($id)) {
@@ -132,11 +182,14 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_REPO)) {
             Remove-Item Env:CRAFTSHELF_UPDATER_REPO -ErrorAction SilentlyContinue
           }
+          if ([string]::IsNullOrWhiteSpace($env:CRAFTSHELF_BUILD_COMMIT)) {
+            Remove-Item Env:CRAFTSHELF_BUILD_COMMIT -ErrorAction SilentlyContinue
+          }
 
           npm run tauri -- build --ci --bundles nsis -- --locked
 
       - name: Stage unsigned binaries for SignPath
-        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN || '' }}
           SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID || '' }}
@@ -171,7 +224,7 @@ jobs:
 
       - name: Upload unsigned binaries for SignPath
         id: upload-unsigned-binaries
-        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: craftshelf-unsigned-binaries
@@ -181,7 +234,7 @@ jobs:
           compression-level: 0
 
       - name: Submit signing request to SignPath Foundation
-        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -193,7 +246,7 @@ jobs:
           output-artifact-directory: ${{ runner.temp }}/signed-binaries
 
       - name: Apply SignPath-signed binaries before packaging
-        if: env.IS_PACKAGE == 'true' && vars.SIGNPATH_ENABLED == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true' && vars.SIGNPATH_ENABLED == 'true'
         run: |
           $ErrorActionPreference = "Stop"
           $signedDir = Join-Path $env:RUNNER_TEMP "signed-binaries"
@@ -229,13 +282,16 @@ jobs:
           Copy-Item -LiteralPath $signedInstallers[0].FullName -Destination (Join-Path $nsisDir $signedInstallers[0].Name) -Force
 
       - name: Package clean portable archive, manifest & checksums
-        if: env.IS_PACKAGE == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true'
         env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
+          EFFECTIVE_VERSION: ${{ steps.pkg_mode.outputs.effective_version }}
+          RELEASE_CHANNEL: ${{ steps.pkg_mode.outputs.release_channel }}
+          IS_STABLE_RELEASE: ${{ steps.pkg_mode.outputs.is_stable_release }}
+          IS_CI_RELEASE: ${{ steps.pkg_mode.outputs.is_ci_release }}
+          SHORT_SHA: ${{ steps.ci_channel.outputs.short_sha }}
           CRAFTSHELF_UPDATER_PRIVATE_KEY: ${{ secrets.CRAFTSHELF_UPDATER_PRIVATE_KEY || '' }}
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || github.repository }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -247,12 +303,12 @@ jobs:
           pwsh -NoProfile -File scripts/package-portable.ps1 `
             -ExePath "src-tauri/target/release/craftshelf.exe" `
             -OutputDir $outDir `
-            -Version $env:APP_VERSION
+            -Version $env:EFFECTIVE_VERSION
           if ($LASTEXITCODE -ne 0) {
             throw "Portable packaging failed with exit code $LASTEXITCODE."
           }
 
-          $expectedZip = Join-Path $outDir "CraftShelf-Portable-v$env:APP_VERSION-win-x64.zip"
+          $expectedZip = Join-Path $outDir "CraftShelf-Portable-v$env:EFFECTIVE_VERSION-win-x64.zip"
           if (-not (Test-Path -LiteralPath $expectedZip -PathType Leaf)) {
             throw "Expected portable archive not found: $expectedZip"
           }
@@ -263,19 +319,26 @@ jobs:
           if ($installers.Count -ne 1) {
             throw "Expected exactly 1 NSIS installer, found $($installers.Count)."
           }
-          $copiedInstaller = Join-Path $outDir $installers[0].Name
+          $installerName = if ($env:IS_CI_RELEASE -eq "true") {
+            "CraftShelf_$($env:EFFECTIVE_VERSION)_x64-setup.exe"
+          } else {
+            $installers[0].Name
+          }
+          $copiedInstaller = Join-Path $outDir $installerName
           Copy-Item -LiteralPath $installers[0].FullName -Destination $copiedInstaller
 
-          $releaseTag = if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+          $releaseTag = if ($env:IS_CI_RELEASE -eq "true") {
+            "ci-latest"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
             $env:RELEASE_TAG.Trim()
           } else {
-            "v$env:APP_VERSION"
+            "v$env:EFFECTIVE_VERSION"
           }
 
           $changelogJson = Join-Path $metaDir "changelog.json"
           $releaseNotesMd = Join-Path $metaDir "release-notes.md"
           node scripts/generate-changelog.mjs `
-            --version $env:APP_VERSION `
+            --version $env:EFFECTIVE_VERSION `
             --to HEAD `
             --repo $env:CRAFTSHELF_UPDATER_REPO `
             --json-out $changelogJson `
@@ -287,15 +350,19 @@ jobs:
           $manifestPath = Join-Path $outDir "update-manifest.json"
           $manifestArgs = @(
             "scripts/generate-update-manifest.mjs",
-            "--version", $env:APP_VERSION,
+            "--version", $env:EFFECTIVE_VERSION,
             "--tag", $releaseTag,
+            "--channel", $env:RELEASE_CHANNEL,
             "--repo", $env:CRAFTSHELF_UPDATER_REPO,
             "--nsis-file", $copiedInstaller,
             "--portable-file", $expectedZip,
             "--changelog-json", $changelogJson,
             "--out", $manifestPath
           )
-          if ($env:IS_TAG_RELEASE -ne "true" -and [string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_PRIVATE_KEY)) {
+          if ($env:IS_CI_RELEASE -eq "true" -and -not [string]::IsNullOrWhiteSpace($env:SHORT_SHA)) {
+            $manifestArgs += @("--commit", $env:SHORT_SHA)
+          }
+          if ($env:IS_STABLE_RELEASE -ne "true" -and $env:IS_CI_RELEASE -ne "true" -and [string]::IsNullOrWhiteSpace($env:CRAFTSHELF_UPDATER_PRIVATE_KEY)) {
             $manifestArgs += "--allow-unsigned"
           }
           node @manifestArgs
@@ -316,7 +383,7 @@ jobs:
           $checksums | Set-Content -LiteralPath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
 
       - name: Upload build artifacts
-        if: env.IS_PACKAGE == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: craftshelf-windows-x64
@@ -326,7 +393,7 @@ jobs:
           compression-level: 0
 
       - name: Upload release metadata
-        if: env.IS_PACKAGE == 'true'
+        if: steps.pkg_mode.outputs.is_package == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: craftshelf-release-meta
@@ -382,4 +449,98 @@ jobs:
               --generate-notes \
               --title "CraftShelf $RELEASE_TAG" \
               assets/*
+          fi
+
+  publish-ci:
+    name: Publish Rolling CI Pre-release (ci-latest)
+    needs: build
+    if: >-
+      needs.build.outputs.should_publish_ci == 'true' &&
+      (
+        (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_ci_release == true)
+      )
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified CI build assets
+        uses: actions/download-artifact@v8
+        with:
+          name: craftshelf-windows-x64
+          path: assets
+
+      - name: Download CI release metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: craftshelf-release-meta
+          path: release-meta
+
+      - name: Verify SHA-256 checksums
+        working-directory: assets
+        run: sha256sum --check SHA256SUMS.txt
+
+      - name: Publish or atomically update ci-latest pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CI_VERSION: ${{ needs.build.outputs.ci_version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG="ci-latest"
+          TITLE="CraftShelf CI v${CI_VERSION}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Move rolling tag to current commit SHA
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${TAG}" \
+              -f sha="${TARGET_SHA}" \
+              -F force=true >/dev/null
+
+            # Record existing assets before uploading new binaries
+            OLD_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name' || true)
+
+            # 1. Upload new installer & portable archive FIRST so manifest never points to missing files
+            gh release upload "$TAG" assets/*.exe assets/*.zip --clobber
+
+            # 2. Atomically replace signed update-manifest.json and SHA256SUMS.txt last
+            gh release upload "$TAG" assets/update-manifest.json assets/SHA256SUMS.txt --clobber
+
+            # 3. Update release title & notes
+            if [ -s release-meta/release-notes.md ]; then
+              gh release edit "$TAG" \
+                --prerelease \
+                --title "$TITLE" \
+                --notes-file release-meta/release-notes.md
+            else
+              gh release edit "$TAG" \
+                --prerelease \
+                --title "$TITLE"
+            fi
+
+            # 4. Clean up obsolete versioned binaries from previous CI builds
+            for old in $OLD_ASSETS; do
+              if [ ! -f "assets/${old}" ]; then
+                echo "Deleting obsolete CI asset: ${old}"
+                gh release delete-asset "$TAG" "$old" --yes || true
+              fi
+            done
+          else
+            if [ -s release-meta/release-notes.md ]; then
+              gh release create "$TAG" \
+                --prerelease \
+                --target "$TARGET_SHA" \
+                --notes-file release-meta/release-notes.md \
+                --title "$TITLE" \
+                assets/*
+            else
+              gh release create "$TAG" \
+                --prerelease \
+                --target "$TARGET_SHA" \
+                --generate-notes \
+                --title "$TITLE" \
+                assets/*
+            fi
           fi

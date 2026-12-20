@@ -15,10 +15,18 @@ const BUILTIN_UPDATER_PUBLIC_KEY: Option<&str> = option_env!("CRAFTSHELF_UPDATER
 
 /// SQLite `settings` table keys for application auto-updater preferences.
 pub const SETTING_UPDATE_AUTO_CHECK: &str = "update_auto_check";
+pub const SETTING_UPDATE_CHANNEL: &str = "update_channel";
 pub const SETTING_UPDATE_MIRROR_MODE: &str = "update_mirror_mode";
 pub const SETTING_UPDATE_CUSTOM_MIRROR_URL: &str = "update_custom_mirror_url";
 pub const SETTING_UPDATE_CUSTOM_FALLBACK: &str = "update_custom_fallback";
 pub const SETTING_UPDATE_IGNORED_VERSION: &str = "update_ignored_version";
+
+/// Update release channels.
+pub const UPDATE_CHANNEL_STABLE: &str = "stable";
+pub const UPDATE_CHANNEL_CI: &str = "ci";
+
+/// Rolling GitHub prerelease tag hosting CI channel builds and signed manifest.
+pub const CI_RELEASE_TAG: &str = "ci-latest";
 
 /// Mirror routing modes.
 pub const MIRROR_MODE_AUTO: &str = "auto";
@@ -86,9 +94,38 @@ pub fn manifest_rel_path() -> &'static str {
     "releases/latest/download/update-manifest.json"
 }
 
+pub fn ci_manifest_rel_path() -> &'static str {
+    "releases/download/ci-latest/update-manifest.json"
+}
+
+pub fn manifest_rel_path_for_channel(channel: &str) -> &'static str {
+    if channel.trim().eq_ignore_ascii_case(UPDATE_CHANNEL_CI) {
+        ci_manifest_rel_path()
+    } else {
+        manifest_rel_path()
+    }
+}
+
 pub fn canonical_manifest_url(repo: &str) -> String {
+    canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE)
+}
+
+pub fn canonical_manifest_url_for_channel(repo: &str, channel: &str) -> String {
     let clean_repo = repo.trim().trim_matches('/');
-    format!("https://github.com/{clean_repo}/{}", manifest_rel_path())
+    format!(
+        "https://github.com/{clean_repo}/{}",
+        manifest_rel_path_for_channel(channel)
+    )
+}
+
+pub fn validate_update_channel(channel: &str) -> AppResult<&'static str> {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        UPDATE_CHANNEL_STABLE => Ok(UPDATE_CHANNEL_STABLE),
+        UPDATE_CHANNEL_CI => Ok(UPDATE_CHANNEL_CI),
+        other => Err(AppError::InvalidInput(format!(
+            "不支持的更新渠道: {other}（仅支持 stable / ci）"
+        ))),
+    }
 }
 
 pub fn asset_rel_path(tag: &str, filename: &str) -> String {
@@ -325,6 +362,11 @@ mod tests {
         assert!(is_remote_version_newer("v0.1.0", "v0.1.1").unwrap());
         assert!(is_remote_version_newer("0.2.0-rc.1", "0.2.0").unwrap());
         assert!(is_remote_version_newer("0.2.0-alpha.1", "0.2.0-beta.1").unwrap());
+        // CI rolling prerelease ordering: 0.3.1 < 0.3.2-ci.1.g... < 0.3.2-ci.10.g... < 0.3.2
+        assert!(is_remote_version_newer("0.3.1", "0.3.2-ci.1.g8c15813").unwrap());
+        assert!(is_remote_version_newer("0.3.2-ci.2.g8c15813", "0.3.2-ci.10.gabcdef1").unwrap());
+        assert!(is_remote_version_newer("0.3.2-ci.99.gabcdef1", "0.3.2").unwrap());
+        assert!(!is_remote_version_newer("0.3.2-ci.2.g8c15813", "0.3.1").unwrap());
         assert!(!is_remote_version_newer("0.2.0", "0.2.0").unwrap());
         assert!(!is_remote_version_newer("0.2.0", "0.2.0-rc.1").unwrap());
         assert!(!is_remote_version_newer("0.3.0", "0.2.9").unwrap());
@@ -430,5 +472,12 @@ mod tests {
         assert_eq!(custom_dedup.len(), BUILTIN_MIRROR_PRESETS.len() + 1);
         assert!(custom_dedup[0].0.contains("自定义加速镜像"));
         assert_eq!(custom_dedup.last().unwrap().1, canonical);
+        assert_eq!(
+            canonical_manifest_url_for_channel("demogest/CraftShelf", UPDATE_CHANNEL_CI),
+            "https://github.com/demogest/CraftShelf/releases/download/ci-latest/update-manifest.json"
+        );
+        assert_eq!(validate_update_channel("stable").unwrap(), "stable");
+        assert_eq!(validate_update_channel("CI").unwrap(), "ci");
+        assert!(validate_update_channel("nightly").is_err());
     }
 }

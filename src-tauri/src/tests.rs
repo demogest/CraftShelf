@@ -1865,8 +1865,9 @@ fn test_avatar_storage_validation_and_persistence() {
 fn test_updater_db_settings_persistence_and_config_contract() {
     use crate::core::updater_config::{
         MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM, MIRROR_MODE_OFFICIAL, SETTING_UPDATE_AUTO_CHECK,
-        SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
-        SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
+        SETTING_UPDATE_CHANNEL, SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
+        SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE, UPDATE_CHANNEL_CI,
+        UPDATE_CHANNEL_STABLE,
     };
 
     let tmp = TempDir::new().unwrap();
@@ -1879,6 +1880,8 @@ fn test_updater_db_settings_persistence_and_config_contract() {
     assert_eq!(cfg.app_version, crate::core::app_config::APP_VERSION);
     assert!(matches!(cfg.install_kind.as_str(), "portable" | "nsis"));
     assert!(cfg.update_auto_check);
+    assert_eq!(cfg.update_channel, UPDATE_CHANNEL_STABLE);
+    assert_eq!(cfg.build_channel, UPDATE_CHANNEL_STABLE);
     assert_eq!(cfg.update_mirror_mode, MIRROR_MODE_AUTO);
     assert_eq!(cfg.update_custom_mirror_url, None);
     assert!(cfg.update_custom_fallback);
@@ -1889,6 +1892,8 @@ fn test_updater_db_settings_persistence_and_config_contract() {
     assert!(json_val.get("appVersion").is_some());
     assert!(json_val.get("installKind").is_some());
     assert_eq!(json_val["updateAutoCheck"], serde_json::json!(true));
+    assert_eq!(json_val["updateChannel"], serde_json::json!("stable"));
+    assert_eq!(json_val["buildChannel"], serde_json::json!("stable"));
     assert_eq!(json_val["updateMirrorMode"], serde_json::json!("auto"));
     assert_eq!(json_val["updateCustomMirrorUrl"], serde_json::Value::Null);
     assert_eq!(json_val["updateCustomFallback"], serde_json::json!(true));
@@ -1897,6 +1902,7 @@ fn test_updater_db_settings_persistence_and_config_contract() {
     // 2. Persist custom mirror settings atomically and verify roundtrip
     db.set_settings_atomic(&[
         (SETTING_UPDATE_AUTO_CHECK, Some("0")),
+        (SETTING_UPDATE_CHANNEL, Some(UPDATE_CHANNEL_CI)),
         (SETTING_UPDATE_MIRROR_MODE, Some(MIRROR_MODE_CUSTOM)),
         (
             SETTING_UPDATE_CUSTOM_MIRROR_URL,
@@ -1909,6 +1915,7 @@ fn test_updater_db_settings_persistence_and_config_contract() {
 
     let cfg2 = db.get_config(&data_dir).unwrap();
     assert!(!cfg2.update_auto_check);
+    assert_eq!(cfg2.update_channel, UPDATE_CHANNEL_CI);
     assert_eq!(cfg2.update_mirror_mode, MIRROR_MODE_CUSTOM);
     assert_eq!(
         cfg2.update_custom_mirror_url.as_deref(),
@@ -1943,6 +1950,8 @@ fn test_updater_ipc_models_json_contract() {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         tag: "v0.2.0".into(),
+        channel: "stable".into(),
+        commit: None,
         pub_date: "2026-12-19T12:00:00Z".into(),
         release_url: "https://github.com/demogest/CraftShelf/releases/tag/v0.2.0".into(),
         notes: "## 更新日志".into(),
@@ -1970,6 +1979,8 @@ fn test_updater_ipc_models_json_contract() {
         "currentVersion",
         "latestVersion",
         "tag",
+        "channel",
+        "commit",
         "pubDate",
         "releaseUrl",
         "notes",

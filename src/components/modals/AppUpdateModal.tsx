@@ -252,7 +252,9 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
             </div>
             <div className="min-w-0">
               <h2 id="app-update-title" className="modal-title">
-                <span className="truncate">发现 CraftShelf 新版本</span>
+                <span className="truncate">
+                  {info.channel === "ci" ? "发现 CraftShelf CI 预览构建" : "发现 CraftShelf 新版本"}
+                </span>
               </h2>
               <p className="modal-subtitle">
                 {info.pubDate ? `发布时间：${formatDateTime(info.pubDate)}` : "全新版本已发布，推荐升级体验"}
@@ -294,6 +296,12 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap">
+              <span className={`badge ${info.channel === "ci" ? "badge-warning" : "badge-accent"}`}>
+                {info.channel === "ci"
+                  ? `CI 预览版${info.commit ? ` (${info.commit})` : ""}`
+                  : "Stable 正式版"}
+              </span>
+
               <span className={`badge ${isNsis ? "badge-info" : "badge-accent"}`}>
                 <Package />
                 {isNsis ? "安装版 · 自动覆盖升级" : "便携版 · 原地替换并保留数据"}

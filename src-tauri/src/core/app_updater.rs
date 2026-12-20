@@ -1,17 +1,18 @@
-use crate::core::app_config::APP_VERSION;
+use crate::core::app_config::{current_app_version, current_build_channel};
 use crate::core::fs_safety::sanitize_single_filename;
 use crate::core::marketplace::detect_windows_system_proxy;
 use crate::core::storage::current_exe_dir;
 use crate::core::updater_config::{
-    asset_rel_path, build_candidate_urls, canonical_asset_url, canonical_manifest_url,
-    format_custom_source_label, is_remote_version_newer, manifest_rel_path,
+    asset_rel_path, build_candidate_urls, canonical_asset_url, canonical_manifest_url_for_channel,
+    format_custom_source_label, is_remote_version_newer, manifest_rel_path_for_channel,
     normalize_and_validate_custom_mirror, parse_semver_version, updater_public_key, updater_repo,
-    validate_mirror_mode, DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT,
+    validate_mirror_mode, validate_update_channel, DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT,
     EVENT_APP_UPDATE_PROGRESS, HTTP_USER_AGENT, MANIFEST_CONNECT_TIMEOUT, MANIFEST_REQUEST_TIMEOUT,
     MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, MIRROR_MODE_AUTO, MIRROR_MODE_CUSTOM,
-    PROGRESS_THROTTLE_MS, SETTING_UPDATE_CUSTOM_FALLBACK, SETTING_UPDATE_CUSTOM_MIRROR_URL,
-    SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE, SOURCE_LABEL_CUSTOM,
-    SOURCE_LABEL_OFFICIAL, STAGE_APPLYING, STAGE_DOWNLOADING, STAGE_EXTRACTING, STAGE_VERIFYING,
+    PROGRESS_THROTTLE_MS, SETTING_UPDATE_CHANNEL, SETTING_UPDATE_CUSTOM_FALLBACK,
+    SETTING_UPDATE_CUSTOM_MIRROR_URL, SETTING_UPDATE_IGNORED_VERSION, SETTING_UPDATE_MIRROR_MODE,
+    SOURCE_LABEL_CUSTOM, SOURCE_LABEL_OFFICIAL, STAGE_APPLYING, STAGE_DOWNLOADING,
+    STAGE_EXTRACTING, STAGE_VERIFYING, UPDATE_CHANNEL_CI, UPDATE_CHANNEL_STABLE,
 };
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -123,11 +124,19 @@ pub struct ManifestAssets {
     pub portable: ManifestAsset,
 }
 
+fn default_channel_stable() -> String {
+    UPDATE_CHANNEL_STABLE.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedUpdateManifest {
     pub version: String,
     pub tag: String,
+    #[serde(default = "default_channel_stable")]
+    pub channel: String,
+    #[serde(default)]
+    pub commit: Option<String>,
     pub pub_date: String,
     pub release_url: String,
     #[serde(default)]
@@ -286,6 +295,7 @@ fn build_download_client() -> AppResult<Client> {
 }
 
 struct UpdateMirrorPrefs {
+    channel: String,
     mode: String,
     custom_url: Option<String>,
     custom_fallback: bool,
@@ -293,6 +303,11 @@ struct UpdateMirrorPrefs {
 }
 
 fn load_mirror_prefs(db: &Database) -> AppResult<UpdateMirrorPrefs> {
+    let channel = match db.get_setting(SETTING_UPDATE_CHANNEL)?.as_deref() {
+        Some("ci" | "CI") => UPDATE_CHANNEL_CI.to_string(),
+        Some("stable" | "STABLE") => UPDATE_CHANNEL_STABLE.to_string(),
+        _ => current_build_channel().to_string(),
+    };
     let mode = db
         .get_setting(SETTING_UPDATE_MIRROR_MODE)?
         .unwrap_or_else(|| MIRROR_MODE_AUTO.to_string());
@@ -310,6 +325,7 @@ fn load_mirror_prefs(db: &Database) -> AppResult<UpdateMirrorPrefs> {
         .filter(|s| !s.is_empty());
 
     Ok(UpdateMirrorPrefs {
+        channel,
         mode,
         custom_url,
         custom_fallback,
@@ -396,13 +412,77 @@ async fn fetch_verified_manifest_from_candidates(
     )))
 }
 
+fn pick_newer_manifest(
+    ci_res: AppResult<(SignedUpdateManifest, String)>,
+    stable_res: AppResult<(SignedUpdateManifest, String)>,
+) -> AppResult<(SignedUpdateManifest, String)> {
+    match (ci_res, stable_res) {
+        (Ok(ci_pair), Ok(stable_pair)) => {
+            let ci_ver = parse_semver_version(&ci_pair.0.version);
+            let st_ver = parse_semver_version(&stable_pair.0.version);
+            match (ci_ver, st_ver) {
+                (Ok(cv), Ok(sv)) if sv > cv => Ok(stable_pair),
+                _ => Ok(ci_pair),
+            }
+        }
+        (Ok(ci_pair), Err(_)) => Ok(ci_pair),
+        (Err(_), Ok(stable_pair)) => Ok(stable_pair),
+        (Err(ci_err), Err(_)) => Err(ci_err),
+    }
+}
+
+async fn fetch_effective_manifest(
+    client: &Client,
+    repo: &str,
+    channel: &str,
+    mode: &str,
+    custom_url: Option<&str>,
+    custom_fallback: bool,
+) -> AppResult<(SignedUpdateManifest, String)> {
+    let pubkey = updater_public_key();
+    if channel.eq_ignore_ascii_case(UPDATE_CHANNEL_CI) {
+        let ci_canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_CI);
+        let ci_rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_CI);
+        let ci_candidates = build_candidate_urls(
+            mode,
+            custom_url,
+            custom_fallback,
+            &ci_canonical,
+            ci_rel,
+        );
+
+        let st_canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE);
+        let st_rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_STABLE);
+        let st_candidates = build_candidate_urls(
+            mode,
+            custom_url,
+            custom_fallback,
+            &st_canonical,
+            st_rel,
+        );
+
+        let (ci_res, st_res) = futures_util::future::join(
+            fetch_verified_manifest_from_candidates(client, &ci_candidates, pubkey),
+            fetch_verified_manifest_from_candidates(client, &st_candidates, pubkey),
+        )
+        .await;
+        pick_newer_manifest(ci_res, st_res)
+    } else {
+        let canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE);
+        let rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_STABLE);
+        let candidates = build_candidate_urls(mode, custom_url, custom_fallback, &canonical, rel);
+        fetch_verified_manifest_from_candidates(client, &candidates, pubkey).await
+    }
+}
+
 fn manifest_to_update_info(
     manifest: &SignedUpdateManifest,
     source_label: String,
     install_kind: InstallKind,
     ignored_version: Option<&str>,
 ) -> AppResult<AppUpdateInfo> {
-    let has_update = is_remote_version_newer(APP_VERSION, &manifest.version)?;
+    let running_ver = current_app_version();
+    let has_update = is_remote_version_newer(running_ver, &manifest.version)?;
     let asset = match install_kind {
         InstallKind::Nsis => &manifest.assets.nsis,
         InstallKind::Portable => &manifest.assets.portable,
@@ -411,12 +491,21 @@ fn manifest_to_update_info(
     let is_ignored = ignored_version.is_some_and(|ign| {
         ign.trim().trim_start_matches(['v', 'V']) == latest_clean
     });
+    let channel = if manifest.channel.trim().eq_ignore_ascii_case(UPDATE_CHANNEL_CI)
+        || manifest.tag.eq_ignore_ascii_case("ci-latest")
+    {
+        UPDATE_CHANNEL_CI.to_string()
+    } else {
+        UPDATE_CHANNEL_STABLE.to_string()
+    };
 
     Ok(AppUpdateInfo {
         has_update,
-        current_version: APP_VERSION.to_string(),
+        current_version: running_ver.to_string(),
         latest_version: latest_clean.to_string(),
         tag: manifest.tag.clone(),
+        channel,
+        commit: manifest.commit.clone(),
         pub_date: manifest.pub_date.clone(),
         release_url: manifest.release_url.clone(),
         notes: manifest.notes.clone(),
@@ -432,23 +521,20 @@ fn manifest_to_update_info(
     })
 }
 
-/// Check for application updates according to the user's configured mirror policy.
+/// Check for application updates according to the user's configured channel & mirror policy.
 pub async fn check_for_updates(db: &Database) -> AppResult<AppUpdateInfo> {
     let prefs = load_mirror_prefs(db)?;
     let repo = updater_repo();
-    let canonical = canonical_manifest_url(repo);
-    let rel = manifest_rel_path();
-    let candidates = build_candidate_urls(
+    let client = build_manifest_client()?;
+    let (manifest, source_label) = fetch_effective_manifest(
+        &client,
+        repo,
+        &prefs.channel,
         &prefs.mode,
         prefs.custom_url.as_deref(),
         prefs.custom_fallback,
-        &canonical,
-        rel,
-    );
-
-    let client = build_manifest_client()?;
-    let (manifest, source_label) =
-        fetch_verified_manifest_from_candidates(&client, &candidates, updater_public_key()).await?;
+    )
+    .await?;
     let install_kind = detect_current_install_kind();
     manifest_to_update_info(
         &manifest,
@@ -462,6 +548,7 @@ pub async fn check_for_updates(db: &Database) -> AppResult<AppUpdateInfo> {
 pub async fn test_mirror_connection(
     mode: &str,
     custom_url: Option<&str>,
+    channel: Option<&str>,
 ) -> AppResult<MirrorTestResult> {
     let validated_mode = match validate_mirror_mode(mode) {
         Ok(m) => m,
@@ -474,6 +561,10 @@ pub async fn test_mirror_connection(
                 error: Some(e.to_string()),
             });
         }
+    };
+    let effective_channel = match channel {
+        Some(ch) => validate_update_channel(ch).unwrap_or(UPDATE_CHANNEL_STABLE),
+        None => UPDATE_CHANNEL_STABLE,
     };
 
     let mut default_label = match validated_mode {
@@ -512,19 +603,18 @@ pub async fn test_mirror_connection(
     };
 
     let repo = updater_repo();
-    let canonical = canonical_manifest_url(repo);
-    let rel = manifest_rel_path();
-    let candidates = build_candidate_urls(
+    let client = build_manifest_client()?;
+    let started = Instant::now();
+    match fetch_effective_manifest(
+        &client,
+        repo,
+        effective_channel,
         validated_mode,
         normalized_custom.as_deref(),
         false,
-        &canonical,
-        rel,
-    );
-
-    let client = build_manifest_client()?;
-    let started = Instant::now();
-    match fetch_verified_manifest_from_candidates(&client, &candidates, updater_public_key()).await {
+    )
+    .await
+    {
         Ok((manifest, source_label)) => Ok(MirrorTestResult {
             ok: true,
             source_label,
@@ -1099,25 +1189,21 @@ pub async fn download_and_apply_update(
 ) -> AppResult<ApplyAppUpdateResult> {
     let prefs = load_mirror_prefs(db)?;
     let repo = updater_repo();
-    let manifest_candidates = build_candidate_urls(
+    let manifest_client = build_manifest_client()?;
+    let (manifest, _manifest_source) = fetch_effective_manifest(
+        &manifest_client,
+        repo,
+        &prefs.channel,
         &prefs.mode,
         prefs.custom_url.as_deref(),
         prefs.custom_fallback,
-        &canonical_manifest_url(repo),
-        manifest_rel_path(),
-    );
-
-    let manifest_client = build_manifest_client()?;
-    let (manifest, _manifest_source) = fetch_verified_manifest_from_candidates(
-        &manifest_client,
-        &manifest_candidates,
-        updater_public_key(),
     )
     .await?;
 
-    if !is_remote_version_newer(APP_VERSION, &manifest.version)? {
+    let running_ver = current_app_version();
+    if !is_remote_version_newer(running_ver, &manifest.version)? {
         return Err(AppError::InvalidInput(format!(
-            "当前已是最新版本 v{APP_VERSION}，无需更新"
+            "当前已是最新版本 v{running_ver}，无需更新"
         )));
     }
 
@@ -1408,6 +1494,58 @@ mod tests {
         })
         .to_string();
         assert!(verify_manifest_envelope(&missing_sig, &pub1_b64).is_err());
+    }
+
+    #[test]
+    fn test_ci_channel_pick_newer_manifest_and_fallback() {
+        let make_m = |ver: &str, tag: &str, ch: &str| SignedUpdateManifest {
+            version: ver.to_string(),
+            tag: tag.to_string(),
+            channel: ch.to_string(),
+            commit: if ch == "ci" { Some("8c15813".to_string()) } else { None },
+            pub_date: "2026-12-20T00:00:00Z".to_string(),
+            release_url: format!("https://github.com/demogest/CraftShelf/releases/tag/{tag}"),
+            notes: String::new(),
+            changelog_sections: vec![],
+            assets: ManifestAssets {
+                nsis: ManifestAsset {
+                    filename: "setup.exe".to_string(),
+                    sha256: "a".repeat(64),
+                    size: 100,
+                },
+                portable: ManifestAsset {
+                    filename: "portable.zip".to_string(),
+                    sha256: "b".repeat(64),
+                    size: 100,
+                },
+            },
+        };
+
+        // CI ahead of stable -> picks CI
+        let chosen = pick_newer_manifest(
+            Ok((make_m("0.3.2-ci.3.g8c15813", "ci-latest", "ci"), "ci-src".into())),
+            Ok((make_m("0.3.1", "v0.3.1", "stable"), "st-src".into())),
+        )
+        .unwrap();
+        assert_eq!(chosen.0.version, "0.3.2-ci.3.g8c15813");
+        assert_eq!(chosen.0.channel, "ci");
+
+        // Stable release 0.3.2 surpasses 0.3.2-ci.3 -> picks stable
+        let chosen2 = pick_newer_manifest(
+            Ok((make_m("0.3.2-ci.3.g8c15813", "ci-latest", "ci"), "ci-src".into())),
+            Ok((make_m("0.3.2", "v0.3.2", "stable"), "st-src".into())),
+        )
+        .unwrap();
+        assert_eq!(chosen2.0.version, "0.3.2");
+        assert_eq!(chosen2.0.channel, "stable");
+
+        // CI 404 before first CI build -> falls back gracefully to stable
+        let chosen3 = pick_newer_manifest(
+            Err(AppError::Other("HTTP 404".into())),
+            Ok((make_m("0.3.1", "v0.3.1", "stable"), "st-src".into())),
+        )
+        .unwrap();
+        assert_eq!(chosen3.0.version, "0.3.1");
     }
 
     #[test]

@@ -46,10 +46,17 @@ import type {
 } from "../types";
 import { normalizePathForCompare } from "../utils/format";
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastItem {
   id: string;
   type: "success" | "error" | "info";
   message: string;
+  action?: ToastAction;
+  durationMs?: number;
 }
 
 interface AppStore {
@@ -119,7 +126,11 @@ interface AppStore {
   setSelectedMod: (mod: ModInfo | null, enabled?: boolean | null) => void;
   setVisibleModHashes: (hashes: string[]) => void;
   setProgress: (p: ProgressEvent | null) => void;
-  pushToast: (type: ToastItem["type"], message: string) => void;
+  pushToast: (
+    type: ToastItem["type"],
+    message: string,
+    options?: { action?: ToastAction; durationMs?: number },
+  ) => void;
   dismissToast: (id: string) => void;
 
   // Environment & Versions actions
@@ -325,12 +336,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
   appUpdateError: null,
   showAppUpdateModal: false,
 
-  pushToast: (type, message) => {
+  pushToast: (type, message, options) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, type, message }] }));
+    const durationMs = options?.durationMs ?? 4200;
+    set((s) => ({
+      toasts: [
+        ...s.toasts.slice(-3),
+        { id, type, message, action: options?.action, durationMs },
+      ],
+    }));
     window.setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 4200);
+    }, durationMs);
   },
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
@@ -374,6 +391,34 @@ export const useAppStore = create<AppStore>((set, get) => ({
       void get().loadAccounts();
       void get().loadMsAuthConfig();
 
+      // Lightweight post-update notice ONLY for Stable releases (never interrupts CI builds or first-time users)
+      try {
+        const isStableRelease =
+          config.buildChannel !== "ci" && !config.appVersion.includes("-ci.");
+        if (isStableRelease && config.appVersion) {
+          const storageKey = "craftshelf.lastSeenStableVersion";
+          const prevVersion = window.localStorage.getItem(storageKey);
+          window.localStorage.setItem(storageKey, config.appVersion);
+          if (prevVersion && prevVersion !== config.appVersion && !shouldAutoTour) {
+            const ver = config.appVersion;
+            get().pushToast("success", `CraftShelf 已更新至正式版 v${ver}`, {
+              durationMs: 9000,
+              action: {
+                label: "查看更新内容",
+                onClick: () => {
+                  const releaseUrl = `https://github.com/demogest/CraftShelf/releases/tag/v${ver}`;
+                  void api.openExternalUrl(releaseUrl).catch(() => {
+                    get().openSettings("updates");
+                  });
+                },
+              },
+            });
+          }
+        }
+      } catch {
+        // Ignore storage access errors
+      }
+
       // Schedule background silent app update check ~2.5s after init
       if (config.updateAutoCheck && !hasScheduledStartupUpdateCheck) {
         hasScheduledStartupUpdateCheck = true;
@@ -411,8 +456,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
               javaInstallDir: freshConfig.javaInstallDir,
               downloadMirror: freshConfig.downloadMirror,
               appVersion: freshConfig.appVersion,
+              buildChannel: freshConfig.buildChannel,
+              buildCommit: freshConfig.buildCommit,
               installKind: freshConfig.installKind,
               updateAutoCheck: freshConfig.updateAutoCheck,
+              updateChannel: freshConfig.updateChannel,
               updateMirrorMode: freshConfig.updateMirrorMode,
               updateCustomMirrorUrl: freshConfig.updateCustomMirrorUrl,
               updateCustomFallback: freshConfig.updateCustomFallback,

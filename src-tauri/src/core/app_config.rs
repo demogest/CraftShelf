@@ -5,6 +5,36 @@ use crate::error::AppResult;
 /// Application version synchronized from `Cargo.toml` at compile time.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Optional compile-time override version injected by CI builds (e.g. `0.3.2-ci.4.g8c15813`).
+const BUILTIN_BUILD_VERSION: Option<&str> = option_env!("CRAFTSHELF_BUILD_VERSION");
+/// Optional compile-time build channel (`"stable"` | `"ci"`).
+const BUILTIN_BUILD_CHANNEL: Option<&str> = option_env!("CRAFTSHELF_BUILD_CHANNEL");
+/// Optional compile-time short Git commit SHA injected by CI builds.
+const BUILTIN_BUILD_COMMIT: Option<&str> = option_env!("CRAFTSHELF_BUILD_COMMIT");
+
+/// Effective running CraftShelf version (prefers CI compile-time SemVer override when present).
+pub fn current_app_version() -> &'static str {
+    BUILTIN_BUILD_VERSION
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(APP_VERSION)
+}
+
+/// Effective channel this binary was built for (`"ci"` or `"stable"`).
+pub fn current_build_channel() -> &'static str {
+    match BUILTIN_BUILD_CHANNEL.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("ci") => "ci",
+        _ => "stable",
+    }
+}
+
+/// Optional short commit SHA embedded in CI builds.
+pub fn current_build_commit() -> Option<&'static str> {
+    BUILTIN_BUILD_COMMIT
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Shared HTTP User-Agent strings derived from the Cargo package version.
 pub const HTTP_USER_AGENT: &str = concat!(
     "CraftShelf/",

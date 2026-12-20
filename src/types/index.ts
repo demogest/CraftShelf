@@ -89,8 +89,11 @@ export interface AppConfig {
   hasCurseforgeApiKey: boolean;
   onboardingCompleted: boolean;
   appVersion: string;
+  buildChannel: "stable" | "ci" | string;
+  buildCommit: string | null;
   installKind: "nsis" | "portable" | string;
   updateAutoCheck: boolean;
+  updateChannel: "stable" | "ci" | string;
   updateMirrorMode: "auto" | "official" | "custom" | string;
   updateCustomMirrorUrl: string | null;
   updateCustomFallback: boolean;
@@ -99,6 +102,7 @@ export interface AppConfig {
 
 export interface UpdateSettingsInput {
   autoCheck: boolean;
+  channel?: "stable" | "ci";
   mirrorMode: "auto" | "official" | "custom";
   customMirrorUrl: string | null;
   customFallback: boolean;
@@ -121,6 +125,8 @@ export interface AppUpdateInfo {
   currentVersion: string;
   latestVersion: string;
   tag: string;
+  channel: "stable" | "ci" | string;
+  commit: string | null;
   pubDate: string;
   releaseUrl: string;
   notes: string;

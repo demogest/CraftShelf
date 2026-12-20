@@ -69,6 +69,10 @@ function normalizeMirrorMode(m?: string): "auto" | "official" | "custom" {
   return m === "official" || m === "custom" ? m : "auto";
 }
 
+function normalizeUpdateChannel(c?: string): "stable" | "ci" {
+  return c === "ci" ? "ci" : "stable";
+}
+
 function normalizeThemePref(t?: string): ThemePreference {
   if (t === "light" || t === "dark" || t === "system") return t;
   return "system";
@@ -122,6 +126,9 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
   const [confirmRestartWithGames, setConfirmRestartWithGames] = useState(false);
 
   // Updates tab state
+  const [updateChannel, setUpdateChannel] = useState<"stable" | "ci">(() =>
+    normalizeUpdateChannel(config?.updateChannel),
+  );
   const [mirrorMode, setMirrorMode] = useState<"auto" | "official" | "custom">(() =>
     normalizeMirrorMode(config?.updateMirrorMode),
   );
@@ -152,10 +159,16 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
 
   useEffect(() => {
     if (!config) return;
+    setUpdateChannel(normalizeUpdateChannel(config.updateChannel));
     setMirrorMode(normalizeMirrorMode(config.updateMirrorMode));
     setCustomMirrorUrl(config.updateCustomMirrorUrl ?? "");
     setCustomFallback(config.updateCustomFallback);
-  }, [config?.updateMirrorMode, config?.updateCustomMirrorUrl, config?.updateCustomFallback]);
+  }, [
+    config?.updateChannel,
+    config?.updateMirrorMode,
+    config?.updateCustomMirrorUrl,
+    config?.updateCustomFallback,
+  ]);
 
   const busy = scanning || migrating;
   useEscapeKey(onClose, busy);
@@ -303,10 +316,36 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     try {
       await saveUpdateSettings({
         autoCheck: !autoCheckEnabled,
+        channel: updateChannel,
         mirrorMode: savedMode,
         customMirrorUrl: config?.updateCustomMirrorUrl ?? null,
         customFallback: config?.updateCustomFallback ?? true,
       });
+    } finally {
+      setSavingUpdateSettings(false);
+    }
+  };
+
+  const handleSelectUpdateChannel = async (channel: "stable" | "ci") => {
+    if (channel === updateChannel) return;
+    const prev = updateChannel;
+    const savedMode = normalizeMirrorMode(config?.updateMirrorMode);
+    setUpdateChannel(channel);
+    setMirrorTestResult(null);
+    setSavingUpdateSettings(true);
+    try {
+      const ok = await saveUpdateSettings({
+        autoCheck: autoCheckEnabled,
+        channel,
+        mirrorMode: savedMode,
+        customMirrorUrl: config?.updateCustomMirrorUrl ?? null,
+        customFallback: config?.updateCustomFallback ?? true,
+      });
+      if (!ok) {
+        setUpdateChannel(prev);
+      } else {
+        void checkForAppUpdates(true);
+      }
     } finally {
       setSavingUpdateSettings(false);
     }
@@ -322,6 +361,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     try {
       const ok = await saveUpdateSettings({
         autoCheck: autoCheckEnabled,
+        channel: updateChannel,
         mirrorMode: mode,
         customMirrorUrl: config?.updateCustomMirrorUrl ?? null,
         customFallback: config?.updateCustomFallback ?? true,
@@ -344,6 +384,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     try {
       await saveUpdateSettings({
         autoCheck: autoCheckEnabled,
+        channel: updateChannel,
         mirrorMode: "custom",
         customMirrorUrl: trimmed,
         customFallback,
@@ -365,6 +406,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
       const res = await api.testUpdateMirror(
         mirrorMode,
         mirrorMode === "custom" ? trimmed : null,
+        updateChannel,
       );
       setMirrorTestResult(res);
     } catch (e) {
@@ -1223,6 +1265,15 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                         CraftShelf v{config?.appVersion || "—"}
                       </span>
                       <span className="badge">{installKindLabel}</span>
+                      <span
+                        className={`badge ${
+                          config?.buildChannel === "ci" ? "badge-warning" : ""
+                        }`}
+                      >
+                        {config?.buildChannel === "ci"
+                          ? `CI 构建${config.buildCommit ? ` · ${config.buildCommit}` : ""}`
+                          : "稳定版"}
+                      </span>
                       {appUpdateInfo?.hasUpdate && (
                         <button
                           type="button"
@@ -1299,6 +1350,65 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                       }`}
                     />
                   </button>
+                </div>
+
+                {/* Update Channel Selector */}
+                <div className="space-y-2">
+                  <span className="section-label">更新渠道</span>
+                  <div
+                    role="radiogroup"
+                    aria-label="更新渠道"
+                    className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+                  >
+                    {(
+                      [
+                        {
+                          id: "stable",
+                          title: "稳定版 (Stable)",
+                          desc: "仅在正式发版（bump version）时推送，经过完整验证，适合日常主力使用",
+                        },
+                        {
+                          id: "ci",
+                          title: "CI 预览版 (CI)",
+                          desc: "每次 feat / fix 等非文档代码更新自动构建发布，抢先体验最新功能与修复",
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = updateChannel === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          disabled={savingUpdateSettings}
+                          aria-checked={active}
+                          onClick={() => void handleSelectUpdateChannel(opt.id)}
+                          className={`p-3 rounded-[var(--radius-lg)] border text-left flex items-start gap-2 transition-colors ${
+                            active
+                              ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                              : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`mt-0.5 w-3.5 h-3.5 rounded-full border-2 shrink-0 grid place-items-center transition-colors ${
+                              active ? "border-[var(--accent)]" : "border-[var(--border-strong)]"
+                            }`}
+                          >
+                            {active && <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />}
+                          </span>
+                          <span className="min-w-0 space-y-1">
+                            <span className="block font-semibold text-[var(--text-primary)] leading-snug">
+                              {opt.title}
+                            </span>
+                            <span className="block text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                              {opt.desc}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {/* 3-option mirror mode cards */}

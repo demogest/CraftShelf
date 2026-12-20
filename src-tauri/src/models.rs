@@ -127,8 +127,11 @@ pub struct AppConfig {
     pub has_curseforge_api_key: bool,
     pub onboarding_completed: bool,
     pub app_version: String,
+    pub build_channel: String,
+    pub build_commit: Option<String>,
     pub install_kind: String,
     pub update_auto_check: bool,
+    pub update_channel: String,
     pub update_mirror_mode: String,
     pub update_custom_mirror_url: Option<String>,
     pub update_custom_fallback: bool,
@@ -847,6 +850,8 @@ pub struct GameExitEvent {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettingsInput {
     pub auto_check: bool,
+    #[serde(default)]
+    pub channel: Option<String>,
     pub mirror_mode: String,
     pub custom_mirror_url: Option<String>,
     pub custom_fallback: bool,
@@ -875,6 +880,8 @@ pub struct AppUpdateInfo {
     pub current_version: String,
     pub latest_version: String,
     pub tag: String,
+    pub channel: String,
+    pub commit: Option<String>,
     pub pub_date: String,
     pub release_url: String,
     pub notes: String,

@@ -86,7 +86,7 @@ impl Database {
                     'active_game_root_id', 'default_java_path', 'java_install_dir',
                     'download_mirror', 'curseforge_api_key_enc',
                     'onboarding_completed',
-                    'update_auto_check', 'update_mirror_mode',
+                    'update_auto_check', 'update_channel', 'update_mirror_mode',
                     'update_custom_mirror_url', 'update_custom_fallback',
                     'update_ignored_version'
                 )",
@@ -103,6 +103,12 @@ impl Database {
                 map.remove("update_auto_check").as_deref(),
                 Some("0" | "false" | "FALSE")
             );
+            let build_channel = crate::core::app_config::current_build_channel().to_string();
+            let update_channel = match map.remove("update_channel").as_deref() {
+                Some("ci" | "CI") => "ci".to_string(),
+                Some("stable" | "STABLE") => "stable".to_string(),
+                _ => build_channel.clone(),
+            };
             let update_mirror_mode = match map.remove("update_mirror_mode").as_deref() {
                 Some("official") => "official".to_string(),
                 Some("custom") => "custom".to_string(),
@@ -152,11 +158,14 @@ impl Database {
                     map.remove("onboarding_completed").as_deref(),
                     Some("1" | "true")
                 ),
-                app_version: crate::core::app_config::APP_VERSION.to_string(),
+                app_version: crate::core::app_config::current_app_version().to_string(),
+                build_channel,
+                build_commit: crate::core::app_config::current_build_commit().map(str::to_string),
                 install_kind: crate::core::app_updater::detect_current_install_kind()
                     .as_str()
                     .to_string(),
                 update_auto_check,
+                update_channel,
                 update_mirror_mode,
                 update_custom_mirror_url,
                 update_custom_fallback,

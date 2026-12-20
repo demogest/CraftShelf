@@ -89,8 +89,8 @@ export const api = {
     invoke<AppConfig>("save_update_settings", { input }),
   setIgnoredUpdateVersion: (version: string | null) =>
     invoke<AppConfig>("set_ignored_update_version", { version }),
-  testUpdateMirror: (mode: string, customUrl: string | null) =>
-    invoke<MirrorTestResult>("test_update_mirror", { mode, customUrl }),
+  testUpdateMirror: (mode: string, customUrl: string | null, channel?: string | null) =>
+    invoke<MirrorTestResult>("test_update_mirror", { mode, customUrl, channel: channel ?? null }),
 
   // Accounts & Microsoft Official Auth
   listAccounts: () => invoke<AccountSummary[]>("list_accounts"),

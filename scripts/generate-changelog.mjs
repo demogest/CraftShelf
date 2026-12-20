@@ -251,16 +251,30 @@ function stripInternalFields(sections) {
   }));
 }
 
-function renderMarkdown(version, fromTag, toRef, repoSlug, sections) {
-  const lines = [`## CraftShelf v${version} 更新日志`, ""];
+function renderMarkdown(version, fromTag, toRef, repoSlug, sections, isCiBuild) {
+  const heading = isCiBuild
+    ? `## CraftShelf v${version} (CI 预览构建)`
+    : `## CraftShelf v${version} 更新日志`;
+  const lines = [heading, ""];
 
   if (fromTag) {
-    const compareTo = toRef === "HEAD" ? `v${version}` : toRef;
+    let compareTo = toRef;
+    if (toRef === "HEAD") {
+      if (isCiBuild) {
+        try {
+          compareTo = runGit(["rev-parse", "--short=7", "HEAD"]).trim() || "HEAD";
+        } catch {
+          compareTo = "HEAD";
+        }
+      } else {
+        compareTo = `v${version}`;
+      }
+    }
     if (repoSlug) {
       const compareUrl = `https://github.com/${repoSlug}/compare/${fromTag}...${compareTo}`;
       lines.push(`> 变更范围：[\`${fromTag}...${compareTo}\`](${compareUrl})`, "");
     } else {
-      lines.push(`> 变更范围：\`${fromTag}..${toRef}\``, "");
+      lines.push(`> 变更范围：\`${fromTag}..${compareTo}\``, "");
     }
   }
 
@@ -305,7 +319,8 @@ function main() {
 
   const commits = readCommits(fromTag, toRef);
   const sectionsWithFullHash = buildChangelogSections(commits);
-  const notes = renderMarkdown(version, fromTag, toRef, repoSlug, sectionsWithFullHash);
+  const isCiBuild = version.includes("-ci.");
+  const notes = renderMarkdown(version, fromTag, toRef, repoSlug, sectionsWithFullHash, isCiBuild);
   const changelogSections = stripInternalFields(sectionsWithFullHash);
 
   const result = {
