@@ -18,6 +18,7 @@ import { VersionsView } from "./components/VersionsView";
 import { AccountManagerModal } from "./components/modals/AccountManagerModal";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
 import { AppUpdateModal } from "./components/modals/AppUpdateModal";
+import { CrashReportModal } from "./components/modals/CrashReportModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ExternalLinkModal } from "./components/modals/ExternalLinkModal";
 import { ImportModal } from "./components/modals/ImportModal";
@@ -79,6 +80,9 @@ export default function App() {
   const promptChecked = useAppStore((s) => s.protocolPromptCheckedThisSession);
   const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
   const runningGames = useAppStore((s) => s.runningGames);
+  const crashReport = useAppStore((s) => s.crashReport);
+  const showCrashReportModal = useAppStore((s) => s.showCrashReportModal);
+  const closeCrashReportModal = useAppStore((s) => s.closeCrashReportModal);
   const pushToast = useAppStore((s) => s.pushToast);
   const [confirmBannerRestart, setConfirmBannerRestart] = useState(false);
   const [deepLinks, setDeepLinks] = useState<string[]>([]);
@@ -609,6 +613,10 @@ export default function App() {
       {showLinkImportModal && <LinkImportModal />}
       {linkActive && <ExternalLinkModal />}
       {showProtocolPrompt && !linkActive && <ProtocolPromptModal />}
+
+      {showCrashReportModal && crashReport && !linkDialogOpen && (
+        <CrashReportModal report={crashReport} onClose={closeCrashReportModal} />
+      )}
 
       <GlobalContextMenu
         onCreatePreset={() => setShowCreateModal(true)}

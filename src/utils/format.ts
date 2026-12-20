@@ -156,5 +156,16 @@ export function joinPath(base: string, ...segments: string[]): string {
 }
 
 export function normalizePathForCompare(path: string): string {
-  return path.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+  let normalized = path.trim();
+  if (/^(?:\\\\|\/\/)\?(?:\\|\/)unc(?:\\|\/)/i.test(normalized)) {
+    normalized = "//" + normalized.replace(/^(?:\\\\|\/\/)\?(?:\\|\/)unc(?:\\|\/)+/i, "");
+  } else if (/^(?:\\\\|\/\/)\?(?:\\|\/)/i.test(normalized)) {
+    normalized = normalized.replace(/^(?:\\\\|\/\/)\?(?:\\|\/)/i, "");
+  }
+  const isUnc = /^(?:\\\\|\/\/(?!\/))/.test(normalized);
+  normalized = normalized.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (isUnc && normalized.length > 0 && !normalized.startsWith("//")) {
+    normalized = `/${normalized}`;
+  }
+  return normalized;
 }

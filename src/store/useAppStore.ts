@@ -13,6 +13,7 @@ import type {
   AppUpdateInfo,
   AppUpdateProgressEvent,
   CompleteManualModsResult,
+  CrashAnalysisReport,
   CreatePresetInput,
   GameExitEvent,
   GameLogEntry,
@@ -58,6 +59,22 @@ import {
 export interface ToastAction {
   label: string;
   onClick: () => void;
+}
+
+export interface GameInstanceMeta {
+  instanceId: string;
+  versionId: string;
+  gameDir: string;
+  rootPath: string;
+  launchedAtMs: number;
+}
+
+export interface LastCrashContext {
+  instanceId: string;
+  versionId: string;
+  gameDir: string;
+  launchedAtMs: number;
+  message: string;
 }
 
 export interface ToastItem {
@@ -127,7 +144,13 @@ interface AppStore {
   runningGames: RunningGameInfo[];
   launchingVersionId: string | null;
   gameLogs: GameLogEntry[];
+  gameInstances: Record<string, GameInstanceMeta>;
   showConsole: boolean;
+  crashReport: CrashAnalysisReport | null;
+  crashReportInstanceId: string | null;
+  showCrashReportModal: boolean;
+  crashAnalyzing: boolean;
+  lastCrashContext: LastCrashContext | null;
 
   // App Auto-Updater state
   appUpdateInfo: AppUpdateInfo | null;
@@ -257,6 +280,16 @@ interface AppStore {
   handleGameExit: (evt: GameExitEvent) => void;
   clearGameLogs: () => void;
   setShowConsole: (show: boolean) => void;
+  analyzeCrashForInstance: (opts?: {
+    instanceId?: string | null;
+    versionId?: string | null;
+    gameDir?: string | null;
+    launchedAtMs?: number | null;
+    openModal?: boolean;
+  }) => Promise<CrashAnalysisReport | null>;
+  openCrashReportModal: () => void;
+  closeCrashReportModal: () => void;
+  dismissLastCrash: () => void;
 
   // App Auto-Updater actions
   checkForAppUpdates: (silent?: boolean) => Promise<AppUpdateInfo | null>;
@@ -277,6 +310,25 @@ let nextLogSeq = 1;
 let hasScheduledStartupUpdateCheck = false;
 let hasAutoOpenedAppUpdateModal = false;
 const exitedInstanceIds = new Set<string>();
+const manualStopInstanceIds = new Set<string>();
+let crashAnalysisSeq = 0;
+
+function recordManualStop(instanceId: string) {
+  manualStopInstanceIds.add(instanceId);
+  if (manualStopInstanceIds.size > 200) {
+    const oldest = manualStopInstanceIds.values().next().value;
+    if (oldest !== undefined) manualStopInstanceIds.delete(oldest);
+  }
+}
+
+function hasOpenModalDialog(): boolean {
+  return typeof document !== "undefined" && document.querySelector(".modal-backdrop") !== null;
+}
+
+function parseStartedAtMs(startedAt: string): number {
+  const parsed = Date.parse(startedAt);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
 
 function recordExitedInstance(instanceId: string) {
   exitedInstanceIds.add(instanceId);
@@ -389,7 +441,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
   runningGames: [],
   launchingVersionId: null,
   gameLogs: [],
+  gameInstances: {},
   showConsole: false,
+  crashReport: null,
+  crashReportInstanceId: null,
+  showCrashReportModal: false,
+  crashAnalyzing: false,
+  lastCrashContext: null,
   appUpdateInfo: null,
   checkingAppUpdate: false,
   updatingApp: false,
@@ -1704,9 +1762,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
         api.getLaunchProfile(),
         api.listRunningGames(),
       ]);
-      set({
-        launchProfile,
-        runningGames: runningGames.filter((g) => !exitedInstanceIds.has(g.instanceId)),
+      set((s) => {
+        const active = runningGames.filter((g) => !exitedInstanceIds.has(g.instanceId));
+        const nextInstances = { ...s.gameInstances };
+        for (const g of active) {
+          nextInstances[g.instanceId] = {
+            instanceId: g.instanceId,
+            versionId: g.versionId,
+            gameDir: g.gameDir,
+            rootPath: g.rootPath,
+            launchedAtMs: parseStartedAtMs(g.startedAt),
+          };
+        }
+        return {
+          launchProfile,
+          runningGames: active,
+          gameInstances: nextInstances,
+        };
       });
     } catch {
       // ignore on boot
@@ -1794,6 +1866,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
           progress: null,
           launchingVersionId: null,
           runningGames: nextRunning,
+          gameInstances: {
+            ...s.gameInstances,
+            [info.instanceId]: {
+              instanceId: info.instanceId,
+              versionId: info.versionId,
+              gameDir: info.gameDir,
+              rootPath: info.rootPath,
+              launchedAtMs: parseStartedAtMs(info.startedAt),
+            },
+          },
         };
       });
 
@@ -1842,6 +1924,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   stopRunningGame: async (instanceId) => {
     try {
       await api.stopRunningGame(instanceId);
+      recordManualStop(instanceId);
       get().pushToast("info", "已发送终止信号给游戏进程");
     } catch (e) {
       get().pushToast("error", String(e));
@@ -1850,7 +1933,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   appendGameLog: (evt) => {
     set((s) => ({
-      gameLogs: [...s.gameLogs.slice(-599), { ...evt, seq: nextLogSeq++ }],
+      gameLogs: [...s.gameLogs.slice(-999), { ...evt, seq: nextLogSeq++ }],
     }));
   },
 
@@ -1860,32 +1943,217 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const stamped: GameLogEntry[] = evts.map((evt) => ({ ...evt, seq: nextLogSeq++ }));
       const combined = s.gameLogs.concat(stamped);
       return {
-        gameLogs: combined.length > 600 ? combined.slice(-600) : combined,
+        gameLogs: combined.length > 1000 ? combined.slice(-1000) : combined,
       };
     });
   },
 
   handleGameExit: (evt) => {
     recordExitedInstance(evt.instanceId);
+    const wasManuallyStopped = manualStopInstanceIds.has(evt.instanceId);
+    const isRealCrash = evt.crashed === true && !wasManuallyStopped;
+    const state = get();
+    const meta = state.gameInstances[evt.instanceId];
+    const matchedVer = !meta
+      ? state.installedVersions.find((v) => v.id === evt.versionId)
+      : undefined;
+    const resolvedGameDir = (
+      meta?.gameDir ??
+      (matchedVer
+        ? matchedVer.isIsolated
+          ? matchedVer.versionDir
+          : matchedVer.rootPath
+        : "")
+    ).trim();
+    const launchedAtMs = meta?.launchedAtMs ?? Date.now();
+
     set((s) => ({
       runningGames: s.runningGames.filter((g) => g.instanceId !== evt.instanceId),
-      showConsole: evt.crashed ? true : s.showConsole,
+      showConsole: isRealCrash ? true : s.showConsole,
+      lastCrashContext: isRealCrash
+        ? {
+            instanceId: evt.instanceId,
+            versionId: evt.versionId,
+            gameDir: resolvedGameDir,
+            launchedAtMs,
+            message: evt.message,
+          }
+        : s.lastCrashContext,
       gameLogs: [
-        ...s.gameLogs.slice(-599),
+        ...s.gameLogs.slice(-999),
         {
           instanceId: evt.instanceId,
           versionId: evt.versionId,
-          stream: evt.crashed ? "stderr" : "system",
+          stream: isRealCrash ? "stderr" : "system",
           line: `[CraftShelf] ${evt.message}`,
           seq: nextLogSeq++,
         },
       ],
     }));
-    get().pushToast(evt.crashed ? "error" : "info", evt.message);
+    get().pushToast(isRealCrash ? "error" : "info", evt.message);
+
+    if (isRealCrash) {
+      if (resolvedGameDir) {
+        void get().analyzeCrashForInstance({
+          instanceId: evt.instanceId,
+          versionId: evt.versionId,
+          gameDir: resolvedGameDir,
+          launchedAtMs,
+          openModal: false,
+        });
+      } else {
+        crashAnalysisSeq += 1;
+        set({
+          crashReport: null,
+          crashReportInstanceId: null,
+          crashAnalyzing: false,
+          showCrashReportModal: false,
+        });
+        get().pushToast("error", "未找到该实例的游戏目录，无法执行崩溃诊断");
+      }
+    }
   },
 
-  clearGameLogs: () => set({ gameLogs: [] }),
+  clearGameLogs: () =>
+    set((s) => {
+      const keepIds = new Set(s.runningGames.map((g) => g.instanceId));
+      if (s.lastCrashContext) keepIds.add(s.lastCrashContext.instanceId);
+      const keptInstances: Record<string, GameInstanceMeta> = {};
+      for (const [id, meta] of Object.entries(s.gameInstances)) {
+        if (keepIds.has(id)) keptInstances[id] = meta;
+      }
+      return { gameLogs: [], gameInstances: keptInstances };
+    }),
   setShowConsole: (showConsole) => set({ showConsole }),
+
+  analyzeCrashForInstance: async (opts = {}) => {
+    const state = get();
+    const targetId =
+      opts.instanceId !== undefined
+        ? opts.instanceId
+        : (state.lastCrashContext?.instanceId ?? null);
+    const meta = targetId ? state.gameInstances[targetId] : undefined;
+    const lastCrashForTarget =
+      targetId !== null &&
+      state.lastCrashContext !== null &&
+      state.lastCrashContext.instanceId === targetId
+        ? state.lastCrashContext
+        : null;
+    const versionId =
+      opts.versionId ??
+      meta?.versionId ??
+      lastCrashForTarget?.versionId ??
+      null;
+    const matchedVer = versionId
+      ? state.installedVersions.find((v) => v.id === versionId)
+      : undefined;
+    const gameDir = (
+      opts.gameDir?.trim() ||
+      meta?.gameDir?.trim() ||
+      lastCrashForTarget?.gameDir?.trim() ||
+      (matchedVer
+        ? matchedVer.isIsolated
+          ? matchedVer.versionDir
+          : matchedVer.rootPath
+        : "")
+    ).trim();
+    if (!gameDir) {
+      crashAnalysisSeq += 1;
+      set({
+        crashReport: null,
+        crashReportInstanceId: null,
+        crashAnalyzing: false,
+        showCrashReportModal: false,
+      });
+      get().pushToast("error", "未找到该实例的游戏目录，无法执行崩溃诊断");
+      return null;
+    }
+    const launchedAtMs =
+      opts.launchedAtMs ?? meta?.launchedAtMs ?? lastCrashForTarget?.launchedAtMs ?? null;
+    const instanceLogs = targetId
+      ? state.gameLogs.filter((l) => l.instanceId === targetId)
+      : state.gameLogs;
+    const recentLogs = instanceLogs.slice(-300).map((l) => l.line);
+
+    const seq = ++crashAnalysisSeq;
+    set((s) => ({
+      crashAnalyzing: true,
+      ...(s.crashReportInstanceId !== targetId
+        ? { crashReport: null, crashReportInstanceId: null, showCrashReportModal: false }
+        : {}),
+    }));
+    try {
+      const report = await api.analyzeGameCrash(
+        gameDir,
+        versionId,
+        null,
+        launchedAtMs,
+        recentLogs,
+      );
+      if (seq !== crashAnalysisSeq) {
+        return null;
+      }
+      const shouldShow = opts.openModal ? true : !hasOpenModalDialog();
+      set({
+        crashReport: report,
+        crashReportInstanceId: targetId,
+        crashAnalyzing: false,
+        showCrashReportModal: shouldShow,
+      });
+      if (!shouldShow) {
+        get().pushToast("info", "已生成崩溃诊断报告，关闭当前窗口后可在控制台点击查看", {
+          action: {
+            label: "查看报告",
+            onClick: () => {
+              if (get().crashReport === report) {
+                set({ showCrashReportModal: true });
+              }
+            },
+          },
+        });
+      }
+      return report;
+    } catch (e) {
+      if (seq !== crashAnalysisSeq) {
+        return null;
+      }
+      set({ crashAnalyzing: false });
+      get().pushToast("error", `崩溃诊断失败: ${String(e)}`);
+      return null;
+    }
+  },
+
+  openCrashReportModal: () => {
+    const state = get();
+    if (
+      state.crashReport &&
+      state.lastCrashContext &&
+      state.crashReportInstanceId === state.lastCrashContext.instanceId
+    ) {
+      set({ showCrashReportModal: true });
+    } else if (state.lastCrashContext) {
+      void get().analyzeCrashForInstance({
+        instanceId: state.lastCrashContext.instanceId,
+        versionId: state.lastCrashContext.versionId,
+        gameDir: state.lastCrashContext.gameDir,
+        launchedAtMs: state.lastCrashContext.launchedAtMs,
+        openModal: true,
+      });
+    }
+  },
+
+  closeCrashReportModal: () => set({ showCrashReportModal: false }),
+
+  dismissLastCrash: () => {
+    crashAnalysisSeq += 1;
+    set({
+      lastCrashContext: null,
+      crashReport: null,
+      crashReportInstanceId: null,
+      crashAnalyzing: false,
+      showCrashReportModal: false,
+    });
+  },
 
   checkForAppUpdates: async (silent = false) => {
     if (get().checkingAppUpdate) {
