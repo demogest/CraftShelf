@@ -1957,13 +1957,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const matchedVer = !meta
       ? state.installedVersions.find((v) => v.id === evt.versionId)
       : undefined;
-    const resolvedGameDir =
+    const resolvedGameDir = (
       meta?.gameDir ??
       (matchedVer
         ? matchedVer.isIsolated
           ? matchedVer.versionDir
           : matchedVer.rootPath
-        : "");
+        : "")
+    ).trim();
     const launchedAtMs = meta?.launchedAtMs ?? Date.now();
 
     set((s) => ({
@@ -1991,14 +1992,25 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }));
     get().pushToast(isRealCrash ? "error" : "info", evt.message);
 
-    if (isRealCrash && resolvedGameDir) {
-      void get().analyzeCrashForInstance({
-        instanceId: evt.instanceId,
-        versionId: evt.versionId,
-        gameDir: resolvedGameDir,
-        launchedAtMs,
-        openModal: false,
-      });
+    if (isRealCrash) {
+      if (resolvedGameDir) {
+        void get().analyzeCrashForInstance({
+          instanceId: evt.instanceId,
+          versionId: evt.versionId,
+          gameDir: resolvedGameDir,
+          launchedAtMs,
+          openModal: false,
+        });
+      } else {
+        crashAnalysisSeq += 1;
+        set({
+          crashReport: null,
+          crashReportInstanceId: null,
+          crashAnalyzing: false,
+          showCrashReportModal: false,
+        });
+        get().pushToast("error", "未找到该实例的游戏目录，无法执行崩溃诊断");
+      }
     }
   },
 
@@ -2016,39 +2028,60 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   analyzeCrashForInstance: async (opts = {}) => {
     const state = get();
-    const targetId = opts.instanceId ?? state.lastCrashContext?.instanceId ?? null;
+    const targetId =
+      opts.instanceId !== undefined
+        ? opts.instanceId
+        : (state.lastCrashContext?.instanceId ?? null);
     const meta = targetId ? state.gameInstances[targetId] : undefined;
+    const lastCrashForTarget =
+      targetId !== null &&
+      state.lastCrashContext !== null &&
+      state.lastCrashContext.instanceId === targetId
+        ? state.lastCrashContext
+        : null;
     const versionId =
       opts.versionId ??
       meta?.versionId ??
-      state.lastCrashContext?.versionId ??
-      state.runningGames[0]?.versionId ??
+      lastCrashForTarget?.versionId ??
       null;
     const matchedVer = versionId
       ? state.installedVersions.find((v) => v.id === versionId)
       : undefined;
-    const gameDir =
-      opts.gameDir ??
-      meta?.gameDir ??
-      state.lastCrashContext?.gameDir ??
+    const gameDir = (
+      opts.gameDir?.trim() ||
+      meta?.gameDir?.trim() ||
+      lastCrashForTarget?.gameDir?.trim() ||
       (matchedVer
         ? matchedVer.isIsolated
           ? matchedVer.versionDir
           : matchedVer.rootPath
-        : "");
+        : "")
+    ).trim();
     if (!gameDir) {
+      crashAnalysisSeq += 1;
+      set({
+        crashReport: null,
+        crashReportInstanceId: null,
+        crashAnalyzing: false,
+        showCrashReportModal: false,
+      });
       get().pushToast("error", "未找到该实例的游戏目录，无法执行崩溃诊断");
       return null;
     }
     const launchedAtMs =
-      opts.launchedAtMs ?? meta?.launchedAtMs ?? state.lastCrashContext?.launchedAtMs ?? null;
+      opts.launchedAtMs ?? meta?.launchedAtMs ?? lastCrashForTarget?.launchedAtMs ?? null;
     const instanceLogs = targetId
       ? state.gameLogs.filter((l) => l.instanceId === targetId)
       : state.gameLogs;
     const recentLogs = instanceLogs.slice(-300).map((l) => l.line);
 
     const seq = ++crashAnalysisSeq;
-    set({ crashAnalyzing: true });
+    set((s) => ({
+      crashAnalyzing: true,
+      ...(s.crashReportInstanceId !== targetId
+        ? { crashReport: null, crashReportInstanceId: null, showCrashReportModal: false }
+        : {}),
+    }));
     try {
       const report = await api.analyzeGameCrash(
         gameDir,

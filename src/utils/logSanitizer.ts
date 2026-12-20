@@ -17,6 +17,7 @@ const CREDENTIAL_MARKERS = [
   "id_token",
   "id-token",
   "id token",
+  "sessiontoken",
   "session_token",
   "session-token",
   "session token",
@@ -31,6 +32,8 @@ const CREDENTIAL_MARKERS = [
   "--token ",
   "--token=",
   "token=",
+  "token =",
+  "token:",
   "\"token\"",
   "clientsecret",
   "client_secret",
@@ -58,18 +61,39 @@ const CREDENTIAL_MARKERS = [
   "cookie:",
   "set-cookie:",
   "cookie=",
+  "\"password\"",
+  "'password'",
+  "--password ",
+  "--password=",
   "password=",
+  "password =",
   "password:",
+  "\"passwd\"",
+  "'passwd'",
+  "--passwd ",
+  "--passwd=",
   "passwd=",
   "passwd:",
+  "\"passphrase\"",
+  "'passphrase'",
+  "--passphrase ",
+  "--passphrase=",
   "passphrase=",
   "passphrase:",
+  "\"pwd\"",
+  "'pwd'",
+  "--pwd ",
+  "--pwd=",
   "pwd=",
   "pwd:",
+  "'token'",
   "$2a$",
   "$2b$",
   "$2y$",
 ];
+
+const CREDENTIAL_PATTERN_RE =
+  /(?:--?(?:password|passwd|passphrase|token|pwd)\s+|(?:password|passwd|passphrase)['"]?\s*[:=]|\b(?:pwd|token|apitoken|authtoken|csrftoken|bearertoken|jwttoken|authorization|cookie|set-cookie|api[-_ ]?key|client[-_ ]?secret)['"]?\s*[:=])/i;
 
 const HOME_PATH_RE = /(?:\\\\users\\\\|\\users\\|\/users\/|\/home\/)[\\/]*[^\\/"\t\r\n]*/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
@@ -95,6 +119,10 @@ function findEarliestCredentialMarker(lowerLine: string): number {
     if (idx !== -1 && (earliest === -1 || idx < earliest)) {
       earliest = idx;
     }
+  }
+  const match = CREDENTIAL_PATTERN_RE.exec(lowerLine);
+  if (match && (earliest === -1 || match.index < earliest)) {
+    earliest = match.index;
   }
   return earliest;
 }

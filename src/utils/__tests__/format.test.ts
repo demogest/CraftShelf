@@ -82,4 +82,24 @@ describe("joinPath and normalizePathForCompare", () => {
       normalizePathForCompare("c:/games/.minecraft/mods"),
     );
   });
+
+  it("strips Windows extended-length and UNC prefixes before comparing", () => {
+    assert.equal(
+      normalizePathForCompare("\\\\?\\C:\\Games\\.minecraft\\"),
+      normalizePathForCompare("c:/games/.minecraft"),
+    );
+    assert.equal(
+      normalizePathForCompare("//?/C:/Games/.minecraft/"),
+      "c:/games/.minecraft",
+    );
+    assert.equal(
+      normalizePathForCompare("\\\\?\\UNC\\Server\\Share\\.minecraft\\"),
+      normalizePathForCompare("\\\\server\\share\\.minecraft"),
+    );
+    assert.equal(
+      normalizePathForCompare("//?/unc/SERVER/Share/.minecraft/"),
+      "//server/share/.minecraft",
+    );
+    assert.equal(normalizePathForCompare("///posix/path/"), "/posix/path");
+  });
 });

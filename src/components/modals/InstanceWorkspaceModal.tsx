@@ -114,13 +114,22 @@ export function InstanceWorkspaceModal({
       : "当前游戏目录由多个版本共享，修改会影响所有使用该目录的版本。",
   );
 
-  // Asset lists (shaderpacks / resourcepacks / datapacks)
-  const [assets, setAssets] = useState<InstanceAssetItem[]>([]);
+  // Asset lists (shaderpacks / resourcepacks / datapacks) bound to target context
+  type ManageableAssetKind = Exclude<InstanceAssetKind, "screenshots">;
+  const [assetState, setAssetState] = useState<{
+    kind: ManageableAssetKind;
+    saveName: string | null;
+    items: InstanceAssetItem[];
+  } | null>(null);
   const [assetsLoading, setAssetsLoading] = useState(false);
   const [assetError, setAssetError] = useState<string | null>(null);
   const [assetQuery, setAssetQuery] = useState("");
   const [selectedDatapackWorld, setSelectedDatapackWorld] = useState<string>("");
-  const [confirmDeleteAsset, setConfirmDeleteAsset] = useState<InstanceAssetItem | null>(null);
+  const [confirmDeleteAsset, setConfirmDeleteAsset] = useState<{
+    kind: ManageableAssetKind;
+    saveName: string | null;
+    item: InstanceAssetItem;
+  } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   // World saves & backups
@@ -164,6 +173,16 @@ export function InstanceWorkspaceModal({
   const configsReqId = useRef(0);
   const configReadReqId = useRef(0);
   const shotsReqId = useRef(0);
+
+  const activeAssetKind: ManageableAssetKind | null =
+    tab === "shaderpacks" || tab === "resourcepacks" || tab === "datapacks" ? tab : null;
+  const activeAssetSaveName: string | null =
+    tab === "datapacks" ? selectedDatapackWorld || null : null;
+  const activeAssetContextRef = useRef<{
+    kind: ManageableAssetKind | null;
+    saveName: string | null;
+  }>({ kind: activeAssetKind, saveName: activeAssetSaveName });
+  activeAssetContextRef.current = { kind: activeAssetKind, saveName: activeAssetSaveName };
 
   const configDirty =
     selectedConfigPath !== null && !configContentLoading && configDraft !== configOriginal;
@@ -221,19 +240,34 @@ export function InstanceWorkspaceModal({
   }, anyBusy);
 
   const loadAssets = useCallback(
-    async (kind: InstanceAssetKind, saveName: string | null) => {
+    async (kind: ManageableAssetKind, saveName: string | null) => {
       const reqId = ++assetReqId.current;
       setAssetsLoading(true);
       setAssetError(null);
+      setAssetState((prev) =>
+        prev && prev.kind === kind && prev.saveName === saveName ? prev : null,
+      );
       try {
         const res = await api.listInstanceAssets(version.versionDir, kind, saveName);
-        if (reqId !== assetReqId.current) return;
+        if (
+          reqId !== assetReqId.current ||
+          activeAssetContextRef.current.kind !== kind ||
+          activeAssetContextRef.current.saveName !== saveName
+        ) {
+          return;
+        }
         applyListingMeta(res);
-        setAssets(res.items);
+        setAssetState({ kind, saveName, items: res.items });
       } catch (e) {
-        if (reqId !== assetReqId.current) return;
+        if (
+          reqId !== assetReqId.current ||
+          activeAssetContextRef.current.kind !== kind ||
+          activeAssetContextRef.current.saveName !== saveName
+        ) {
+          return;
+        }
         setAssetError(formatError(e));
-        setAssets([]);
+        setAssetState({ kind, saveName, items: [] });
       } finally {
         if (reqId === assetReqId.current) setAssetsLoading(false);
       }
@@ -350,12 +384,16 @@ export function InstanceWorkspaceModal({
       void loadAssets(tab, null);
     } else if (tab === "datapacks") {
       void loadWorlds();
-    } else if (tab === "saves") {
-      void loadWorlds();
-    } else if (tab === "configs") {
-      void loadConfigs();
-    } else if (tab === "screenshots") {
-      void loadScreenshots();
+    } else {
+      assetReqId.current += 1;
+      setAssetsLoading(false);
+      if (tab === "saves") {
+        void loadWorlds();
+      } else if (tab === "configs") {
+        void loadConfigs();
+      } else if (tab === "screenshots") {
+        void loadScreenshots();
+      }
     }
   }, [tab, loadAssets, loadWorlds, loadConfigs, loadScreenshots]);
 
@@ -365,11 +403,31 @@ export function InstanceWorkspaceModal({
     void loadAssets("datapacks", selectedDatapackWorld || null);
   }, [tab, selectedDatapackWorld, loadAssets]);
 
+  const isGameDirRunningLive = useCallback(
+    () =>
+      useAppStore
+        .getState()
+        .runningGames.some(
+          (g) => normalizePathForCompare(g.gameDir) === normalizePathForCompare(resolvedGameDir),
+        ),
+    [resolvedGameDir],
+  );
+
   const handleToggleAsset = async (
-    kind: "shaderpacks" | "resourcepacks" | "datapacks",
+    kind: ManageableAssetKind,
+    saveName: string | null,
     item: InstanceAssetItem,
   ) => {
-    const saveName = kind === "datapacks" ? selectedDatapackWorld || null : null;
+    if (
+      activeAssetContextRef.current.kind !== kind ||
+      activeAssetContextRef.current.saveName !== saveName
+    ) {
+      return;
+    }
+    if (kind === "datapacks" && saveName && isGameDirRunningLive()) {
+      pushToast("error", "当前游戏正在运行中，已禁止修改世界级数据包，请先关闭游戏再操作");
+      return;
+    }
     setBusyKey(`toggle:${item.fileName}`);
     try {
       await api.toggleInstanceAsset(version.versionDir, kind, item.fileName, !item.enabled, saveName);
@@ -377,7 +435,12 @@ export function InstanceWorkspaceModal({
         "success",
         `已${item.enabled ? "禁用" : "启用"}「${getAssetDisplayName(item.fileName, item.enabled)}」`,
       );
-      await loadAssets(kind, saveName);
+      if (
+        activeAssetContextRef.current.kind === kind &&
+        activeAssetContextRef.current.saveName === saveName
+      ) {
+        await loadAssets(kind, saveName);
+      }
       onAssetsChanged?.();
     } catch (e) {
       pushToast("error", `切换状态失败: ${formatError(e)}`);
@@ -386,17 +449,38 @@ export function InstanceWorkspaceModal({
     }
   };
 
-  const handleDeleteAsset = async (
-    kind: "shaderpacks" | "resourcepacks" | "datapacks",
-    item: InstanceAssetItem,
-  ) => {
-    const saveName = kind === "datapacks" ? selectedDatapackWorld || null : null;
-    setBusyKey(`delete:${item.fileName}`);
-    try {
-      await api.deleteInstanceAsset(version.versionDir, kind, item.fileName, saveName);
+  const handleDeleteAsset = async (target: {
+    kind: ManageableAssetKind;
+    saveName: string | null;
+    item: InstanceAssetItem;
+  }) => {
+    if (
+      activeAssetContextRef.current.kind !== target.kind ||
+      activeAssetContextRef.current.saveName !== target.saveName
+    ) {
       setConfirmDeleteAsset(null);
-      pushToast("info", `已删除「${item.fileName}」`);
-      await loadAssets(kind, saveName);
+      return;
+    }
+    if (target.kind === "datapacks" && target.saveName && isGameDirRunningLive()) {
+      pushToast("error", "当前游戏正在运行中，已禁止删除世界级数据包，请先关闭游戏再操作");
+      return;
+    }
+    setBusyKey(`delete:${target.item.fileName}`);
+    try {
+      await api.deleteInstanceAsset(
+        version.versionDir,
+        target.kind,
+        target.item.fileName,
+        target.saveName,
+      );
+      setConfirmDeleteAsset(null);
+      pushToast("info", `已删除「${target.item.fileName}」`);
+      if (
+        activeAssetContextRef.current.kind === target.kind &&
+        activeAssetContextRef.current.saveName === target.saveName
+      ) {
+        await loadAssets(target.kind, target.saveName);
+      }
       onAssetsChanged?.();
     } catch (e) {
       pushToast("error", `删除失败: ${formatError(e)}`);
@@ -405,15 +489,39 @@ export function InstanceWorkspaceModal({
     }
   };
 
-  const handleImportAssets = async (kind: "shaderpacks" | "resourcepacks" | "datapacks") => {
-    const saveName = kind === "datapacks" ? selectedDatapackWorld || null : null;
+  const handleImportAssets = async (kind: ManageableAssetKind, saveName: string | null) => {
+    if (
+      activeAssetContextRef.current.kind !== kind ||
+      activeAssetContextRef.current.saveName !== saveName
+    ) {
+      return;
+    }
+    if (kind === "datapacks" && saveName && isGameDirRunningLive()) {
+      pushToast("error", "当前游戏正在运行中，已禁止导入世界级数据包，请先关闭游戏再操作");
+      return;
+    }
     try {
       const files = await api.pickAssetFiles(kind);
       if (files.length === 0) return;
+      if (
+        activeAssetContextRef.current.kind !== kind ||
+        activeAssetContextRef.current.saveName !== saveName
+      ) {
+        return;
+      }
+      if (kind === "datapacks" && saveName && isGameDirRunningLive()) {
+        pushToast("error", "当前游戏正在运行中，已禁止导入世界级数据包，请先关闭游戏再操作");
+        return;
+      }
       setBusyKey("import");
       const imported = await api.importInstanceAssets(version.versionDir, kind, files, saveName);
       pushToast("success", `成功导入 ${imported.length} 个文件`);
-      await loadAssets(kind, saveName);
+      if (
+        activeAssetContextRef.current.kind === kind &&
+        activeAssetContextRef.current.saveName === saveName
+      ) {
+        await loadAssets(kind, saveName);
+      }
       onAssetsChanged?.();
     } catch (e) {
       pushToast("error", `导入失败: ${formatError(e)}`);
@@ -516,7 +624,7 @@ export function InstanceWorkspaceModal({
   };
 
   const handleSelectConfig = (relPath: string) => {
-    if (relPath === selectedConfigPath) return;
+    if (configSaving || relPath === selectedConfigPath) return;
     const run = () => {
       void openConfigFile(relPath);
     };
@@ -528,7 +636,7 @@ export function InstanceWorkspaceModal({
   };
 
   const handleTabChange = (next: WorkspaceTab) => {
-    if (next === tab) return;
+    if (anyBusy || next === tab) return;
     const run = () => setTab(next);
     if (tab === "configs" && configDirty) {
       setPendingDiscardAction(() => run);
@@ -557,12 +665,6 @@ export function InstanceWorkspaceModal({
       .catch((e) => pushToast("error", `打开路径失败: ${formatError(e)}`));
   };
 
-  const filteredAssets = useMemo(() => {
-    const q = assetQuery.trim().toLowerCase();
-    if (!q) return assets;
-    return assets.filter((a) => a.fileName.toLowerCase().includes(q));
-  }, [assets, assetQuery]);
-
   const flatConfigs = useMemo(() => flattenConfigFiles(configEntries), [configEntries]);
   const filteredConfigs = useMemo(() => {
     const q = configQuery.trim().toLowerCase();
@@ -576,25 +678,55 @@ export function InstanceWorkspaceModal({
     return screenshots.filter((s) => s.fileName.toLowerCase().includes(q));
   }, [screenshots, screenshotQuery]);
 
-  const renderAssetTab = (kind: "shaderpacks" | "resourcepacks" | "datapacks") => {
+  const renderAssetTab = (kind: ManageableAssetKind) => {
     const isDatapack = kind === "datapacks";
+    const expectedSaveName = isDatapack ? selectedDatapackWorld || null : null;
+    const contextMatches =
+      assetState !== null &&
+      assetState.kind === kind &&
+      assetState.saveName === expectedSaveName;
+    const currentAssets = contextMatches ? assetState.items : [];
+    const normalizedQuery = assetQuery.trim().toLowerCase();
+    const filteredAssets = normalizedQuery
+      ? currentAssets.filter((a) => a.fileName.toLowerCase().includes(normalizedQuery))
+      : currentAssets;
+    const isWorldDatapackLocked = isDatapack && Boolean(expectedSaveName) && isGameDirRunning;
     const targetFolder =
-      isDatapack && selectedDatapackWorld
-        ? joinPath(resolvedGameDir, "saves", selectedDatapackWorld, "datapacks")
+      isDatapack && expectedSaveName
+        ? joinPath(resolvedGameDir, "saves", expectedSaveName, "datapacks")
         : joinPath(resolvedGameDir, kind);
     const kindLabel =
       kind === "shaderpacks" ? "光影包" : kind === "resourcepacks" ? "材质包" : "数据包";
 
     return (
       <div className="flex flex-col h-full min-h-0 gap-3">
+        {isWorldDatapackLocked && (
+          <div
+            role="alert"
+            className="shrink-0 rounded-[var(--radius-lg)] border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <strong>当前游戏目录正在运行中</strong>
+              （{runningConflicts.map((g) => `${g.versionId} PID ${g.pid}`).join("、")}）。
+              为防止存档损坏，已禁用对世界级数据包的导入、启用/禁用与删除操作，请先关闭游戏再操作。
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
             {isDatapack && (
               <select
                 aria-label="数据包作用范围"
                 value={selectedDatapackWorld}
-                onChange={(e) => setSelectedDatapackWorld(e.target.value)}
-                className="input h-8 w-auto max-w-[220px] text-xs bg-[var(--bg-surface)]"
+                disabled={anyBusy}
+                onChange={(e) => {
+                  if (anyBusy) return;
+                  setConfirmDeleteAsset(null);
+                  setSelectedDatapackWorld(e.target.value);
+                }}
+                className="input h-8 w-auto max-w-[220px] text-xs bg-[var(--bg-surface)] disabled:opacity-60"
               >
                 <option value="">全局 datapacks/</option>
                 {worlds.map((w) => (
@@ -620,7 +752,7 @@ export function InstanceWorkspaceModal({
             <button
               type="button"
               disabled={assetsLoading || anyBusy}
-              onClick={() => void loadAssets(kind, isDatapack ? selectedDatapackWorld || null : null)}
+              onClick={() => void loadAssets(kind, expectedSaveName)}
               className="btn btn-sm btn-ghost"
             >
               <RefreshCw className={assetsLoading ? "animate-spin" : ""} />
@@ -636,8 +768,8 @@ export function InstanceWorkspaceModal({
             </button>
             <button
               type="button"
-              disabled={anyBusy}
-              onClick={() => void handleImportAssets(kind)}
+              disabled={anyBusy || isWorldDatapackLocked || !contextMatches}
+              onClick={() => void handleImportAssets(kind, expectedSaveName)}
               className="btn btn-sm btn-primary"
             >
               {busyKey === "import" ? <Loader2 className="animate-spin" /> : <Upload />}
@@ -647,7 +779,7 @@ export function InstanceWorkspaceModal({
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-          {assetsLoading ? (
+          {assetsLoading || !contextMatches ? (
             <div className="h-full min-h-[180px] flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
               <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
               正在读取{kindLabel}列表...
@@ -660,16 +792,17 @@ export function InstanceWorkspaceModal({
           ) : filteredAssets.length === 0 ? (
             <div className="h-full min-h-[180px] flex flex-col items-center justify-center gap-2 p-6 text-center text-xs text-[var(--text-muted)]">
               <p>
-                {assets.length === 0
-                  ? isDatapack && selectedDatapackWorld
-                    ? `存档「${selectedDatapackWorld}」下暂无数据包`
+                {currentAssets.length === 0
+                  ? isDatapack && expectedSaveName
+                    ? `存档「${expectedSaveName}」下暂无数据包`
                     : `当前目录暂无${kindLabel}`
                   : `没有匹配「${assetQuery.trim()}」的${kindLabel}`}
               </p>
-              {assets.length === 0 && (
+              {currentAssets.length === 0 && (
                 <button
                   type="button"
-                  onClick={() => void handleImportAssets(kind)}
+                  disabled={anyBusy || isWorldDatapackLocked}
+                  onClick={() => void handleImportAssets(kind, expectedSaveName)}
                   className="btn btn-sm btn-soft mt-1"
                 >
                   <Upload />
@@ -681,12 +814,16 @@ export function InstanceWorkspaceModal({
             <div className="divide-y divide-[var(--border-subtle)]">
               {filteredAssets.map((item) => {
                 const displayName = getAssetDisplayName(item.fileName, item.enabled);
-                const isConfirming = confirmDeleteAsset?.fileName === item.fileName;
+                const isConfirming =
+                  confirmDeleteAsset !== null &&
+                  confirmDeleteAsset.kind === kind &&
+                  confirmDeleteAsset.saveName === expectedSaveName &&
+                  confirmDeleteAsset.item.fileName === item.fileName;
                 const rowBusy =
                   busyKey === `toggle:${item.fileName}` || busyKey === `delete:${item.fileName}`;
                 return (
                   <div
-                    key={item.fileName}
+                    key={`${kind}:${expectedSaveName ?? ""}:${item.fileName}`}
                     className={`px-4 py-2.5 flex items-center justify-between gap-3 transition-colors ${
                       item.enabled ? "hover:bg-[var(--bg-hover)]/45" : "opacity-75 bg-[var(--bg-elevated)]/30"
                     }`}
@@ -725,8 +862,8 @@ export function InstanceWorkspaceModal({
                           </button>
                           <button
                             type="button"
-                            disabled={rowBusy}
-                            onClick={() => void handleDeleteAsset(kind, item)}
+                            disabled={rowBusy || anyBusy || isWorldDatapackLocked}
+                            onClick={() => void handleDeleteAsset(confirmDeleteAsset)}
                             className="btn btn-sm btn-danger"
                           >
                             {rowBusy ? <Loader2 className="animate-spin" /> : "删除"}
@@ -734,27 +871,47 @@ export function InstanceWorkspaceModal({
                         </>
                       ) : (
                         <>
-                          <Tooltip content={item.enabled ? "禁用此项（添加 .disabled 后缀）" : "启用此项"}>
-                            <button
-                              type="button"
-                              disabled={rowBusy || anyBusy}
-                              onClick={() => void handleToggleAsset(kind, item)}
-                              className={`btn btn-sm ${item.enabled ? "btn-soft" : "btn-secondary"}`}
-                            >
-                              {item.enabled ? <ToggleRight /> : <ToggleLeft />}
-                              {item.enabled ? "已启用" : "已禁用"}
-                            </button>
+                          <Tooltip
+                            content={
+                              isWorldDatapackLocked
+                                ? "游戏正在运行中，已禁用修改世界级数据包"
+                                : item.enabled
+                                  ? "禁用此项（添加 .disabled 后缀）"
+                                  : "启用此项"
+                            }
+                          >
+                            <span className="inline-flex">
+                              <button
+                                type="button"
+                                disabled={rowBusy || anyBusy || isWorldDatapackLocked}
+                                onClick={() => void handleToggleAsset(kind, expectedSaveName, item)}
+                                className={`btn btn-sm ${item.enabled ? "btn-soft" : "btn-secondary"}`}
+                              >
+                                {item.enabled ? <ToggleRight /> : <ToggleLeft />}
+                                {item.enabled ? "已启用" : "已禁用"}
+                              </button>
+                            </span>
                           </Tooltip>
-                          <Tooltip content="删除文件">
-                            <button
-                              type="button"
-                              aria-label={`删除 ${item.fileName}`}
-                              disabled={rowBusy || anyBusy}
-                              onClick={() => setConfirmDeleteAsset(item)}
-                              className="btn-icon btn-icon-sm hover:text-[var(--danger)]"
-                            >
-                              <Trash2 />
-                            </button>
+                          <Tooltip
+                            content={
+                              isWorldDatapackLocked
+                                ? "游戏正在运行中，已禁用删除世界级数据包"
+                                : "删除文件"
+                            }
+                          >
+                            <span className="inline-flex">
+                              <button
+                                type="button"
+                                aria-label={`删除 ${item.fileName}`}
+                                disabled={rowBusy || anyBusy || isWorldDatapackLocked}
+                                onClick={() =>
+                                  setConfirmDeleteAsset({ kind, saveName: expectedSaveName, item })
+                                }
+                                className="btn-icon btn-icon-sm hover:text-[var(--danger)]"
+                              >
+                                <Trash2 />
+                              </button>
+                            </span>
                           </Tooltip>
                         </>
                       )}
@@ -992,7 +1149,7 @@ export function InstanceWorkspaceModal({
             <button
               type="button"
               aria-label="刷新配置目录"
-              disabled={configsLoading}
+              disabled={configsLoading || configSaving}
               onClick={() => void loadConfigs()}
               className="btn-icon btn-icon-sm"
             >
@@ -1030,8 +1187,9 @@ export function InstanceWorkspaceModal({
                 <button
                   key={entry.relPath}
                   type="button"
+                  disabled={configSaving}
                   onClick={() => handleSelectConfig(entry.relPath)}
-                  className={`w-full text-left px-3 py-2 transition-colors ${
+                  className={`w-full text-left px-3 py-2 transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                     active
                       ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "hover:bg-[var(--bg-hover)]/60 text-[var(--text-primary)]"
@@ -1074,7 +1232,10 @@ export function InstanceWorkspaceModal({
                   <button
                     type="button"
                     disabled={configSaving}
-                    onClick={() => setConfigDraft(configOriginal)}
+                    onClick={() => {
+                      if (configSaving) return;
+                      setPendingDiscardAction(() => () => setConfigDraft(configOriginal));
+                    }}
                     className="btn btn-sm btn-ghost"
                   >
                     还原
@@ -1122,6 +1283,7 @@ export function InstanceWorkspaceModal({
               <textarea
                 aria-label={`编辑配置文件 ${selectedConfigPath}`}
                 spellCheck={false}
+                readOnly={configSaving}
                 value={configDraft}
                 onChange={(e) => setConfigDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1420,8 +1582,9 @@ export function InstanceWorkspaceModal({
                 type="button"
                 role="tab"
                 aria-selected={active}
+                disabled={anyBusy}
                 onClick={() => handleTabChange(id)}
-                className={`px-3 py-2 text-xs font-medium inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-3 py-2 text-xs font-medium inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
                   active
                     ? "border-[var(--accent)] text-[var(--accent-text)]"
                     : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -1612,7 +1775,9 @@ export function InstanceWorkspaceModal({
                 </button>
                 <button
                   type="button"
+                  disabled={configSaving}
                   onClick={() => {
+                    if (configSaving) return;
                     const action = pendingDiscardAction;
                     setPendingDiscardAction(null);
                     setConfigDraft(configOriginal);

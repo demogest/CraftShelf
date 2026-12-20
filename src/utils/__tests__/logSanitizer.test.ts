@@ -49,6 +49,26 @@ describe("sanitizeLogLine", () => {
       "pwd=secret-pwd",
       "passphrase: secret-phrase",
       "https://example.com/cb?token=secret-query-token",
+      `{"password":"secret-json-password"}`,
+      `{"password" : "secret-json-password-spaced"}`,
+      "password = secret-eq-spaced",
+      "password   =   secret-eq-multi-spaced",
+      "--password secret-cli-password",
+      "--password=secret-cli-eq-password",
+      "token: secret-colon-token",
+      "token : secret-colon-spaced-token",
+      "token = secret-eq-spaced-token",
+      "sessionToken: secret-session-token",
+      "sessionToken=secret-session-token",
+      "--passwd secret-passwd",
+      "{'password': 'secret-single-quoted-password'}",
+      "{'token': 'secret-single-quoted-token'}",
+      "db_password=secret-db-password",
+      "-Djavax.net.ssl.trustStorePassword=secret-truststore",
+      "apiToken: secret-api-token",
+      "csrfToken = secret-csrf-token",
+      "authorization : Basic secret-basic-auth",
+      "cookie = sid=secret-cookie-value",
     ];
     for (const line of secrets) {
       const cleaned = sanitizeLogLine(line);
@@ -56,6 +76,14 @@ describe("sanitizeLogLine", () => {
       assert.doesNotMatch(cleaned, /secret|SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV/i, line);
       assert.equal(sanitizeLogLine(cleaned), cleaned, `not idempotent: ${cleaned}`);
     }
+    assert.equal(
+      sanitizeLogLine("Loaded 12 tokens successfully; Tokenizer initialized"),
+      "Loaded 12 tokens successfully; Tokenizer initialized",
+    );
+    assert.equal(
+      sanitizeLogLine("passwordless login enabled"),
+      "passwordless login enabled",
+    );
   });
 
   it("masks dashed and compact UUIDs without corrupting longer hex hashes", () => {

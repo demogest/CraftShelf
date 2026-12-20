@@ -23,7 +23,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
 import { resolveInstallableJavaMajor } from "../config/java";
 import { useEscapeKey } from "../hooks/useEscapeKey";
@@ -122,23 +122,96 @@ export function VersionsView() {
   const [renameInput, setRenameInput] = useState("");
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<InstalledVersion | null>(null);
   const [ackDeleteSaves, setAckDeleteSaves] = useState(false);
+  const [deleteSaveCheck, setDeleteSaveCheck] = useState<{
+    status: "idle" | "loading" | "ok" | "error";
+    isIsolated: boolean;
+    saveCount: number;
+    backupCount: number;
+    error: string | null;
+  }>({
+    status: "idle",
+    isIsolated: false,
+    saveCount: 0,
+    backupCount: 0,
+    error: null,
+  });
+  const deleteCheckReqId = useRef(0);
 
   const isDeletingVersionRunning = useMemo(() => {
     if (!confirmDeleteVersion) return false;
+    const targetRoot = normalizePathForCompare(confirmDeleteVersion.rootPath);
+    const targetVersionDir = normalizePathForCompare(confirmDeleteVersion.versionDir);
     return runningGames.some(
       (g) =>
-        g.versionId === confirmDeleteVersion.id &&
-        normalizePathForCompare(g.rootPath) ===
-          normalizePathForCompare(confirmDeleteVersion.rootPath),
+        (g.versionId === confirmDeleteVersion.id &&
+          normalizePathForCompare(g.rootPath) === targetRoot) ||
+        normalizePathForCompare(g.gameDir) === targetVersionDir,
     );
   }, [confirmDeleteVersion, runningGames]);
 
-  const deleteRequiresSaveAck = Boolean(
-    confirmDeleteVersion &&
-      !isDeletingVersionRunning &&
-      confirmDeleteVersion.isIsolated &&
-      confirmDeleteVersion.saveCount > 0,
+  const isDeletingVersionLaunching = Boolean(
+    confirmDeleteVersion && launchingVersionId === confirmDeleteVersion.id,
   );
+  const isDeletingVersionBlocked = isDeletingVersionRunning || isDeletingVersionLaunching;
+
+  useEffect(() => {
+    if (!confirmDeleteVersion || isDeletingVersionBlocked) {
+      deleteCheckReqId.current += 1;
+      setDeleteSaveCheck({
+        status: "idle",
+        isIsolated: false,
+        saveCount: 0,
+        backupCount: 0,
+        error: null,
+      });
+      return;
+    }
+
+    const reqId = ++deleteCheckReqId.current;
+    setAckDeleteSaves(false);
+    setDeleteSaveCheck({
+      status: "loading",
+      isIsolated: confirmDeleteVersion.isIsolated,
+      saveCount: 0,
+      backupCount: 0,
+      error: null,
+    });
+
+    api
+      .listWorldSavesDetailed(confirmDeleteVersion.versionDir)
+      .then((res) => {
+        if (reqId !== deleteCheckReqId.current) return;
+        const backupCount = res.items.reduce((sum, w) => sum + (w.backupCount || 0), 0);
+        setDeleteSaveCheck({
+          status: "ok",
+          isIsolated: res.isIsolated,
+          saveCount: res.items.length,
+          backupCount,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (reqId !== deleteCheckReqId.current) return;
+        setDeleteSaveCheck({
+          status: "error",
+          isIsolated: confirmDeleteVersion.isIsolated,
+          saveCount: confirmDeleteVersion.saveCount,
+          backupCount: 0,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  }, [confirmDeleteVersion?.versionDir, confirmDeleteVersion?.id, isDeletingVersionBlocked]);
+
+  const deleteCheckPending =
+    !isDeletingVersionBlocked &&
+    (deleteSaveCheck.status === "idle" || deleteSaveCheck.status === "loading");
+
+  const deleteRequiresSaveAck =
+    !isDeletingVersionBlocked &&
+    (deleteSaveCheck.status === "error" ||
+      (deleteSaveCheck.status === "ok" &&
+        ((deleteSaveCheck.isIsolated && deleteSaveCheck.saveCount > 0) ||
+          deleteSaveCheck.backupCount > 0)));
 
   useEscapeKey(() => setConfirmDeleteVersion(null), !confirmDeleteVersion);
 
@@ -831,16 +904,22 @@ export function VersionsView() {
               </button>
             </div>
             <div className="modal-body text-[var(--text-secondary)] space-y-2.5 text-xs">
-              {isDeletingVersionRunning ? (
+              {isDeletingVersionBlocked ? (
                 <div
                   role="alert"
                   className="rounded-lg border border-rose-500/40 bg-rose-500/12 p-3 flex items-start gap-2 text-rose-700 dark:text-rose-300"
                 >
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <div>
-                    <strong>该版本正在运行中，无法删除！</strong>
+                    <strong>
+                      {isDeletingVersionRunning
+                        ? "该版本正在运行中，无法删除！"
+                        : "该版本正在启动中，无法删除！"}
+                    </strong>
                     <p className="mt-1">
-                      请先在控制台或版本列表中强制停止运行中的游戏进程，再执行删除操作。
+                      {isDeletingVersionRunning
+                        ? "请先在控制台或版本列表中强制停止运行中的游戏进程，再执行删除操作。"
+                        : "请等待启动完成并关闭游戏后，再执行删除操作。"}
                     </p>
                   </div>
                 </div>
@@ -851,22 +930,67 @@ export function VersionsView() {
                     <strong className="text-[var(--text-primary)]">{confirmDeleteVersion.id}</strong>{" "}
                     吗？此操作不可撤销。
                   </p>
-                  {confirmDeleteVersion.saveCount > 0 && confirmDeleteVersion.isIsolated && (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-amber-500/45 bg-amber-500/12 p-3 space-y-2 text-amber-800 dark:text-amber-200"
-                    >
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-                        <div>
-                          <strong>
-                            检测到 {confirmDeleteVersion.saveCount} 个世界存档！
-                          </strong>
-                          <p className="mt-0.5 text-[11px]">
-                            该版本开启了独立目录，删除版本将同时永久删除其文件夹内的全部存档、光影、配置与本地 mods。
-                          </p>
-                        </div>
+
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-amber-500/45 bg-amber-500/12 p-3 space-y-2 text-amber-800 dark:text-amber-200"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                      <div className="space-y-1 text-[11px]">
+                        <strong>重要提示：内置备份也会一并删除</strong>
+                        <p>
+                          删除版本将同时永久删除该版本目录内的所有存档及内置备份 ZIP（
+                          <code className="text-[10px]">craftshelf_backups/saves/</code>
+                          ），请先将重要存档/备份复制到版本目录之外。
+                        </p>
                       </div>
+                    </div>
+
+                    {deleteCheckPending ? (
+                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-primary)]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                        <span>正在实时复核该版本的存档与备份...</span>
+                      </div>
+                    ) : deleteSaveCheck.status === "error" ? (
+                      <p className="text-[11px] text-[var(--danger)]">
+                        实时复核存档失败：{deleteSaveCheck.error || "未知错误"}。为防止误删，请手动检查版本目录并勾选下方确认。
+                      </p>
+                    ) : deleteSaveCheck.isIsolated && deleteSaveCheck.saveCount > 0 ? (
+                      <p className="text-[11px] font-medium text-[var(--text-primary)]">
+                        实时检测到 {deleteSaveCheck.saveCount} 个独立目录世界存档
+                        {deleteSaveCheck.backupCount > 0
+                          ? `及 ${deleteSaveCheck.backupCount} 个内置备份 ZIP`
+                          : ""}
+                        ，均会随版本目录一并永久删除。
+                      </p>
+                    ) : deleteSaveCheck.backupCount > 0 ? (
+                      <p className="text-[11px] font-medium text-[var(--text-primary)]">
+                        实时检测到 {deleteSaveCheck.backupCount} 个位于该版本目录内的内置备份 ZIP，将随版本目录一并永久删除。
+                      </p>
+                    ) : !deleteSaveCheck.isIsolated && deleteSaveCheck.saveCount > 0 ? (
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        该版本使用共享目录，根目录 <code className="text-[10px]">saves/</code> 下的 {deleteSaveCheck.saveCount} 个世界存档不会随此版本文件夹被删除，但版本目录内的内置备份仍会被永久删除。
+                      </p>
+                    ) : deleteSaveCheck.isIsolated ? (
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        当前未检测到世界存档；该版本开启了独立目录，其文件夹内的光影、材质、配置、本地 mods 与内置备份目录仍会一并移除。
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        当前未检测到独立存档；若版本目录内存在手动存放的备份 ZIP，请先移出版本目录。
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenSubDir(confirmDeleteVersion.versionDir)}
+                        className="btn btn-sm btn-secondary"
+                      >
+                        <FolderOpen />
+                        打开版本目录
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -874,11 +998,14 @@ export function VersionsView() {
                           setConfirmDeleteVersion(null);
                           setWorkspaceTarget({ version: target, initialTab: "saves" });
                         }}
-                        className="btn btn-sm btn-secondary"
+                        className="btn btn-sm btn-ghost"
                       >
                         <FolderCog />
-                        先前往工作台备份存档
+                        前往工作台查看存档
                       </button>
+                    </div>
+
+                    {deleteRequiresSaveAck && (
                       <label className="flex items-start gap-2 pt-1 cursor-pointer text-[var(--text-primary)]">
                         <input
                           type="checkbox"
@@ -887,21 +1014,13 @@ export function VersionsView() {
                           className="mt-0.5 accent-rose-500"
                         />
                         <span className="text-[11px]">
-                          我已确认备份或不再需要这 {confirmDeleteVersion.saveCount} 个世界存档
+                          {deleteSaveCheck.status === "error"
+                            ? "我已知晓存档复核失败，仍确认永久删除该版本目录内的所有内容及内置备份 ZIP"
+                            : "我已将重要存档/备份复制到版本目录之外，或确认不再需要这些存档与内置备份 ZIP"}
                         </span>
                       </label>
-                    </div>
-                  )}
-                  {confirmDeleteVersion.saveCount > 0 && !confirmDeleteVersion.isIsolated && (
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      提示：该版本使用共享目录，其关联的 {confirmDeleteVersion.saveCount} 个世界存档位于根目录 <code className="text-[10px]">saves/</code> 下，不会随此版本文件夹被删除。
-                    </p>
-                  )}
-                  {confirmDeleteVersion.isIsolated && confirmDeleteVersion.saveCount === 0 && (
-                    <p className="text-[11px] text-[var(--warning)]">
-                      注意：该版本开启了独立目录，其文件夹内的光影、材质、配置与本地 mods 也会一并移除。
-                    </p>
-                  )}
+                    )}
+                  </div>
                 </>
               )}
             </div>
@@ -915,16 +1034,45 @@ export function VersionsView() {
               </button>
               <button
                 type="button"
-                disabled={isDeletingVersionRunning || (deleteRequiresSaveAck && !ackDeleteSaves)}
+                disabled={
+                  isDeletingVersionBlocked ||
+                  deleteCheckPending ||
+                  (deleteRequiresSaveAck && !ackDeleteSaves)
+                }
                 onClick={() => {
                   const target = confirmDeleteVersion;
+                  const liveState = useAppStore.getState();
+                  const liveRoot = normalizePathForCompare(target.rootPath);
+                  const liveVersionDir = normalizePathForCompare(target.versionDir);
+                  const liveRunning = liveState.runningGames.some(
+                    (g) =>
+                      (g.versionId === target.id &&
+                        normalizePathForCompare(g.rootPath) === liveRoot) ||
+                      normalizePathForCompare(g.gameDir) === liveVersionDir,
+                  );
+                  const liveLaunching = liveState.launchingVersionId === target.id;
+                  if (
+                    isDeletingVersionBlocked ||
+                    liveRunning ||
+                    liveLaunching ||
+                    deleteCheckPending ||
+                    (deleteRequiresSaveAck && !ackDeleteSaves)
+                  ) {
+                    return;
+                  }
                   setConfirmDeleteVersion(null);
                   void deleteVersion(target.rootPath, target.id);
                 }}
                 className="btn btn-danger"
               >
-                <Trash2 />
-                {isDeletingVersionRunning ? "运行中不可删除" : "确认删除"}
+                {deleteCheckPending ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                {isDeletingVersionRunning
+                  ? "运行中不可删除"
+                  : isDeletingVersionLaunching
+                    ? "启动中不可删除"
+                    : deleteCheckPending
+                      ? "正在复核存档..."
+                      : "确认删除"}
               </button>
             </div>
           </div>
