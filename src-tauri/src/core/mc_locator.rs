@@ -414,11 +414,11 @@ mod tests {
         assert!(win_specs
             .official_roots
             .iter()
-            .any(|(_, p)| p == Path::new(r"C:\Users\alex\AppData\Roaming\.minecraft")));
+            .any(|(_, p)| p == &win_data.join(".minecraft")));
         assert!(win_specs
             .hmcl_configs
             .iter()
-            .any(|p| p == Path::new(r"C:\Users\alex\AppData\Roaming\.hmcl\hmcl.json")));
+            .any(|p| p == &win_data.join(".hmcl").join("hmcl.json")));
     }
 
     #[test]
