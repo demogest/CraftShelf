@@ -205,15 +205,22 @@ pub(crate) fn verified(path: &Path, meta: &Value) -> AppResult<bool> {
         }
     }
     if meta["installer"] == true {
-        return Ok(installer_metadata(path).is_ok());
+        return Ok(validate_downloaded_installer(path).is_ok());
     }
     Ok(true)
 }
 
-/// Fast cache hit check for already-downloaded libraries/assets during repeat launches:
-/// verifies existence and exact byte length via `stat` without re-hashing hundreds of MB of disk files.
-/// Full SHA-1 + size integrity verification still runs on every fresh download.
-pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
+/// Cache hit check for already-downloaded libraries/assets during repeat launches.
+/// When `strict_hash` is `true`, delegates to full SHA-1 / size / installer integrity verification via `verified`.
+/// Otherwise performs a fast existence and exact byte-length check via `stat`.
+pub(crate) fn verified_cached_with_options(
+    path: &Path,
+    meta: &Value,
+    strict_hash: bool,
+) -> AppResult<bool> {
+    if strict_hash {
+        return verified(path, meta);
+    }
     let size = meta
         .get("size")
         .map(|v| {
@@ -229,6 +236,13 @@ pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Fast cache hit check for already-downloaded libraries/assets during repeat launches.
+/// Automatically upgrades to full strict verification when `meta["strictHash"] == true` or `meta["installer"] == true`.
+pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
+    let strict = meta["strictHash"] == true || meta["installer"] == true;
+    verified_cached_with_options(path, meta, strict)
 }
 
 pub(crate) fn ordered_urls(official: String, bmcl: String, mirror: &str) -> Vec<String> {
@@ -329,6 +343,9 @@ where
 {
     if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return Err(AppError::Other("用户已取消整合包安装".into()));
+    }
+    if meta["installer"] == true {
+        validate_installer_url(url)?;
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -1180,13 +1197,102 @@ pub fn remove_addon_from_version_doc(doc: &mut Value, addon_kind: &str) -> bool 
     before != *doc
 }
 
+const TRUSTED_INSTALLER_HOSTS: &[&str] = &[
+    "maven.minecraftforge.net",
+    "files.minecraftforge.net",
+    "maven.neoforged.net",
+    "bmclapi2.bangbang93.com",
+];
+
+/// Validate that a Forge / NeoForge installer download URL uses HTTPS and targets an official allowlisted host.
+pub(crate) fn validate_installer_url(raw: &str) -> AppResult<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return Err(AppError::InvalidInput("安装器下载地址包含非法字符".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| AppError::InvalidInput(format!("安装器下载地址无效: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput(
+            "安装器下载地址必须使用 https:// 协议".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "安装器下载地址不允许包含凭据信息".into(),
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err(AppError::InvalidInput(
+            "安装器下载地址不允许使用非标准端口".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !TRUSTED_INSTALLER_HOSTS.contains(&host.as_str()) {
+        return Err(AppError::InvalidInput(format!(
+            "安装器来源域名不在受信任白名单内: {host}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn validate_installer_zip_entry(raw_name: &str) -> AppResult<()> {
+    if raw_name.is_empty() || raw_name.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(AppError::InvalidInput(format!(
+            "安装包包含非法条目名: {raw_name}"
+        )));
+    }
+    if raw_name.contains('\\') || raw_name.starts_with('/') {
+        return Err(AppError::InvalidInput(format!(
+            "安装包包含不安全的绝对路径条目: {raw_name}"
+        )));
+    }
+    for comp in Path::new(raw_name).components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(AppError::InvalidInput(format!(
+                    "安装包检测到路径穿越条目: {raw_name}"
+                )));
+            }
+            std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_java_class_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+}
+
 pub(crate) fn installer_metadata(path: &Path) -> AppResult<(Value, Value)> {
     let mut zip = ZipArchive::new(File::open(path)?)?;
     let ip: Value = match zip.by_name("install_profile.json") {
         Ok(file) => serde_json::from_reader(file)?,
-        Err(zip::result::ZipError::FileNotFound) => json!({}),
+        Err(zip::result::ZipError::FileNotFound) => {
+            return Err(AppError::InvalidInput(
+                "加载器安装包缺少必需的 install_profile.json".into(),
+            ));
+        }
         Err(e) => return Err(e.into()),
     };
+    if !ip.is_object() {
+        return Err(AppError::InvalidInput("无效的 install_profile.json 结构".into()));
+    }
     let version: Value = if let Some(legacy) = ip.get("versionInfo") {
         legacy.clone()
     } else {
@@ -1194,11 +1300,88 @@ pub(crate) fn installer_metadata(path: &Path) -> AppResult<(Value, Value)> {
             .as_str()
             .unwrap_or("version.json")
             .trim_start_matches('/');
+        validate_installer_zip_entry(file)?;
         serde_json::from_reader(zip.by_name(file)?)?
     };
-    if !version.is_object() || !ip.is_object() {
-        return Err(AppError::InvalidInput("无效的加载器安装包".into()));
+    if !version.is_object() {
+        return Err(AppError::InvalidInput("无效的加载器安装包版本清单".into()));
     }
+    if let Some(mc) = version.get("mainClass") {
+        if !mc.as_str().is_some_and(is_valid_java_class_name) {
+            return Err(AppError::InvalidInput("加载器安装包 mainClass 无效".into()));
+        }
+    }
+    Ok((ip, version))
+}
+
+/// Strictly validate a downloaded Forge / NeoForge installer archive:
+/// - Verifies ZIP magic header and archive structure with no path-traversal entries.
+/// - Requires `install_profile.json`, version manifest (`versionInfo` or `version.json`),
+///   valid `mainClass`, non-empty `libraries`, and installer-specific metadata (`processors` or legacy `install.filePath`).
+pub(crate) fn validate_downloaded_installer(path: &Path) -> AppResult<(Value, Value)> {
+    let mut magic = [0u8; 4];
+    let magic_ok = File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"PK\x03\x04";
+    if !magic_ok {
+        return Err(AppError::InvalidInput("加载器安装包不是有效的 ZIP/JAR 文件".into()));
+    }
+
+    let entry_names: std::collections::HashSet<String> = {
+        let zip = ZipArchive::new(File::open(path)?)?;
+        if zip.is_empty() {
+            return Err(AppError::InvalidInput("加载器安装包为空归档".into()));
+        }
+        let mut names = std::collections::HashSet::with_capacity(zip.len());
+        for name_res in zip.file_names() {
+            let name = name_res?;
+            validate_installer_zip_entry(name.as_ref())?;
+            names.insert(name.to_string());
+        }
+        names
+    };
+
+    let (ip, version) = installer_metadata(path)?;
+    if !version
+        .get("mainClass")
+        .and_then(Value::as_str)
+        .is_some_and(is_valid_java_class_name)
+    {
+        return Err(AppError::InvalidInput(
+            "加载器安装包缺少有效的 mainClass 启动入口".into(),
+        ));
+    }
+    if !version
+        .get("libraries")
+        .and_then(Value::as_array)
+        .is_some_and(|libs| !libs.is_empty())
+    {
+        return Err(AppError::InvalidInput(
+            "加载器安装包缺少有效的 libraries 清单".into(),
+        ));
+    }
+
+    let is_modern = ip.get("processors").is_some_and(Value::is_array);
+    let is_legacy = ip.get("versionInfo").is_some_and(Value::is_object);
+    if !is_modern && !is_legacy {
+        return Err(AppError::InvalidInput(
+            "加载器安装包缺少 processors 或 legacy versionInfo 结构".into(),
+        ));
+    }
+    if let Some(file_path) = ip
+        .get("install")
+        .and_then(|v| v.get("filePath"))
+        .and_then(Value::as_str)
+    {
+        validate_installer_zip_entry(file_path)?;
+        if !entry_names.contains(file_path) {
+            return Err(AppError::InvalidInput(format!(
+                "加载器安装包缺少 install.filePath 指向的文件: {file_path}"
+            )));
+        }
+    }
+
     Ok((ip, version))
 }
 
@@ -2166,6 +2349,189 @@ mod installer_regressions {
                 "HD_U/I6",
             ]
         );
+        Ok(())
+    }
+
+    fn build_test_zip(path: &Path, entries: &[(&str, &[u8])]) -> AppResult<()> {
+        let mut zip = zip::ZipWriter::new(File::create(path)?);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            zip.start_file(*name, options)?;
+            zip.write_all(data)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn installer_url_whitelist_enforcement() {
+        assert!(validate_installer_url(
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.72/neoforge-21.1.72-installer.jar"
+        )
+        .is_ok());
+        assert!(validate_installer_url(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.3.0/forge-1.20.1-47.3.0-installer.jar"
+        )
+        .is_ok());
+        assert!(validate_installer_url(
+            "https://bmclapi2.bangbang93.com/neoforge/version/21.1.72/download/installer.jar"
+        )
+        .is_ok());
+        assert!(validate_installer_url(
+            "https://files.minecraftforge.net/maven/net/minecraftforge/forge/test.jar"
+        )
+        .is_ok());
+
+        // Reject HTTP, untrusted domains, credentials, custom ports, and backslashes
+        assert!(validate_installer_url("http://maven.neoforged.net/installer.jar").is_err());
+        assert!(validate_installer_url("https://evil.example.com/installer.jar").is_err());
+        assert!(validate_installer_url("https://user:pass@maven.neoforged.net/a.jar").is_err());
+        assert!(validate_installer_url("https://maven.neoforged.net:8443/a.jar").is_err());
+        assert!(validate_installer_url("https://maven.neoforged.net/a\\b.jar").is_err());
+    }
+
+    #[test]
+    fn downloaded_installer_zip_and_manifest_validation() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Valid modern NeoForge installer
+        let modern = dir.path().join("modern.jar");
+        build_test_zip(
+            &modern,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"spec":1,"processors":[],"json":"/version.json"}"#,
+                ),
+                (
+                    "version.json",
+                    br#"{"id":"neoforge-21.1.72","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"net.neoforged:neoforge:21.1.72"}]}"#,
+                ),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&modern).is_ok());
+        assert!(verified(&modern, &json!({"installer": true}))?);
+        assert!(verified_cached(&modern, &json!({"installer": true}))?);
+
+        // 2. Valid legacy Forge installer
+        let legacy = dir.path().join("legacy.jar");
+        build_test_zip(
+            &legacy,
+            &[
+                (
+                    "install_profile.json",
+                    br#"{"install":{"path":"net.minecraftforge:forge:1.12.2-14.23.5.2860","filePath":"universal.jar"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2860"}]}}"#,
+                ),
+                ("universal.jar", b"jar-bytes"),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&legacy).is_ok());
+
+        // 3. Non-ZIP file rejected
+        let not_zip = dir.path().join("not_zip.jar");
+        fs::write(&not_zip, b"not a zip archive")?;
+        assert!(validate_downloaded_installer(&not_zip).is_err());
+
+        // 4. Missing install_profile.json rejected
+        let no_ip = dir.path().join("no_ip.jar");
+        build_test_zip(
+            &no_ip,
+            &[(
+                "version.json",
+                br#"{"mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[{"name":"a:b:1"}]}"#,
+            )],
+        )?;
+        assert!(validate_downloaded_installer(&no_ip).is_err());
+
+        // 5. Missing mainClass rejected
+        let no_main = dir.path().join("no_main.jar");
+        build_test_zip(
+            &no_main,
+            &[
+                ("install_profile.json", br#"{"processors":[]}"#),
+                ("version.json", br#"{"libraries":[{"name":"a:b:1"}]}"#),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&no_main).is_err());
+
+        // 6. Invalid mainClass rejected
+        let bad_main = dir.path().join("bad_main.jar");
+        build_test_zip(
+            &bad_main,
+            &[
+                ("install_profile.json", br#"{"processors":[]}"#),
+                (
+                    "version.json",
+                    br#"{"mainClass":"bad class name","libraries":[{"name":"a:b:1"}]}"#,
+                ),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&bad_main).is_err());
+
+        // 7. Zip-slip entry rejected
+        let slip = dir.path().join("slip.jar");
+        build_test_zip(
+            &slip,
+            &[
+                ("install_profile.json", br#"{"processors":[]}"#),
+                (
+                    "version.json",
+                    br#"{"mainClass":"net.minecraft.client.main.Main","libraries":[{"name":"a:b:1"}]}"#,
+                ),
+                ("../evil.jar", b"evil"),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&slip).is_err());
+
+        // 8. Missing referenced install.filePath rejected
+        let missing_fp = dir.path().join("missing_fp.jar");
+        build_test_zip(
+            &missing_fp,
+            &[(
+                "install_profile.json",
+                br#"{"install":{"filePath":"universal.jar"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":"a:b:1"}]}}"#,
+            )],
+        )?;
+        assert!(validate_downloaded_installer(&missing_fp).is_err());
+
+        // 9. Unsafe ip["json"] path rejected
+        let bad_json_path = dir.path().join("bad_json_path.jar");
+        build_test_zip(
+            &bad_json_path,
+            &[
+                ("install_profile.json", br#"{"processors":[],"json":"../evil.json"}"#),
+                ("version.json", br#"{"mainClass":"a.B","libraries":[{"name":"a:b:1"}]}"#),
+            ],
+        )?;
+        assert!(validate_downloaded_installer(&bad_json_path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cached_strict_hash_mode() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lib.jar");
+        fs::write(&path, b"abc")?;
+        let valid_meta = json!({"size": 3, "sha1": "a9993e364706816aba3e25717850c26c9cd0d89d"});
+        let strict_meta = json!({
+            "size": 3,
+            "sha1": "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "strictHash": true
+        });
+
+        // Valid content passes both fast and strict modes
+        assert!(verified_cached_with_options(&path, &valid_meta, false)?);
+        assert!(verified_cached_with_options(&path, &valid_meta, true)?);
+        assert!(verified_cached(&path, &strict_meta)?);
+
+        // Same length, corrupted bytes: fast check accepts, strict check rejects
+        fs::write(&path, b"xyz")?;
+        assert!(verified_cached_with_options(&path, &valid_meta, false)?);
+        assert!(verified_cached(&path, &valid_meta)?);
+        assert!(!verified_cached_with_options(&path, &valid_meta, true)?);
+        assert!(!verified_cached(&path, &strict_meta)?);
+
         Ok(())
     }
 }

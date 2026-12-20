@@ -19,15 +19,15 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: windows-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
-
 jobs:
   build:
     name: Build & Verify (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
+
+    concurrency:
+      group: windows-build-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
     outputs:
       should_publish_ci: ${{ steps.pkg_mode.outputs.is_ci_release }}
@@ -133,6 +133,16 @@ jobs:
 
       - name: Type-check and build frontend
         run: npm run build
+
+      - name: Run frontend tests (when configured)
+        run: |
+          $pkg = Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json
+          if ($pkg.scripts -and ($pkg.scripts.PSObject.Properties.Name -contains "test")) {
+            npm test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "No frontend 'test' script defined in package.json; skipping."
+          }
 
       - name: Check Rust formatting (non-blocking)
         continue-on-error: true
@@ -270,8 +280,8 @@ jobs:
 
           foreach ($bin in @($signedExes[0], $signedInstallers[0])) {
             $sig = Get-AuthenticodeSignature -LiteralPath $bin.FullName
-            if (-not $sig.SignerCertificate) {
-              throw "SignPath output binary is missing an Authenticode signature: $($bin.Name) (Status=$($sig.Status))"
+            if (-not $sig.SignerCertificate -or $sig.Status -ne 'Valid') {
+              throw "SignPath output binary failed Authenticode verification: $($bin.Name) (Status=$($sig.Status), Message=$($sig.StatusMessage))"
             }
             Write-Host "Verified signature on $($bin.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
           }
@@ -411,6 +421,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
 
+    concurrency:
+      group: windows-publish-${{ github.repository }}
+      cancel-in-progress: false
+
     permissions:
       contents: write
 
@@ -461,6 +475,11 @@ jobs:
         (github.event_name == 'workflow_dispatch' && inputs.publish_ci_release == true)
       )
     runs-on: ubuntu-latest
+
+    # Serialize rolling ci-latest updates across pushes/dispatches so concurrent runs never cancel mid-upload.
+    concurrency:
+      group: windows-publish-ci-${{ github.repository }}
+      cancel-in-progress: false
 
     permissions:
       contents: write

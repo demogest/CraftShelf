@@ -317,9 +317,39 @@ pub struct ModrinthHashMatch {
     pub sha1: String,
     pub sha512: String,
     pub file_size: u64,
+    pub project_id: Option<String>,
+    pub client_side: String,
+    pub server_side: String,
 }
 
-/// Batch lookup Modrinth files by SHA-512 for lightweight `.mrpack` export.
+/// Normalize a Modrinth `client_side` / `server_side` value to a valid `.mrpack` env value.
+/// Unknown, missing, or unrecognized values safely default to `"optional"` instead of `"required"`.
+pub fn normalize_modrinth_env_side(raw: Option<&str>) -> String {
+    match raw
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("required") => "required".to_string(),
+        Some("optional") => "optional".to_string(),
+        Some("unsupported") => "unsupported".to_string(),
+        _ => "optional".to_string(),
+    }
+}
+
+/// Build the `.mrpack` `env` map (`client` / `server`) from Modrinth side values.
+pub fn build_modrinth_env_map(
+    client_side: Option<&str>,
+    server_side: Option<&str>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("client".to_string(), normalize_modrinth_env_side(client_side));
+    env.insert("server".to_string(), normalize_modrinth_env_side(server_side));
+    env
+}
+
+/// Batch lookup Modrinth files by SHA-512 for lightweight `.mrpack` export,
+/// enriching each match with real project-level `client_side` / `server_side` metadata.
 pub async fn lookup_modrinth_by_sha512(
     hashes: &[String],
 ) -> AppResult<HashMap<String, ModrinthHashMatch>> {
@@ -327,7 +357,7 @@ pub async fn lookup_modrinth_by_sha512(
         return Ok(HashMap::new());
     }
     let client = build_modpack_api_client()?;
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, ModrinthHashMatch> = HashMap::new();
 
     for chunk in hashes.chunks(100) {
         let resp = client
@@ -373,6 +403,16 @@ pub async fn lookup_modrinth_by_sha512(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let file_size = file_obj.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let project_id = ver_doc
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let client_side =
+                normalize_modrinth_env_side(ver_doc.get("client_side").and_then(|v| v.as_str()));
+            let server_side =
+                normalize_modrinth_env_side(ver_doc.get("server_side").and_then(|v| v.as_str()));
             if !sha1.is_empty() && validate_modpack_download_url(url).is_ok() {
                 out.insert(
                     queried_sha512.to_ascii_lowercase(),
@@ -381,8 +421,58 @@ pub async fn lookup_modrinth_by_sha512(
                         sha1,
                         sha512: queried_sha512.to_ascii_lowercase(),
                         file_size,
+                        project_id,
+                        client_side,
+                        server_side,
                     },
                 );
+            }
+        }
+    }
+
+    // Best-effort batch fetch project-level client_side / server_side requirements
+    let mut project_ids: Vec<String> = out
+        .values()
+        .filter_map(|m| m.project_id.clone())
+        .collect();
+    project_ids.sort();
+    project_ids.dedup();
+    if !project_ids.is_empty() {
+        let mut sides_by_project: HashMap<String, (String, String)> = HashMap::new();
+        for chunk in project_ids.chunks(100) {
+            let Ok(ids_json) = serde_json::to_string(chunk) else {
+                continue;
+            };
+            if let Ok(resp) = client
+                .get(format!("{MODRINTH_API}/projects"))
+                .query(&[("ids", ids_json)])
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(projects) = resp.json::<Vec<Value>>().await {
+                        for proj in projects {
+                            let Some(id) = proj.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let cs = normalize_modrinth_env_side(
+                                proj.get("client_side").and_then(|v| v.as_str()),
+                            );
+                            let ss = normalize_modrinth_env_side(
+                                proj.get("server_side").and_then(|v| v.as_str()),
+                            );
+                            sides_by_project.insert(id.to_string(), (cs, ss));
+                        }
+                    }
+                }
+            }
+        }
+        for matched in out.values_mut() {
+            if let Some(pid) = matched.project_id.as_deref() {
+                if let Some((cs, ss)) = sides_by_project.get(pid) {
+                    matched.client_side = cs.clone();
+                    matched.server_side = ss.clone();
+                }
             }
         }
     }

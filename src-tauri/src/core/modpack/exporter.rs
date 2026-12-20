@@ -10,7 +10,8 @@ use crate::core::modpack::hash::{
     compute_sha1_and_sha512, curseforge_murmur2_file,
 };
 use crate::core::modpack::remote::{
-    lookup_curseforge_by_fingerprints, lookup_modrinth_by_sha512,
+    build_modrinth_env_map, lookup_curseforge_by_fingerprints, lookup_modrinth_by_sha512,
+    ModrinthHashMatch,
 };
 use crate::core::storage::CasStorage;
 use crate::core::version_scanner::{scan_installed_versions, validate_version_id};
@@ -243,6 +244,28 @@ struct ExportOverrideFile {
     disk_path: PathBuf,
 }
 
+fn build_mrpack_export_file(
+    file_name: &str,
+    matched: &ModrinthHashMatch,
+    fallback_size: u64,
+) -> MrpackExportFile {
+    let mut hashes = BTreeMap::new();
+    hashes.insert("sha1".to_string(), matched.sha1.clone());
+    hashes.insert("sha512".to_string(), matched.sha512.clone());
+    let env = build_modrinth_env_map(Some(&matched.client_side), Some(&matched.server_side));
+    MrpackExportFile {
+        path: format!("mods/{file_name}"),
+        hashes,
+        env,
+        downloads: vec![matched.download_url.clone()],
+        file_size: if matched.file_size > 0 {
+            matched.file_size
+        } else {
+            fallback_size
+        },
+    }
+}
+
 /// Export a preset or installed game version into any supported modpack format.
 pub async fn export_modpack<F>(
     db: Arc<Database>,
@@ -328,21 +351,9 @@ where
                             let Some((_, sha512, _)) = opt else { continue };
                             if let Some(m) = matches.get(&sha512.to_ascii_lowercase()) {
                                 let item = &mods_to_export[idx];
-                                let mut hashes = BTreeMap::new();
-                                hashes.insert("sha1".to_string(), m.sha1.clone());
-                                hashes.insert("sha512".to_string(), m.sha512.clone());
-                                let mut env = BTreeMap::new();
-                                env.insert("client".to_string(), "required".to_string());
-                                env.insert("server".to_string(), "required".to_string());
                                 mrpack_remote_by_idx.insert(
                                     idx,
-                                    MrpackExportFile {
-                                        path: format!("mods/{}", item.file_name),
-                                        hashes,
-                                        env,
-                                        downloads: vec![m.download_url.clone()],
-                                        file_size: if m.file_size > 0 { m.file_size } else { item.file_size },
-                                    },
+                                    build_mrpack_export_file(&item.file_name, m, item.file_size),
                                 );
                             }
                         }
@@ -973,5 +984,62 @@ fn choose_zip_opts(
         stored
     } else {
         deflated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::modpack::remote::normalize_modrinth_env_side;
+
+    fn sample_match(client_side: &str, server_side: &str, file_size: u64) -> ModrinthHashMatch {
+        ModrinthHashMatch {
+            download_url: "https://cdn.modrinth.com/data/abc/mod.jar".to_string(),
+            sha1: "1111111111111111111111111111111111111111".to_string(),
+            sha512: "2".repeat(128),
+            file_size,
+            project_id: Some("abc".to_string()),
+            client_side: client_side.to_string(),
+            server_side: server_side.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_mrpack_export_env_mapping_avoids_hardcoded_required() {
+        // Client-only mod
+        let client_only = build_mrpack_export_file(
+            "sodium.jar",
+            &sample_match("required", "unsupported", 4096),
+            1024,
+        );
+        assert_eq!(client_only.path, "mods/sodium.jar");
+        assert_eq!(client_only.env.get("client").map(String::as_str), Some("required"));
+        assert_eq!(client_only.env.get("server").map(String::as_str), Some("unsupported"));
+        assert_eq!(client_only.file_size, 4096);
+
+        // Server-only mod
+        let server_only = build_mrpack_export_file(
+            "lithium-server.jar",
+            &sample_match("unsupported", "required", 0),
+            2048,
+        );
+        assert_eq!(server_only.env.get("client").map(String::as_str), Some("unsupported"));
+        assert_eq!(server_only.env.get("server").map(String::as_str), Some("required"));
+        assert_eq!(server_only.file_size, 2048); // fallback size
+
+        // Unknown / missing / unrecognized values safely default to "optional"
+        let unknown = build_mrpack_export_file(
+            "mystery.jar",
+            &sample_match("unknown", "invalid", 512),
+            512,
+        );
+        assert_eq!(unknown.env.get("client").map(String::as_str), Some("optional"));
+        assert_eq!(unknown.env.get("server").map(String::as_str), Some("optional"));
+
+        assert_eq!(normalize_modrinth_env_side(None), "optional");
+        assert_eq!(normalize_modrinth_env_side(Some("")), "optional");
+        assert_eq!(normalize_modrinth_env_side(Some("REQUIRED")), "required");
+        assert_eq!(normalize_modrinth_env_side(Some("Unsupported")), "unsupported");
+        assert_eq!(normalize_modrinth_env_side(Some("optional")), "optional");
     }
 }

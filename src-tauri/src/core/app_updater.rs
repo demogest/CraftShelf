@@ -257,6 +257,43 @@ pub fn verify_manifest_envelope(
     Ok(manifest)
 }
 
+/// Strictly validate that a signed manifest matches the requested update channel (`stable` / `ci`).
+/// Rejects mismatched or unknown channels, as well as `ci-latest` tags delivered on the `stable` channel.
+pub fn validate_manifest_channel(
+    manifest: &SignedUpdateManifest,
+    expected_channel: &str,
+) -> AppResult<()> {
+    let expected = validate_update_channel(expected_channel)?;
+    let actual = validate_update_channel(&manifest.channel).map_err(|_| {
+        AppError::InvalidInput(format!(
+            "更新清单包含无效的发布通道标识: {}",
+            manifest.channel
+        ))
+    })?;
+    if actual != expected {
+        return Err(AppError::InvalidInput(format!(
+            "更新清单通道不匹配（期望 {expected}，实际 {actual}），已拒绝该更新源"
+        )));
+    }
+    if expected == UPDATE_CHANNEL_STABLE && manifest.tag.trim().eq_ignore_ascii_case("ci-latest") {
+        return Err(AppError::InvalidInput(
+            "Stable 通道拒绝接收标记为 ci-latest 的更新清单，已拒绝该更新源".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly verify an Ed25519-signed update manifest envelope AND enforce exact channel matching.
+pub fn verify_manifest_envelope_for_channel(
+    raw_json: &str,
+    expected_pubkey_b64: &str,
+    expected_channel: &str,
+) -> AppResult<SignedUpdateManifest> {
+    let manifest = verify_manifest_envelope(raw_json, expected_pubkey_b64)?;
+    validate_manifest_channel(&manifest, expected_channel)?;
+    Ok(manifest)
+}
+
 fn build_http_client(
     connect_timeout: Duration,
     total_timeout: Option<Duration>,
@@ -360,6 +397,7 @@ async fn fetch_verified_manifest_from_candidates(
     client: &Client,
     candidates: &[(String, String)],
     expected_pubkey_b64: &str,
+    expected_channel: &str,
 ) -> AppResult<(SignedUpdateManifest, String)> {
     if candidates.is_empty() {
         return Err(AppError::InvalidInput(
@@ -397,7 +435,7 @@ async fn fetch_verified_manifest_from_candidates(
             }
         };
 
-        match verify_manifest_envelope(&body, expected_pubkey_b64) {
+        match verify_manifest_envelope_for_channel(&body, expected_pubkey_b64, expected_channel) {
             Ok(manifest) => return Ok((manifest, source_label.clone())),
             Err(e) => {
                 errors.push(format!("{source_label}: {e}"));
@@ -462,8 +500,18 @@ async fn fetch_effective_manifest(
         );
 
         let (ci_res, st_res) = futures_util::future::join(
-            fetch_verified_manifest_from_candidates(client, &ci_candidates, pubkey),
-            fetch_verified_manifest_from_candidates(client, &st_candidates, pubkey),
+            fetch_verified_manifest_from_candidates(
+                client,
+                &ci_candidates,
+                pubkey,
+                UPDATE_CHANNEL_CI,
+            ),
+            fetch_verified_manifest_from_candidates(
+                client,
+                &st_candidates,
+                pubkey,
+                UPDATE_CHANNEL_STABLE,
+            ),
         )
         .await;
         pick_newer_manifest(ci_res, st_res)
@@ -471,7 +519,13 @@ async fn fetch_effective_manifest(
         let canonical = canonical_manifest_url_for_channel(repo, UPDATE_CHANNEL_STABLE);
         let rel = manifest_rel_path_for_channel(UPDATE_CHANNEL_STABLE);
         let candidates = build_candidate_urls(mode, custom_url, custom_fallback, &canonical, rel);
-        fetch_verified_manifest_from_candidates(client, &candidates, pubkey).await
+        fetch_verified_manifest_from_candidates(
+            client,
+            &candidates,
+            pubkey,
+            UPDATE_CHANNEL_STABLE,
+        )
+        .await
     }
 }
 
@@ -1494,6 +1548,71 @@ mod tests {
         })
         .to_string();
         assert!(verify_manifest_envelope(&missing_sig, &pub1_b64).is_err());
+    }
+
+    fn sample_payload_with_channel(channel: Option<&str>, tag: &str) -> String {
+        let mut doc = serde_json::json!({
+            "version": "0.5.1",
+            "tag": tag,
+            "pubDate": "2026-12-20T12:00:00Z",
+            "releaseUrl": format!("https://github.com/demogest/CraftShelf/releases/tag/{tag}"),
+            "notes": "channel check",
+            "changelogSections": [],
+            "assets": {
+                "nsis": {
+                    "filename": "CraftShelf_0.5.1_x64-setup.exe",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 12345
+                },
+                "portable": {
+                    "filename": "CraftShelf-Portable-v0.5.1-win-x64.zip",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 12345
+                }
+            }
+        });
+        if let Some(ch) = channel {
+            doc.as_object_mut()
+                .unwrap()
+                .insert("channel".to_string(), serde_json::Value::String(ch.to_string()));
+        }
+        doc.to_string()
+    }
+
+    #[test]
+    fn test_manifest_channel_strict_enforcement() {
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
+
+        // Same-channel stable passes; cross-channel request for ci rejects
+        let stable_env = sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "stable").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "STABLE").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "ci").is_err());
+
+        // Same-channel ci passes; cross-channel request for stable rejects
+        let ci_env = sign_envelope(&key, &sample_payload_with_channel(Some("ci"), "ci-latest"));
+        assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "ci").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "CI").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "stable").is_err());
+
+        // Omitted channel defaults to stable -> passes stable, rejects ci
+        let default_env = sign_envelope(&key, &sample_payload_with_channel(None, "v0.5.1"));
+        assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "stable").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "ci").is_err());
+
+        // Spoofed stable channel with ci-latest tag is rejected on both channels
+        let spoofed_env =
+            sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "ci-latest"));
+        assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "stable").is_err());
+        assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "ci").is_err());
+
+        // Unknown channel in manifest or expected channel is rejected
+        let unknown_env =
+            sign_envelope(&key, &sample_payload_with_channel(Some("nightly"), "v0.5.1"));
+        assert!(verify_manifest_envelope_for_channel(&unknown_env, &pub_b64, "stable").is_err());
+        assert!(verify_manifest_envelope_for_channel(&unknown_env, &pub_b64, "ci").is_err());
+        assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "nightly").is_err());
     }
 
     #[test]

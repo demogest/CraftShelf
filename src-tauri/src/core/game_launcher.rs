@@ -39,9 +39,120 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
 
+const LAUNCH_ARGFILE_EARLY_CLEANUP_DELAY: Duration = Duration::from_secs(15);
+const STALE_ARGFILE_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Best-effort zero-overwrite before unlinking sensitive launch argfiles containing auth tokens.
+fn secure_remove_file(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(len) = fs::metadata(path).map(|m| m.len()) {
+        if len > 0 {
+            let to_wipe = len.min(4 * 1024 * 1024);
+            if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+                let zeros = [0u8; 8192];
+                let mut remaining = to_wipe;
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len() as u64) as usize;
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
+                let _ = file.flush();
+                let _ = file.sync_all();
+            }
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+struct LaunchArgFile(PathBuf);
+
+impl Drop for LaunchArgFile {
+    fn drop(&mut self) {
+        secure_remove_file(&self.0);
+    }
+}
+
+fn create_launch_argfile(path: &Path, content: &[u8]) -> AppResult<LaunchArgFile> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.flush()?;
+    Ok(LaunchArgFile(path.to_path_buf()))
+}
+
+fn cleanup_stale_launch_argfiles(
+    args_dir: &Path,
+    active_instance_ids: &HashSet<String>,
+    max_age: Duration,
+) -> usize {
+    if !args_dir.is_dir() {
+        return 0;
+    }
+    let cutoff = std::time::SystemTime::now().checked_sub(max_age);
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(args_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(instance_id) = fname
+            .strip_prefix(".craftshelf-")
+            .and_then(|rest| rest.strip_suffix(".args"))
+        else {
+            continue;
+        };
+        if active_instance_ids.contains(instance_id) {
+            continue;
+        }
+        let is_stale = cutoff
+            .and_then(|c| entry.metadata().ok()?.modified().ok().map(|m| m <= c))
+            .unwrap_or(true);
+        if is_stale {
+            secure_remove_file(&path);
+            if !path.exists() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn classify_game_exit(
+    version_id: &str,
+    result: &Result<Option<i32>, String>,
+    user_stopped: bool,
+) -> (Option<i32>, bool, String) {
+    let exit_code = result.as_ref().ok().copied().flatten();
+    if user_stopped {
+        return (exit_code, false, format!("游戏 {version_id} 已手动停止"));
+    }
+    let crashed = exit_code != Some(0);
+    let msg = match result {
+        Ok(Some(0)) => format!("游戏 {version_id} 已正常退出"),
+        Ok(Some(code)) => format!("游戏 {version_id} 异常退出（退出码 {code}），请查看日志"),
+        Ok(None) => format!("游戏 {version_id} 已被强制终止"),
+        Err(e) => format!("无法获取游戏 {version_id} 进程状态：{e}"),
+    };
+    (exit_code, crashed, msg)
+}
+
 pub struct RunningGameEntry {
     pub info: RunningGameInfo,
     pub child: Arc<Mutex<Child>>,
+    pub user_stopped: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -59,24 +170,49 @@ impl RunningGameRegistry {
 
     pub fn insert(&self, info: RunningGameInfo, child: Arc<Mutex<Child>>) {
         if let Ok(mut m) = self.entries.lock() {
-            m.insert(info.instance_id.clone(), RunningGameEntry { info, child });
+            m.insert(
+                info.instance_id.clone(),
+                RunningGameEntry {
+                    info,
+                    child,
+                    user_stopped: Arc::new(AtomicBool::new(false)),
+                },
+            );
         }
     }
 
     pub fn remove(&self, instance_id: &str) {
-        if let Ok(mut m) = self.entries.lock() {
-            m.remove(instance_id);
-        }
+        let _ = self.remove_and_check_stopped(instance_id);
+    }
+
+    pub fn remove_and_check_stopped(&self, instance_id: &str) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(instance_id))
+            .is_some_and(|e| e.user_stopped.load(Ordering::SeqCst))
+    }
+
+    pub fn is_user_stopped(&self, instance_id: &str) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|m| m.get(instance_id).map(|e| e.user_stopped.load(Ordering::SeqCst)))
+            .unwrap_or(false)
     }
 
     pub fn stop(&self, instance_id: &str) -> AppResult<()> {
-        let child_arc = self
+        let target = self
             .entries
             .lock()
             .map_err(|_| AppError::Other("进程注册表锁异常".into()))?
             .get(instance_id)
-            .map(|e| e.child.clone());
-        let Some(child) = child_arc else {
+            .map(|e| {
+                // Record user stop intent BEFORE kill() so exit monitoring never races and flags a crash.
+                e.user_stopped.store(true, Ordering::SeqCst);
+                e.child.clone()
+            });
+        let Some(child) = target else {
             return Err(AppError::NotFound("该游戏实例未在运行或已退出".into()));
         };
         child
@@ -2287,44 +2423,33 @@ pub async fn launch_game(
     cmd.current_dir(&game_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut launch_file = None;
+    // Always clean up stale launch argfiles from previous abnormal exits on every launch.
+    let args_dir = std::env::temp_dir().join("craftshelf-launch");
+    let active_ids: HashSet<String> = registry
+        .list()
+        .into_iter()
+        .map(|g| g.instance_id)
+        .collect();
+    cleanup_stale_launch_argfiles(&args_dir, &active_ids, STALE_ARGFILE_MAX_AGE);
+
+    let mut classpath_jar_file: Option<TempFile> = None;
+    let mut argfile_guard: Option<LaunchArgFile> = None;
     let total: usize = args.iter().map(|a| a.encode_utf16().count() + 3).sum();
     if cfg!(windows) && total > 20_000 {
         if java.major_version >= 9 {
-            let args_dir = std::env::temp_dir().join("craftshelf-launch");
             fs::create_dir_all(&args_dir)?;
-            // Best-effort cleanup of stale launch arg files from previous abnormal exits (>24h).
-            if let Ok(entries) = fs::read_dir(&args_dir) {
-                let cutoff = std::time::SystemTime::now()
-                    .checked_sub(Duration::from_secs(24 * 60 * 60));
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let is_craftshelf_args = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(".craftshelf-") && n.ends_with(".args"));
-                    if is_craftshelf_args {
-                        let is_stale = cutoff
-                            .and_then(|c| entry.metadata().ok()?.modified().ok().map(|m| m < c))
-                            .unwrap_or(false);
-                        if is_stale {
-                            let _ = fs::remove_file(&p);
-                        }
-                    }
-                }
-            }
-            let temp = TempFile(safe_join_under(
+            let argfile_path = safe_join_under(
                 &args_dir,
                 &format!(".craftshelf-{instance_id}.args"),
-            )?);
+            )?;
             let content = args
                 .iter()
                 .map(|s| quote_java_argfile_token(s))
                 .collect::<Vec<_>>()
                 .join("\n");
-            File::create_new(&temp.0)?.write_all(content.as_bytes())?;
+            let temp = create_launch_argfile(&argfile_path, content.as_bytes())?;
             cmd.arg(format!("@{}", temp.0.display()));
-            launch_file = Some(temp);
+            argfile_guard = Some(temp);
         } else {
             let temp = TempFile(safe_join_under(
                 &ver_dir,
@@ -2338,7 +2463,7 @@ pub async fn launch_game(
                 }
             }
             cmd.args(&args);
-            launch_file = Some(temp);
+            classpath_jar_file = Some(temp);
         }
     } else {
         cmd.args(&args);
@@ -2404,14 +2529,30 @@ pub async fn launch_game(
         },
     );
 
+    // Schedule early secure cleanup for Java 9+ @argfile (which is read synchronously during JVM startup)
+    let argfile_notify_tx = if let Some(guard) = argfile_guard.take() {
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = rx.recv_timeout(LAUNCH_ARGFILE_EARLY_CLEANUP_DELAY);
+            drop(guard);
+        });
+        Some(tx)
+    } else {
+        None
+    };
+
     // Stream stdout
     if let Some(out) = stdout {
         let app_c = app.clone();
         let iid = instance_id.clone();
         let vid = ver_id.clone();
+        let mut notify_tx = argfile_notify_tx.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(out);
             for bytes in reader.split(b'\n').map_while(Result::ok) {
+                if let Some(tx) = notify_tx.take() {
+                    let _ = tx.send(());
+                }
                 let line = String::from_utf8_lossy(&bytes)
                     .trim_end_matches('\r')
                     .to_owned();
@@ -2433,9 +2574,13 @@ pub async fn launch_game(
         let app_c = app.clone();
         let iid = instance_id.clone();
         let vid = ver_id.clone();
+        let mut notify_tx = argfile_notify_tx.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(err);
             for bytes in reader.split(b'\n').map_while(Result::ok) {
+                if let Some(tx) = notify_tx.take() {
+                    let _ = tx.send(());
+                }
                 let line = String::from_utf8_lossy(&bytes)
                     .trim_end_matches('\r')
                     .to_owned();
@@ -2471,17 +2616,13 @@ pub async fn launch_game(
                     Err(e) => break Err(e),
                 }
             };
-            reg_c.remove(&iid);
-            drop(launch_file);
+            let user_stopped = reg_c.remove_and_check_stopped(&iid);
+            if let Some(tx) = argfile_notify_tx {
+                let _ = tx.send(());
+            }
+            drop(classpath_jar_file);
             drop(native_stage);
-            let exit_code = result.as_ref().ok().copied().flatten();
-            let crashed = exit_code != Some(0);
-            let msg = match result {
-                Ok(Some(0)) => format!("游戏 {vid} 已正常退出"),
-                Ok(Some(code)) => format!("游戏 {vid} 异常退出（退出码 {code}），请查看日志"),
-                Ok(None) => format!("游戏 {vid} 已被强制终止"),
-                Err(e) => format!("无法获取游戏 {vid} 进程状态：{e}"),
-            };
+            let (exit_code, crashed, msg) = classify_game_exit(&vid, &result, user_stopped);
             let _ = app_c.emit(
                 "game-exit",
                 GameExitEvent {
@@ -2639,5 +2780,114 @@ mod launcher_regressions {
         let serialized_rich = serde_json::to_value(&evt_rich).unwrap();
         assert_eq!(serialized_rich["stage"], "env");
         assert_eq!(serialized_rich["detail"], "Task: BINPATCH");
+    }
+
+    #[test]
+    fn manual_stop_is_not_classified_as_crash() -> AppResult<()> {
+        // Pure exit classification checks
+        let (code, crashed, msg) = classify_game_exit("1.21.1", &Ok(Some(1)), true);
+        assert_eq!(code, Some(1));
+        assert!(!crashed);
+        assert!(msg.contains("已手动停止"));
+
+        let (_, crashed_none, _) = classify_game_exit("1.21.1", &Ok(None), true);
+        assert!(!crashed_none);
+
+        let (_, crashed_err, _) = classify_game_exit("1.21.1", &Err("wait err".into()), true);
+        assert!(!crashed_err);
+
+        let (_, crashed_normal, msg_normal) = classify_game_exit("1.21.1", &Ok(Some(0)), false);
+        assert!(!crashed_normal);
+        assert!(msg_normal.contains("正常退出"));
+
+        let (_, crashed_unexpected, msg_crash) = classify_game_exit("1.21.1", &Ok(Some(1)), false);
+        assert!(crashed_unexpected);
+        assert!(msg_crash.contains("异常退出"));
+
+        // End-to-end RunningGameRegistry stop-intent check with a real short-lived process
+        #[cfg(target_os = "windows")]
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        #[cfg(not(target_os = "windows"))]
+        let child = Command::new("sleep").arg("30").spawn()?;
+
+        let pid = child.id();
+        let registry = RunningGameRegistry::default();
+        let instance_id = "test-stop-intent".to_string();
+        let child_arc = Arc::new(Mutex::new(child));
+        registry.insert(
+            RunningGameInfo {
+                instance_id: instance_id.clone(),
+                version_id: "1.21.1".to_string(),
+                root_path: String::new(),
+                pid,
+                player_name: "Tester".to_string(),
+                account_type: "offline".to_string(),
+                java_path: String::new(),
+                game_dir: String::new(),
+                started_at: Utc::now().to_rfc3339(),
+            },
+            child_arc.clone(),
+        );
+
+        assert!(!registry.is_user_stopped(&instance_id));
+        registry.stop(&instance_id)?;
+        assert!(registry.is_user_stopped(&instance_id));
+
+        let status = child_arc.lock().unwrap().wait()?;
+        let user_stopped = registry.remove_and_check_stopped(&instance_id);
+        assert!(user_stopped);
+
+        let (_, crashed_after_stop, _) =
+            classify_game_exit("1.21.1", &Ok(status.code()), user_stopped);
+        assert!(!crashed_after_stop);
+        assert!(registry.stop(&instance_id).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn argfile_secure_removal_and_stale_cleanup() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = dir.path().join(".craftshelf-active-1.args");
+        let stale_path = dir.path().join(".craftshelf-stale-2.args");
+        let other_path = dir.path().join("unrelated.txt");
+
+        let argfile_path = dir.path().join(".craftshelf-guard-3.args");
+        {
+            let _guard = create_launch_argfile(&argfile_path, b"--accessToken secret-token")?;
+            assert!(argfile_path.is_file());
+        }
+        assert!(!argfile_path.exists());
+
+        fs::write(&active_path, b"--accessToken active")?;
+        fs::write(&stale_path, b"--accessToken stale")?;
+        fs::write(&other_path, b"keep-me")?;
+
+        let mut active = HashSet::new();
+        active.insert("active-1".to_string());
+
+        // With large max_age, fresh stale file is preserved to avoid racing concurrent spawns
+        let removed_none = cleanup_stale_launch_argfiles(dir.path(), &active, Duration::from_secs(3600));
+        assert_eq!(removed_none, 0);
+        assert!(stale_path.is_file());
+
+        // With zero max_age, inactive stale file is removed while active & unrelated files survive
+        let removed_one = cleanup_stale_launch_argfiles(dir.path(), &active, Duration::ZERO);
+        assert_eq!(removed_one, 1);
+        assert!(!stale_path.exists());
+        assert!(active_path.is_file());
+        assert!(other_path.is_file());
+
+        // Safe no-op on non-existent directory/file
+        secure_remove_file(&dir.path().join("does-not-exist.args"));
+        assert_eq!(
+            cleanup_stale_launch_argfiles(&dir.path().join("missing-dir"), &active, Duration::ZERO),
+            0
+        );
+
+        Ok(())
     }
 }
