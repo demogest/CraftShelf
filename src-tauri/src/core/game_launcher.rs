@@ -39,7 +39,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const BMCLAPI_BASE: &str = "https://bmclapi2.bangbang93.com";
 
-const LAUNCH_ARGFILE_EARLY_CLEANUP_DELAY: Duration = Duration::from_secs(15);
+const LAUNCH_ARGFILE_EARLY_CLEANUP_DELAY: Duration = Duration::from_secs(30);
 const STALE_ARGFILE_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// Best-effort zero-overwrite before unlinking sensitive launch argfiles containing auth tokens.
@@ -1161,7 +1161,7 @@ where
     }
     check_cancelled()?;
 
-    let (ip, profile) = installer::installer_metadata(&jar)?;
+    let (ip, profile) = installer::validate_downloaded_installer(&jar)?;
     if !ip.get("processors").is_some_and(Value::is_array)
         || installer::loader_version(&ip, &profile, loader_kind, mc_ver)? != loader_ver
     {
@@ -2437,7 +2437,18 @@ pub async fn launch_game(
     let total: usize = args.iter().map(|a| a.encode_utf16().count() + 3).sum();
     if cfg!(windows) && total > 20_000 {
         if java.major_version >= 9 {
-            fs::create_dir_all(&args_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&args_dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(&args_dir)?;
+            }
             let argfile_path = safe_join_under(
                 &args_dir,
                 &format!(".craftshelf-{instance_id}.args"),

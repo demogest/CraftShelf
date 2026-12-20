@@ -137,7 +137,12 @@ jobs:
       - name: Run frontend tests (when configured)
         run: |
           $pkg = Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json
-          if ($pkg.scripts -and ($pkg.scripts.PSObject.Properties.Name -contains "test")) {
+          $testScript = if ($pkg.scripts -and ($pkg.scripts.PSObject.Properties.Name -contains "test")) {
+            [string]$pkg.scripts.test
+          } else {
+            ""
+          }
+          if (-not [string]::IsNullOrWhiteSpace($testScript)) {
             npm test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
@@ -540,12 +545,13 @@ jobs:
             fi
 
             # 4. Clean up obsolete versioned binaries from previous CI builds
-            for old in $OLD_ASSETS; do
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
               if [ ! -f "assets/${old}" ]; then
                 echo "Deleting obsolete CI asset: ${old}"
                 gh release delete-asset "$TAG" "$old" --yes || true
               fi
-            done
+            done <<< "$OLD_ASSETS"
           else
             if [ -s release-meta/release-notes.md ]; then
               gh release create "$TAG" \

@@ -1616,6 +1616,59 @@ mod tests {
     }
 
     #[test]
+    fn test_fetch_manifest_rejects_mismatched_channel_and_falls_back() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}/update-manifest.json"), handle)
+        }
+
+        let key = SigningKey::from_bytes(&[19u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
+        let ci_env = sign_envelope(&key, &sample_payload_with_channel(Some("ci"), "ci-latest"));
+        let stable_env = sign_envelope(&key, &sample_payload_with_channel(Some("stable"), "v0.5.1"));
+
+        let (bad_url, h1) = serve_once(ci_env);
+        let (good_url, h2) = serve_once(stable_env);
+        let candidates = vec![
+            ("bad-mirror".to_string(), bad_url),
+            ("good-mirror".to_string(), good_url),
+        ];
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (manifest, source) = tauri::async_runtime::block_on(
+            fetch_verified_manifest_from_candidates(
+                &client,
+                &candidates,
+                &pub_b64,
+                UPDATE_CHANNEL_STABLE,
+            ),
+        )
+        .expect("should reject mismatched ci source and fall back to valid stable source");
+        let _ = h1.join();
+        let _ = h2.join();
+        assert_eq!(source, "good-mirror");
+        assert_eq!(manifest.channel, UPDATE_CHANNEL_STABLE);
+        assert_eq!(manifest.tag, "v0.5.1");
+    }
+
+    #[test]
     fn test_ci_channel_pick_newer_manifest_and_fallback() {
         let make_m = |ver: &str, tag: &str, ch: &str| SignedUpdateManifest {
             version: ver.to_string(),

@@ -355,6 +355,9 @@ where
         .send()
         .await
         .map_err(|e| AppError::Other(format!("下载失败 ({url}): {e}")))?;
+    if meta["installer"] == true {
+        validate_installer_final_url(resp.url())?;
+    }
     if !resp.status().is_success() {
         return Err(AppError::Other(format!(
             "下载响应异常 HTTP {} ({url})",
@@ -1239,6 +1242,24 @@ pub(crate) fn validate_installer_url(raw: &str) -> AppResult<reqwest::Url> {
     Ok(parsed)
 }
 
+/// Validate that a post-redirect installer response URL did not downgrade from HTTPS or attach credentials.
+/// Redirect hosts are intentionally not restricted to the initial allowlist because BMCLAPI 302-redirects
+/// to community OpenBMCLAPI edge nodes; payload integrity is enforced by `validate_downloaded_installer`.
+pub(crate) fn validate_installer_final_url(final_url: &reqwest::Url) -> AppResult<()> {
+    if final_url.scheme() != "https" {
+        return Err(AppError::InvalidInput(format!(
+            "安装器下载重定向被降级为非 HTTPS 协议，已拒绝: {}",
+            final_url.scheme()
+        )));
+    }
+    if !final_url.username().is_empty() || final_url.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "安装器下载重定向目标不允许包含凭据信息".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_installer_zip_entry(raw_name: &str) -> AppResult<()> {
     if raw_name.is_empty() || raw_name.chars().any(|c| c.is_control() || c == '\0') {
         return Err(AppError::InvalidInput(format!(
@@ -1266,21 +1287,22 @@ fn validate_installer_zip_entry(raw_name: &str) -> AppResult<()> {
 }
 
 fn is_valid_java_class_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('.')
-        || trimmed.ends_with('.')
-        || trimmed.contains("..")
-    {
+    if name.is_empty() {
         return false;
     }
-    trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+    name.split('.').all(|segment| {
+        let mut bytes = segment.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$')) {
+            return false;
+        }
+        bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+    })
 }
 
-pub(crate) fn installer_metadata(path: &Path) -> AppResult<(Value, Value)> {
-    let mut zip = ZipArchive::new(File::open(path)?)?;
+fn installer_metadata_from_zip(zip: &mut ZipArchive<File>) -> AppResult<(Value, Value)> {
     let ip: Value = match zip.by_name("install_profile.json") {
         Ok(file) => serde_json::from_reader(file)?,
         Err(zip::result::ZipError::FileNotFound) => {
@@ -1328,21 +1350,18 @@ pub(crate) fn validate_downloaded_installer(path: &Path) -> AppResult<(Value, Va
         return Err(AppError::InvalidInput("加载器安装包不是有效的 ZIP/JAR 文件".into()));
     }
 
-    let entry_names: std::collections::HashSet<String> = {
-        let zip = ZipArchive::new(File::open(path)?)?;
-        if zip.is_empty() {
-            return Err(AppError::InvalidInput("加载器安装包为空归档".into()));
-        }
-        let mut names = std::collections::HashSet::with_capacity(zip.len());
-        for name_res in zip.file_names() {
-            let name = name_res?;
-            validate_installer_zip_entry(name.as_ref())?;
-            names.insert(name.to_string());
-        }
-        names
-    };
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    if zip.is_empty() {
+        return Err(AppError::InvalidInput("加载器安装包为空归档".into()));
+    }
+    let mut entry_names = std::collections::HashSet::with_capacity(zip.len());
+    for name_res in zip.file_names() {
+        let name = name_res?;
+        validate_installer_zip_entry(name.as_ref())?;
+        entry_names.insert(name.to_string());
+    }
 
-    let (ip, version) = installer_metadata(path)?;
+    let (ip, version) = installer_metadata_from_zip(&mut zip)?;
     if !version
         .get("mainClass")
         .and_then(Value::as_str)
@@ -1515,7 +1534,7 @@ fn extract_forge_installer_into_version(
     mc: &str,
     kind: &str,
 ) -> AppResult<String> {
-    let (ip, profile) = installer_metadata(path)?;
+    let (ip, profile) = validate_downloaded_installer(path)?;
     if [
         ip["minecraft"].as_str(),
         ip["install"]["minecraft"].as_str(),
@@ -2273,7 +2292,7 @@ mod installer_regressions {
         zip.start_file("install_profile.json", options)?;
         serde_json::to_writer(
             &mut zip,
-            &json!({"install":{"path":coord,"filePath":"universal.jar"},"versionInfo":{"libraries":[{"name":coord}]}}),
+            &json!({"install":{"path":coord,"filePath":"universal.jar"},"versionInfo":{"mainClass":"net.minecraft.launchwrapper.Launch","libraries":[{"name":coord}]}}),
         )?;
         zip.start_file("universal.jar", options)?;
         zip.write_all(b"legacy")?;
@@ -2388,6 +2407,14 @@ mod installer_regressions {
         assert!(validate_installer_url("https://user:pass@maven.neoforged.net/a.jar").is_err());
         assert!(validate_installer_url("https://maven.neoforged.net:8443/a.jar").is_err());
         assert!(validate_installer_url("https://maven.neoforged.net/a\\b.jar").is_err());
+
+        // Post-redirect final URLs allow HTTPS OpenBMCLAPI edge nodes, reject HTTP downgrade & credentials
+        let edge_https = reqwest::Url::parse("https://edge-01.openbmclapi.example/file.jar").unwrap();
+        let edge_http = reqwest::Url::parse("http://edge-01.openbmclapi.example/file.jar").unwrap();
+        let edge_creds = reqwest::Url::parse("https://user:pass@edge-01.openbmclapi.example/file.jar").unwrap();
+        assert!(validate_installer_final_url(&edge_https).is_ok());
+        assert!(validate_installer_final_url(&edge_http).is_err());
+        assert!(validate_installer_final_url(&edge_creds).is_err());
     }
 
     #[test]
@@ -2454,19 +2481,22 @@ mod installer_regressions {
         )?;
         assert!(validate_downloaded_installer(&no_main).is_err());
 
-        // 6. Invalid mainClass rejected
-        let bad_main = dir.path().join("bad_main.jar");
-        build_test_zip(
-            &bad_main,
-            &[
-                ("install_profile.json", br#"{"processors":[]}"#),
-                (
-                    "version.json",
-                    br#"{"mainClass":"bad class name","libraries":[{"name":"a:b:1"}]}"#,
-                ),
-            ],
-        )?;
-        assert!(validate_downloaded_installer(&bad_main).is_err());
+        // 6. Invalid mainClass rejected (spaces, leading/trailing whitespace, digit-leading segment)
+        for bad_mc in [
+            br#"{"mainClass":"bad class name","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+            br#"{"mainClass":" net.minecraft.client.main.Main\n","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+            br#"{"mainClass":"123.Invalid","libraries":[{"name":"a:b:1"}]}"#.as_slice(),
+        ] {
+            let bad_main = dir.path().join("bad_main.jar");
+            build_test_zip(
+                &bad_main,
+                &[
+                    ("install_profile.json", br#"{"processors":[]}"#),
+                    ("version.json", bad_mc),
+                ],
+            )?;
+            assert!(validate_downloaded_installer(&bad_main).is_err());
+        }
 
         // 7. Zip-slip entry rejected
         let slip = dir.path().join("slip.jar");
