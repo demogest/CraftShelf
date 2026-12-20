@@ -41,13 +41,13 @@ export default function App() {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const currentDetail = useAppStore((s) => s.currentDetail);
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
-  const pendingImportPreview = useAppStore((s) => s.pendingImportPreview);
+  const pendingModpackPreview = useAppStore((s) => s.pendingModpackPreview);
   const setProgress = useAppStore((s) => s.setProgress);
   const createPreset = useAppStore((s) => s.createPreset);
   const updatePreset = useAppStore((s) => s.updatePreset);
   const importJars = useAppStore((s) => s.importJars);
-  const openImportPreview = useAppStore((s) => s.openImportPreview);
-  const clearImportPreview = useAppStore((s) => s.clearImportPreview);
+  const openModpackPreview = useAppStore((s) => s.openModpackPreview);
+  const clearModpackPreview = useAppStore((s) => s.clearModpackPreview);
   const appendGameLogs = useAppStore((s) => s.appendGameLogs);
   const handleGameExit = useAppStore((s) => s.handleGameExit);
   const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
@@ -212,13 +212,16 @@ export default function App() {
         } else if (payload.type === "drop") {
           setDragging(false);
           const paths = payload.paths ?? [];
-          const zipFile = paths.find((p) => p.toLowerCase().endsWith(".zip"));
+          const packFile = paths.find((p) => {
+            const lower = p.toLowerCase();
+            return lower.endsWith(".mrpack") || lower.endsWith(".zip");
+          });
           const jarFiles = paths.filter((p) => {
             const lower = p.toLowerCase();
             return lower.endsWith(".jar") || lower.endsWith(".jar.disabled");
           });
-          if (zipFile) {
-            void openImportPreview(zipFile);
+          if (packFile) {
+            void openModpackPreview(packFile);
           } else if (jarFiles.length > 0) {
             const state = useAppStore.getState();
             const targetId = state.activeView === "preset" ? state.selectedPresetId : null;
@@ -235,12 +238,12 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [importJars, openImportPreview]);
+  }, [importJars, openModpackPreview]);
 
   const handleImportPresetClick = async () => {
-    const zipPath = await api.pickImportZip();
-    if (zipPath) {
-      await openImportPreview(zipPath);
+    const packPath = await api.pickImportZip();
+    if (packPath) {
+      await openModpackPreview(packPath);
     }
   };
 
@@ -333,7 +336,7 @@ export default function App() {
                     className="btn btn-secondary"
                   >
                     <FolderUp />
-                    导入分享包
+                    导入整合包
                   </button>
                   <button
                     type="button"
@@ -368,8 +371,9 @@ export default function App() {
                 </div>
 
                 <p className="text-[11px] text-[var(--text-faint)]">
-                  支持随时将 <code className="text-[var(--text-muted)]">.jar</code> 或{" "}
-                  <code className="text-[var(--text-muted)]">.mcpreset.zip</code> 拖入窗口导入
+                  支持随时将 <code className="text-[var(--text-muted)]">.jar</code>、
+                  <code className="text-[var(--text-muted)]">.mrpack</code> 或{" "}
+                  <code className="text-[var(--text-muted)]">.zip</code> 整合包拖入窗口一键部署游玩
                 </p>
               </div>
             </div>
@@ -418,11 +422,11 @@ export default function App() {
         <ExportModal preset={exportingPreset} onClose={() => setExportingPreset(null)} />
       )}
 
-      {pendingImportPreview && (
+      {pendingModpackPreview && (
         <ImportModal
-          key={pendingImportPreview.zipPath}
-          preview={pendingImportPreview}
-          onClose={clearImportPreview}
+          key={pendingModpackPreview.filePath}
+          preview={pendingModpackPreview}
+          onClose={clearModpackPreview}
         />
       )}
 

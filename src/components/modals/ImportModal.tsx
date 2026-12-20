@@ -1,33 +1,266 @@
-import { CheckCircle2, FolderUp, Loader2, Package, Sparkles, X } from "lucide-react";
-import { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  FolderPlus,
+  FolderUp,
+  Gamepad2,
+  HardDrive,
+  KeyRound,
+  Layers,
+  Loader2,
+  Package,
+  Play,
+  SlidersHorizontal,
+  Sparkles,
+  Wrench,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { api } from "../../api/tauri";
+import { resolveInstallableJavaMajor } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
-import type { ImportPreview } from "../../types";
-import { formatBytes, getLoaderStyle } from "../../utils/format";
+import type {
+  InstallModpackResult,
+  ModpackPreview,
+  RemoteAddonsBundle,
+  RemoteMcVersion,
+} from "../../types";
+import { formatBytes, getLoaderStyle, joinPath } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ImportModalProps {
-  preview: ImportPreview;
+  preview: ModpackPreview;
   onClose: () => void;
 }
 
+const LOADER_OPTIONS = [
+  { value: "", label: "原版 (无加载器)" },
+  { value: "fabric", label: "Fabric" },
+  { value: "neoforge", label: "NeoForge" },
+  { value: "forge", label: "Forge" },
+  { value: "quilt", label: "Quilt" },
+];
+
 export function ImportModal({ preview, onClose }: ImportModalProps) {
-  const confirmImportZip = useAppStore((s) => s.confirmImportZip);
-  const [customName, setCustomName] = useState(preview.name);
+  const config = useAppStore((s) => s.config);
+  const gameRoots = useAppStore((s) => s.gameRoots);
+  const progress = useAppStore((s) => s.progress);
+  const accounts = useAppStore((s) => s.accounts);
+  const launchProfile = useAppStore((s) => s.launchProfile);
+  const addGameRoot = useAppStore((s) => s.addGameRoot);
+  const installModpack = useAppStore((s) => s.installModpack);
+  const cancelModpackInstall = useAppStore((s) => s.cancelModpackInstall);
+  const completeManualModpackMods = useAppStore((s) => s.completeManualModpackMods);
+  const launchGameVersion = useAppStore((s) => s.launchGameVersion);
+  const openSettings = useAppStore((s) => s.openSettings);
+  const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const selectPreset = useAppStore((s) => s.selectPreset);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const activeRoot =
+    gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
+
+  const [mode, setMode] = useState<"deploy_version" | "preset_only">("deploy_version");
+  const [selectedRootPath, setSelectedRootPath] = useState<string>(activeRoot?.path ?? "");
+  const [versionName, setVersionName] = useState<string>(preview.name);
+  const [mcVersion, setMcVersion] = useState<string>(preview.mcVersion);
+  const [loaderKind, setLoaderKind] = useState<string>(
+    preview.loader === "forge-legacy" ? "forge" : preview.loader,
+  );
+  const [loaderVersion, setLoaderVersion] = useState<string>(preview.loaderVersion);
+  const [optifineVersion] = useState<string>(preview.optifineVersion ?? "");
+  const [createPreset, setCreatePreset] = useState<boolean>(true);
+  const [downloadRemoteInPreset, setDownloadRemoteInPreset] = useState<boolean>(true);
+  const [showEnvEditor, setShowEnvEditor] = useState<boolean>(
+    preview.needsMcConfirm || !preview.mcVersion,
+  );
+
+  const [remoteMcList, setRemoteMcList] = useState<RemoteMcVersion[]>([]);
+  const [addonsBundle, setAddonsBundle] = useState<RemoteAddonsBundle | null>(null);
+  const [loadingAddons, setLoadingAddons] = useState(false);
+
   const [importing, setImporting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [result, setResult] = useState<InstallModpackResult | null>(null);
+  const [manualCompletedCount, setManualCompletedCount] = useState(0);
+  const [completingManual, setCompletingManual] = useState(false);
 
   useEscapeKey(onClose, importing);
 
-  const loaderStyle = getLoaderStyle(preview.loader);
+  useEffect(() => {
+    if (!selectedRootPath && activeRoot?.path) {
+      setSelectedRootPath(activeRoot.path);
+    }
+  }, [activeRoot?.path, selectedRootPath]);
 
-  const handleImport = async () => {
-    setImporting(true);
+  useEffect(() => {
+    if (!showEnvEditor || remoteMcList.length > 0) return;
+    let cancelled = false;
+    api
+      .fetchRemoteMcVersions()
+      .then((list) => {
+        if (!cancelled) {
+          setRemoteMcList(list.filter((v) => v.versionType === "release").slice(0, 60));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showEnvEditor, remoteMcList.length]);
+
+  useEffect(() => {
+    if (!showEnvEditor || !mcVersion.trim() || !loaderKind) {
+      setAddonsBundle(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingAddons(true);
+    api
+      .fetchRemoteAddons(mcVersion.trim())
+      .then((bundle) => {
+        if (!cancelled) setAddonsBundle(bundle);
+      })
+      .catch(() => {
+        if (!cancelled) setAddonsBundle(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAddons(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showEnvEditor, mcVersion, loaderKind]);
+
+  const loaderVersionOptions = useMemo(() => {
+    if (!addonsBundle) return [];
+    switch (loaderKind) {
+      case "fabric":
+        return addonsBundle.fabric;
+      case "neoforge":
+        return addonsBundle.neoforge;
+      case "forge":
+        return addonsBundle.forge;
+      case "quilt":
+        return addonsBundle.quilt;
+      default:
+        return [];
+    }
+  }, [addonsBundle, loaderKind]);
+
+  const loaderStyle = getLoaderStyle(loaderKind || "unknown");
+
+  const handlePickGameRoot = async () => {
+    const picked = await api.pickFolder("选择 .minecraft 游戏根目录");
+    if (!picked) return;
     try {
-      await confirmImportZip(preview.zipPath, customName.trim() || null);
-    } finally {
-      setImporting(false);
+      const added = await addGameRoot("", picked);
+      setSelectedRootPath(added.path);
+    } catch (e) {
+      pushToast("error", String(e));
     }
   };
+
+  const handleCreatePortableRoot = async () => {
+    try {
+      const exeDir = await api.getExeDir();
+      const portableMc = joinPath(exeDir, ".minecraft");
+      const added = await addGameRoot("当前程序目录 (.minecraft)", portableMc);
+      setSelectedRootPath(added.path);
+    } catch (e) {
+      pushToast("error", `创建便携游戏目录失败: ${String(e)}`);
+    }
+  };
+
+  const handleStartInstall = async () => {
+    if (mode === "deploy_version") {
+      if (!selectedRootPath.trim()) {
+        pushToast("error", "请先选择或创建一个 .minecraft 游戏根目录");
+        return;
+      }
+      if (!mcVersion.trim()) {
+        setShowEnvEditor(true);
+        pushToast("error", "请指定该整合包对应的 Minecraft 游戏版本");
+        return;
+      }
+      if (!versionName.trim()) {
+        pushToast("error", "请输入部署后的版本名称");
+        return;
+      }
+    }
+
+    setImporting(true);
+    setCancelling(false);
+    try {
+      const res = await installModpack({
+        filePath: preview.filePath,
+        mode,
+        rootPath: mode === "deploy_version" ? selectedRootPath.trim() : null,
+        versionName: versionName.trim() || preview.name,
+        mcVersion: mcVersion.trim(),
+        loaderKind: loaderKind || null,
+        loaderVersion: loaderVersion.trim() || null,
+        optifineVersion: optifineVersion.trim() || null,
+        createPreset,
+        presetName: versionName.trim() || preview.name,
+        downloadRemoteInPresetMode: downloadRemoteInPreset,
+      });
+      if (res) {
+        setResult(res);
+      }
+    } finally {
+      setImporting(false);
+      setCancelling(false);
+    }
+  };
+
+  const handleCancelInstall = async () => {
+    setCancelling(true);
+    await cancelModpackInstall();
+  };
+
+  const handleCompleteManualPick = async () => {
+    if (!result?.versionDir) return;
+    const files = await api.pickJarFiles();
+    if (files.length === 0) return;
+    setCompletingManual(true);
+    try {
+      const res = await completeManualModpackMods(
+        result.versionDir,
+        result.preset?.id ?? null,
+        files,
+      );
+      if (res) {
+        setManualCompletedCount((c) => c + res.addedCount + res.reusedCount);
+      }
+    } finally {
+      setCompletingManual(false);
+    }
+  };
+
+  const handleLaunchNow = async () => {
+    if (!result?.rootPath || !result?.versionId) return;
+    const activeAccount = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
+    const req = {
+      rootPath: result.rootPath,
+      versionId: result.versionId,
+      accountId: activeAccount?.id ?? null,
+      maxMemoryMb: Math.max(launchProfile?.maxMemoryMb ?? 4096, preview.minMemoryMb ?? 0),
+    };
+    setActiveView("versions");
+    onClose();
+    await launchGameVersion(req);
+  };
+
+  const progressPct =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.current / progress.total) * 100))
+      : 0;
 
   return (
     <div
@@ -39,142 +272,664 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
       }}
       className="modal-backdrop"
     >
-      <div className="modal-panel max-w-lg">
+      <div className="modal-panel max-w-xl">
         {/* Header */}
         <div className="modal-header">
           <div className="flex items-start gap-3 min-w-0">
-            <div className="modal-icon bg-sky-500/12 text-sky-500">
-              <FolderUp className="w-4 h-4" />
+            <div className="modal-icon bg-emerald-500/12 text-emerald-500">
+              {result ? <CheckCircle2 className="w-4 h-4" /> : <FolderUp className="w-4 h-4" />}
             </div>
             <div className="min-w-0">
-              <h2 id="import-modal-title" className="modal-title">
-                <span className="truncate">导入预设分享包</span>
+              <h2 id="import-modal-title" className="modal-title flex items-center gap-2">
+                <span className="truncate">
+                  {result ? "整合包部署完成" : "导入整合包"}
+                </span>
+                <span className="badge badge-accent text-[10px] shrink-0">
+                  {preview.formatLabel}
+                </span>
               </h2>
-              <Tooltip content={preview.zipPath} side="bottom">
-                <p className="modal-subtitle font-mono truncate">{preview.zipPath}</p>
+              <Tooltip content={preview.filePath} side="bottom">
+                <p className="modal-subtitle font-mono truncate">{preview.filePath}</p>
               </Tooltip>
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
+            <button
+              type="button"
+              disabled={importing}
+              className="modal-close"
+              aria-label="关闭"
+              onClick={onClose}
+            >
               <X />
             </button>
           </Tooltip>
         </div>
 
-        {/* Body */}
-        <div className="modal-body space-y-4">
-          <div className="field">
-            <label htmlFor="import-preset-name" className="field-label">
-              导入后的预设名称
-            </label>
-            <input
-              id="import-preset-name"
-              type="text"
-              value={customName}
-              onChange={(e) => setCustomName(e.target.value)}
-              placeholder={preview.name}
-              className="input"
-            />
-            <p className="field-hint">留空则沿用分享包中的原名称</p>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            {preview.mcVersion && (
-              <span className="badge font-mono">MC {preview.mcVersion}</span>
-            )}
-            <span className={`badge ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}>
-              {loaderStyle.label}
-            </span>
-            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-              共 {preview.totalMods} 个模组（{preview.enabledMods} 启用）· {formatBytes(preview.totalSize)}
-            </span>
-          </div>
-
-          {preview.description && (
-            <p className="well p-3 leading-relaxed text-[var(--text-secondary)] whitespace-pre-line break-words">
-              {preview.description}
-            </p>
-          )}
-
-          {/* Dedup summary */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-center gap-2.5">
-              <Sparkles className="w-4 h-4 text-emerald-500 shrink-0" />
-              <div className="min-w-0">
-                <div className="font-semibold text-[var(--accent-text)] tabular-nums">
-                  {preview.newToLibrary} 个新增
+        {/* Stage 3: Result View */}
+        {result ? (
+          <>
+            <div className="modal-body space-y-4">
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--accent-text)] flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    {result.mode === "deploy_version"
+                      ? `版本「${result.versionId}」已部署完毕`
+                      : `预设「${result.preset?.name}」已导入完成`}
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    耗时 {(result.elapsedMs / 1000).toFixed(1)}s
+                  </span>
                 </div>
-                <div className="text-[11px] text-[var(--text-secondary)]">将解压入库</div>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  内置 JAR 入库 <strong className="text-[var(--text-primary)]">{result.bundledModsInstalled}</strong> ·
+                  本地复用 <strong className="text-[var(--text-primary)]">{result.reusedFromLibrary}</strong> ·
+                  联网补齐 <strong className="text-[var(--text-primary)]">{result.downloadedMods}</strong>
+                  {result.overridesExtracted > 0 && (
+                    <>
+                      {" "}· 覆盖配置/资源{" "}
+                      <strong className="text-[var(--text-primary)]">{result.overridesExtracted}</strong> 项
+                    </>
+                  )}
+                </p>
+                {result.versionDir && (
+                  <p className="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                    {result.versionDir}
+                  </p>
+                )}
               </div>
-            </div>
-            <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 flex items-center gap-2.5">
-              <CheckCircle2 className="w-4 h-4 text-sky-500 shrink-0" />
-              <div className="min-w-0">
-                <div className="font-semibold text-sky-600 dark:text-sky-400 tabular-nums">
-                  {preview.alreadyInLibrary} 个复用
-                </div>
-                <div className="text-[11px] text-[var(--text-secondary)]">本地已有，秒级去重</div>
-              </div>
-            </div>
-          </div>
 
-          {/* Mod list preview */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                <Package className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                包含模组列表
-              </span>
-              <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                {preview.mods.length} 项
-              </span>
-            </div>
-            <div className="well max-h-48 overflow-y-auto divide-y divide-[var(--border-subtle)]">
-              {preview.mods.length === 0 ? (
-                <div className="py-6 text-center text-[11px] text-[var(--text-muted)]">
-                  分享包中没有模组文件
-                </div>
-              ) : (
-                preview.mods.map((m) => (
-                  <div key={m.hash} className="px-3 py-2 flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex items-baseline gap-1.5">
-                      <Tooltip content={m.name} delay={700}>
-                        <span className="font-medium text-[var(--text-primary)] truncate">{m.name}</span>
-                      </Tooltip>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)] truncate shrink-0 max-w-[40%]">
-                        {m.version}
-                      </span>
+              {/* Java compatibility warning */}
+              {result.javaCompat && result.javaCompat.status === "missing" && (
+                <div className="callout callout-warning flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="font-medium">缺少兼容的 Java {result.javaCompat.recommendedMajor}</div>
+                      <p className="text-[11px] opacity-90">{result.javaCompat.message}</p>
                     </div>
-                    <span className={`badge shrink-0 ${m.enabled ? "badge-accent" : ""}`}>
-                      {m.enabled ? "启用" : "禁用"}
-                    </span>
                   </div>
-                ))
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openInstallJavaModal(
+                        resolveInstallableJavaMajor(result.javaCompat!.recommendedMajor),
+                      )
+                    }
+                    className="btn btn-sm btn-secondary shrink-0"
+                  >
+                    <Wrench className="w-3.5 h-3.5" />
+                    安装 Java {resolveInstallableJavaMajor(result.javaCompat.recommendedMajor)}
+                  </button>
+                </div>
+              )}
+
+              {/* Notes */}
+              {result.notes.length > 0 && (
+                <div className="well p-3 space-y-1 text-xs text-[var(--text-secondary)]">
+                  {result.notes.map((n, i) => (
+                    <div key={i} className="flex items-start gap-1.5">
+                      <span className="text-[var(--text-muted)]">•</span>
+                      <span>{n}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Manual required CurseForge mods */}
+              {result.manualRequiredMods.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1.5 text-xs">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      以下 {result.manualRequiredMods.length} 个受限模组需手动下载补齐
+                      {manualCompletedCount > 0 && (
+                        <span className="badge badge-accent">已补齐 {manualCompletedCount} 个</span>
+                      )}
+                    </span>
+                    {result.versionDir && (
+                      <button
+                        type="button"
+                        disabled={completingManual}
+                        onClick={() => void handleCompleteManualPick()}
+                        className="btn btn-sm btn-soft"
+                      >
+                        {completingManual ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FolderUp className="w-3.5 h-3.5" />
+                        )}
+                        选择已下载 .jar 补齐
+                      </button>
+                    )}
+                  </div>
+                  <div className="well max-h-40 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                    {result.manualRequiredMods.map((m, idx) => (
+                      <div
+                        key={`${m.projectId ?? idx}-${m.fileId ?? idx}`}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text-primary)] truncate">
+                            {m.name}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] truncate">
+                            {m.fileName} · {m.reason}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void api.openExternalUrl(m.downloadPageUrl)}
+                          className="btn btn-sm btn-ghost shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          去下载
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Failed files */}
+              {result.failedFiles.length > 0 && (
+                <div className="callout callout-warning space-y-1">
+                  <div className="font-medium">
+                    {result.failedFiles.length} 个文件未能自动拉取：
+                  </div>
+                  <div className="max-h-24 overflow-y-auto text-[11px] font-mono space-y-0.5">
+                    {result.failedFiles.map((f, i) => (
+                      <div key={i} className="truncate">
+                        {f}
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
-          </div>
-        </div>
 
-        {/* Footer */}
-        <div className="modal-footer">
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn btn-ghost"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={importing}
-            onClick={() => void handleImport()}
-            className="btn btn-primary"
-          >
-            {importing ? <Loader2 className="animate-spin" /> : <FolderUp />}
-            {importing ? "正在校验导入..." : "确认导入为新预设"}
-          </button>
-        </div>
+            <div className="modal-footer">
+              <button type="button" onClick={onClose} className="btn btn-ghost">
+                关闭
+              </button>
+              {result.mode === "deploy_version" && result.versionId && result.rootPath ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView("versions");
+                      onClose();
+                    }}
+                    className="btn btn-secondary"
+                  >
+                    <Gamepad2 className="w-3.5 h-3.5" />
+                    查看游戏版本
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLaunchNow()}
+                    className="btn btn-primary"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    立即启动游玩
+                  </button>
+                </>
+              ) : result.preset ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void selectPreset(result.preset!.id);
+                    onClose();
+                  }}
+                  className="btn btn-primary"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  查看已导入预设
+                </button>
+              ) : null}
+            </div>
+          </>
+        ) : importing ? (
+          /* Stage 2: Installing Progress View */
+          <>
+            <div className="modal-body py-8 space-y-5">
+              <div className="flex flex-col items-center text-center gap-2.5">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-500/12 text-emerald-500 flex items-center justify-center">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                </div>
+                <div className="font-semibold text-sm text-[var(--text-primary)]">
+                  {mode === "deploy_version"
+                    ? `正在部署整合包「${versionName || preview.name}」...`
+                    : `正在导入预设「${versionName || preview.name}」...`}
+                </div>
+                <p className="text-xs text-[var(--text-secondary)] max-w-md truncate">
+                  {progress?.label || "正在准备安装环境，优先使用整合包内置 JAR..."}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="h-2 rounded-full bg-[var(--bg-elevated)] overflow-hidden border border-[var(--border-subtle)]">
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${Math.max(progressPct, 4)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <span>优先使用内置 JAR，仅联网补齐缺失文件</span>
+                  <span>{progressPct}%</span>
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => void handleCancelInstall()}
+                className="btn btn-secondary"
+              >
+                {cancelling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
+                {cancelling ? "正在取消..." : "取消安装"}
+              </button>
+            </div>
+          </>
+        ) : (
+          /* Stage 1: Preview & Configuration */
+          <>
+            <div className="modal-body space-y-4">
+              {/* Mode Switcher */}
+              <div
+                role="tablist"
+                aria-label="导入方式"
+                className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "deploy_version"}
+                  onClick={() => setMode("deploy_version")}
+                  className={`flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg font-medium transition-colors ${
+                    mode === "deploy_version"
+                      ? "bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Gamepad2 className="w-3.5 h-3.5" />
+                  一键部署游玩（推荐）
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "preset_only"}
+                  onClick={() => setMode("preset_only")}
+                  className={`flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg font-medium transition-colors ${
+                    mode === "preset_only"
+                      ? "bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  仅导入为模组预设
+                </button>
+              </div>
+
+              {/* Name & Target Root */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="field">
+                  <label htmlFor="import-pack-name" className="field-label">
+                    {mode === "deploy_version" ? "独立版本名称" : "预设名称"}
+                  </label>
+                  <input
+                    id="import-pack-name"
+                    type="text"
+                    value={versionName}
+                    onChange={(e) => setVersionName(e.target.value)}
+                    placeholder={preview.name}
+                    className="input"
+                  />
+                </div>
+
+                {mode === "deploy_version" && (
+                  <div className="field">
+                    <label htmlFor="import-game-root" className="field-label">
+                      目标游戏根目录 (.minecraft)
+                    </label>
+                    {gameRoots.length > 0 ? (
+                      <select
+                        id="import-game-root"
+                        value={selectedRootPath}
+                        onChange={(e) => setSelectedRootPath(e.target.value)}
+                        className="input"
+                      >
+                        {gameRoots.map((r) => (
+                          <option key={r.id} value={r.path}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handlePickGameRoot()}
+                          className="btn btn-sm btn-secondary flex-1"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" />
+                          选择目录
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCreatePortableRoot()}
+                          className="btn btn-sm btn-soft flex-1"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          便携目录
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Environment Summary & Optional Editor */}
+              <div className="well p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="badge font-mono">
+                      MC {mcVersion || "未指定"}
+                    </span>
+                    <span className={`badge ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}>
+                      {loaderKind ? loaderStyle.label : "原版"}
+                      {loaderVersion ? ` ${loaderVersion}` : loaderKind ? " (自动选推荐)" : ""}
+                    </span>
+                    {optifineVersion && (
+                      <span className="badge bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/20">
+                        OptiFine {optifineVersion}
+                      </span>
+                    )}
+                    {preview.author && (
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        作者：{preview.author}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowEnvEditor((v) => !v)}
+                    className="btn btn-sm btn-ghost text-[11px]"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    {showEnvEditor ? "收起环境配置" : "调整版本/加载器"}
+                  </button>
+                </div>
+
+                {showEnvEditor && (
+                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                    <div className="field">
+                      <label htmlFor="import-mc-ver" className="field-label text-[11px]">
+                        Minecraft 版本
+                      </label>
+                      <input
+                        id="import-mc-ver"
+                        list="modpack-mc-versions"
+                        value={mcVersion}
+                        onChange={(e) => setMcVersion(e.target.value)}
+                        placeholder="如 1.21.1"
+                        className="input input-sm font-mono"
+                      />
+                      <datalist id="modpack-mc-versions">
+                        {remoteMcList.map((v) => (
+                          <option key={v.id} value={v.id} />
+                        ))}
+                      </datalist>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="import-loader-kind" className="field-label text-[11px]">
+                        模组加载器
+                      </label>
+                      <select
+                        id="import-loader-kind"
+                        value={loaderKind}
+                        onChange={(e) => {
+                          setLoaderKind(e.target.value);
+                          setLoaderVersion("");
+                        }}
+                        className="input input-sm"
+                      >
+                        {LOADER_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="import-loader-ver" className="field-label text-[11px]">
+                        加载器版本 {loadingAddons ? "…" : ""}
+                      </label>
+                      {loaderVersionOptions.length > 0 ? (
+                        <select
+                          id="import-loader-ver"
+                          value={loaderVersion}
+                          onChange={(e) => setLoaderVersion(e.target.value)}
+                          className="input input-sm font-mono"
+                        >
+                          <option value="">自动选择推荐版本</option>
+                          {loaderVersion &&
+                            !loaderVersionOptions.some((o) => o.version === loaderVersion) && (
+                              <option value={loaderVersion}>{loaderVersion} (包内指定)</option>
+                            )}
+                          {loaderVersionOptions.slice(0, 30).map((o) => (
+                            <option key={o.version} value={o.version}>
+                              {o.version}
+                              {o.recommended ? " (推荐)" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="import-loader-ver"
+                          value={loaderVersion}
+                          onChange={(e) => setLoaderVersion(e.target.value)}
+                          placeholder="留空自动匹配"
+                          disabled={!loaderKind}
+                          className="input input-sm font-mono"
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {preview.description && (
+                  <p className="text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-line break-words line-clamp-3">
+                    {preview.description}
+                  </p>
+                )}
+              </div>
+
+              {/* 4-column Stats */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
+                  <div className="flex items-center gap-1.5 text-[11px] text-[var(--accent-text)] font-medium">
+                    <HardDrive className="w-3.5 h-3.5" />
+                    内置 JAR
+                  </div>
+                  <div className="mt-0.5 text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                    {preview.bundledModCount} 个
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/25">
+                  <div className="flex items-center gap-1.5 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    本地复用
+                  </div>
+                  <div className="mt-0.5 text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                    {preview.alreadyInLibrary} 个
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-violet-500/10 border border-violet-500/25">
+                  <div className="flex items-center gap-1.5 text-[11px] text-violet-600 dark:text-violet-400 font-medium">
+                    <Download className="w-3.5 h-3.5" />
+                    联网补齐
+                  </div>
+                  <div className="mt-0.5 text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                    {preview.remoteModCount} 项
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                  <div className="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    覆盖配置
+                  </div>
+                  <div className="mt-0.5 text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                    {preview.overrideFileCount} 项
+                  </div>
+                </div>
+              </div>
+
+              {/* Warnings & CurseForge Key Callout */}
+              {preview.warnings.length > 0 && (
+                <div className="callout callout-warning space-y-1.5">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="shrink-0 mt-0.5" />
+                    <div className="space-y-1 text-xs min-w-0">
+                      {preview.warnings.map((w, i) => (
+                        <p key={i}>{w}</p>
+                      ))}
+                    </div>
+                  </div>
+                  {preview.needsCurseforgeKey && (
+                    <div className="pl-6">
+                      <button
+                        type="button"
+                        onClick={() => openSettings("downloads")}
+                        className="btn btn-sm btn-secondary"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        前往设置配置 CurseForge API Key
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Mode options */}
+              {mode === "deploy_version" ? (
+                <label className="well flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                      同时创建并绑定 CraftShelf 模组预设
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      后续可在左侧预设栏管理、启停或更新该整合包的模组
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={createPreset}
+                    onChange={(e) => setCreatePreset(e.target.checked)}
+                    className="w-4 h-4 shrink-0 accent-emerald-500"
+                  />
+                </label>
+              ) : (
+                preview.remoteModCount > 0 && (
+                  <label className="well flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        联网下载清单中缺失的远程模组（优先采用内置 JAR）
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        取消勾选则仅导入压缩包内自带的 JAR 文件
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={downloadRemoteInPreset}
+                      onChange={(e) => setDownloadRemoteInPreset(e.target.checked)}
+                      className="w-4 h-4 shrink-0 accent-emerald-500"
+                    />
+                  </label>
+                )
+              )}
+
+              {/* Mod list preview */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                    <Package className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    整合包模组清单
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    {preview.mods.length} 项 · {formatBytes(preview.totalSize)}
+                  </span>
+                </div>
+                <div className="well max-h-40 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                  {preview.mods.length === 0 ? (
+                    <div className="py-5 text-center text-[11px] text-[var(--text-muted)]">
+                      该整合包不包含模组文件（仅含覆盖配置/资源）
+                    </div>
+                  ) : (
+                    preview.mods.slice(0, 200).map((m, idx) => (
+                      <div
+                        key={`${m.fileName}-${idx}`}
+                        className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex items-baseline gap-1.5">
+                          <span className="font-medium text-[var(--text-primary)] truncate">
+                            {m.name}
+                          </span>
+                          {m.version && (
+                            <span className="font-mono text-[11px] text-[var(--text-muted)] truncate shrink-0 max-w-[35%]">
+                              {m.version}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span
+                            className={`badge text-[10px] ${
+                              m.sourceKind === "bundled"
+                                ? "badge-accent"
+                                : m.sourceKind === "modrinth"
+                                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
+                                  : "bg-orange-500/10 text-orange-600 dark:text-orange-300"
+                            }`}
+                          >
+                            {m.sourceKind === "bundled"
+                              ? "内置"
+                              : m.sourceKind === "modrinth"
+                                ? "Modrinth"
+                                : "CurseForge"}
+                          </span>
+                          {!m.enabled && <span className="badge text-[10px]">禁用</span>}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                  {preview.mods.length > 200 && (
+                    <div className="px-3 py-2 text-center text-[11px] text-[var(--text-muted)]">
+                      仅预览前 200 项，导入时将处理全部 {preview.mods.length} 项
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="modal-footer">
+              <button type="button" onClick={onClose} className="btn btn-ghost">
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleStartInstall()}
+                className="btn btn-primary"
+              >
+                {mode === "deploy_version" ? <Gamepad2 className="w-3.5 h-3.5" /> : <FolderUp className="w-3.5 h-3.5" />}
+                {mode === "deploy_version" ? "开始部署并安装游玩" : "确认导入为新预设"}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

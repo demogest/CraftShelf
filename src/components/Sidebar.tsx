@@ -166,7 +166,7 @@ export function Sidebar({
               },
               {
                 id: "import-preset",
-                label: "导入分享包 (.mcpreset.zip)",
+                label: "导入整合包 (.mrpack / .zip)",
                 icon: <FolderUp className="w-3.5 h-3.5" />,
                 onSelect: onImportPresetClick,
               },
@@ -223,7 +223,7 @@ export function Sidebar({
                         },
                         {
                           id: "preset-export",
-                          label: "导出分享包",
+                          label: "导出整合包 / 分享包",
                           icon: <Share2 className="w-3.5 h-3.5" />,
                           onSelect: () => onExportPreset(preset),
                         },

@@ -12,6 +12,7 @@ import type {
   AppConfig,
   AppUpdateInfo,
   AppUpdateProgressEvent,
+  CompleteManualModsResult,
   CreatePresetInput,
   GameExitEvent,
   GameLogEntry,
@@ -21,12 +22,15 @@ import type {
   InstalledVersion,
   InstallJavaRequest,
   InstallJavaResult,
+  InstallModpackRequest,
+  InstallModpackResult,
   JavaRuntime,
   LaunchGameRequest,
   LaunchProfileConfig,
   MissingJavaPrompt,
   ModInfo,
   ModListViewMode,
+  ModpackPreview,
   MsAuthConfigStatus,
   OnboardingMode,
   PresetDetail,
@@ -66,6 +70,7 @@ interface AppStore {
   progress: ProgressEvent | null;
   toasts: ToastItem[];
   pendingImportPreview: ImportPreview | null;
+  pendingModpackPreview: ModpackPreview | null;
 
   // Environment & Versions state
   systemEnv: SystemEnvSummary | null;
@@ -174,6 +179,15 @@ interface AppStore {
   openImportPreview: (zipPath: string) => Promise<void>;
   clearImportPreview: () => void;
   confirmImportZip: (zipPath: string, customName: string | null) => Promise<boolean>;
+  openModpackPreview: (filePath: string) => Promise<void>;
+  clearModpackPreview: () => void;
+  installModpack: (req: InstallModpackRequest) => Promise<InstallModpackResult | null>;
+  cancelModpackInstall: () => Promise<void>;
+  completeManualModpackMods: (
+    versionDir: string,
+    presetId: string | null,
+    jarPaths: string[],
+  ) => Promise<CompleteManualModsResult | null>;
 
   // Account & Microsoft Auth actions
   loadAccounts: () => Promise<void>;
@@ -279,6 +293,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   progress: null,
   toasts: [],
   pendingImportPreview: null,
+  pendingModpackPreview: null,
   systemEnv: null,
   javaRuntimes: [],
   gameRoots: [],
@@ -1120,20 +1135,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   openImportPreview: async (zipPath) => {
-    try {
-      const preview = await api.previewImportZip(zipPath);
-      set({ pendingImportPreview: preview });
-    } catch (e) {
-      get().pushToast("error", `无法解析分享包: ${String(e)}`);
-    }
+    await get().openModpackPreview(zipPath);
   },
 
-  clearImportPreview: () => set({ pendingImportPreview: null }),
+  clearImportPreview: () => set({ pendingImportPreview: null, pendingModpackPreview: null }),
 
   confirmImportZip: async (zipPath, customName) => {
     try {
       const res = await api.confirmImportZip(zipPath, customName);
-      set({ progress: null, pendingImportPreview: null, activeView: "preset" });
+      set({ progress: null, pendingImportPreview: null, pendingModpackPreview: null, activeView: "preset" });
       await get().refreshAll(res.preset.id);
       get().pushToast(
         "success",
@@ -1144,6 +1154,82 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ progress: null });
       get().pushToast("error", `导入预设失败: ${String(e)}`);
       return false;
+    }
+  },
+
+  openModpackPreview: async (filePath) => {
+    try {
+      const preview = await api.previewModpack(filePath);
+      set({ pendingModpackPreview: preview });
+    } catch (e) {
+      get().pushToast("error", `无法解析整合包: ${String(e)}`);
+    }
+  },
+
+  clearModpackPreview: () => set({ pendingModpackPreview: null }),
+
+  installModpack: async (req) => {
+    try {
+      const res = await api.installModpack(req);
+      set({ progress: null });
+      await get().refreshAll(res.preset?.id ?? null);
+      if (res.rootPath) {
+        await get().refreshInstalledVersions(res.rootPath);
+      }
+      if (res.mode === "deploy_version" && res.versionId) {
+        const extra =
+          res.manualRequiredMods.length > 0
+            ? `（另有 ${res.manualRequiredMods.length} 个受限模组待手动补齐）`
+            : "";
+        get().pushToast(
+          "success",
+          `整合包「${res.versionId}」已部署完成${extra}`,
+        );
+      } else if (res.preset) {
+        get().pushToast(
+          "success",
+          `已导入预设「${res.preset.name}」（内置 ${res.bundledModsInstalled}，复用 ${res.reusedFromLibrary}，下载 ${res.downloadedMods}）`,
+        );
+      }
+      return res;
+    } catch (e) {
+      set({ progress: null });
+      const msg = String(e);
+      if (msg.includes("已取消")) {
+        get().pushToast("info", msg);
+      } else {
+        get().pushToast("error", `整合包安装失败: ${msg}`);
+      }
+      return null;
+    }
+  },
+
+  cancelModpackInstall: async () => {
+    try {
+      await api.cancelModpackInstall();
+    } catch {
+      // ignore
+    }
+  },
+
+  completeManualModpackMods: async (versionDir, presetId, jarPaths) => {
+    try {
+      const res = await api.completeManualModpackMods(versionDir, presetId, jarPaths);
+      await get().refreshAll(presetId);
+      await get().refreshInstalledVersions();
+      if (res.addedCount + res.reusedCount > 0) {
+        get().pushToast(
+          "success",
+          `已补齐 ${res.addedCount + res.reusedCount} 个模组并同步到版本目录`,
+        );
+      }
+      if (res.failedFiles.length > 0) {
+        get().pushToast("error", `部分文件补齐失败: ${res.failedFiles.slice(0, 2).join("；")}`);
+      }
+      return res;
+    } catch (e) {
+      get().pushToast("error", `补齐模组失败: ${String(e)}`);
+      return null;
     }
   },
 

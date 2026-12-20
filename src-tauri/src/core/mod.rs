@@ -12,6 +12,7 @@ pub mod java_installer;
 pub mod marketplace;
 pub mod mc_locator;
 pub mod mod_parser;
+pub mod modpack;
 pub mod ms_auth;
 pub mod share_engine;
 pub mod storage;

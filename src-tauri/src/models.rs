@@ -917,3 +917,218 @@ pub struct ApplyAppUpdateResult {
     pub install_kind: String,
     pub message: String,
 }
+
+// ============================================================
+// Multi-Launcher & Universal Modpack Import / Export Models
+// ============================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModpackFormat {
+    Craftshelf,
+    Mrpack,
+    Curseforge,
+    Mcbbs,
+    Multimc,
+    Hmcl,
+    GenericZip,
+}
+
+impl ModpackFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModpackFormat::Craftshelf => "craftshelf",
+            ModpackFormat::Mrpack => "mrpack",
+            ModpackFormat::Curseforge => "curseforge",
+            ModpackFormat::Mcbbs => "mcbbs",
+            ModpackFormat::Multimc => "multimc",
+            ModpackFormat::Hmcl => "hmcl",
+            ModpackFormat::GenericZip => "generic_zip",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            ModpackFormat::Craftshelf => "CraftShelf 预设包 (.mcpreset.zip)",
+            ModpackFormat::Mrpack => "Modrinth 整合包 (.mrpack)",
+            ModpackFormat::Curseforge => "CurseForge 整合包 (.zip)",
+            ModpackFormat::Mcbbs => "MCBBS 整合包 (HMCL / PCL2)",
+            ModpackFormat::Multimc => "MultiMC / PrismLauncher 实例包",
+            ModpackFormat::Hmcl => "HMCL 旧版整合包 (.zip)",
+            ModpackFormat::GenericZip => "通用整合包压缩包 (.zip)",
+        }
+    }
+
+    pub fn from_export_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "craftshelf" | "mcpreset" => Some(ModpackFormat::Craftshelf),
+            "mrpack" | "modrinth" => Some(ModpackFormat::Mrpack),
+            "curseforge" | "cf" => Some(ModpackFormat::Curseforge),
+            "mcbbs" | "hmcl" | "pcl2" => Some(ModpackFormat::Mcbbs),
+            "multimc" | "prism" | "mmc" => Some(ModpackFormat::Multimc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackPreviewItem {
+    pub name: String,
+    pub file_name: String,
+    pub version: String,
+    pub source_kind: String, // "bundled" | "modrinth" | "curseforge"
+    pub enabled: bool,
+    pub file_size: u64,
+    pub already_in_library: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackPreview {
+    pub file_path: String,
+    pub format: ModpackFormat,
+    pub format_label: String,
+    pub name: String,
+    pub pack_version: String,
+    pub author: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: String,
+    pub optifine_version: Option<String>,
+    pub accent_color: String,
+    pub min_memory_mb: Option<u32>,
+    pub bundled_mod_count: usize,
+    pub remote_mod_count: usize,
+    pub already_in_library: usize,
+    pub override_file_count: usize,
+    pub override_total_bytes: u64,
+    pub total_size: u64,
+    pub needs_mc_confirm: bool,
+    pub needs_curseforge_key: bool,
+    pub warnings: Vec<String>,
+    pub mods: Vec<ModpackPreviewItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallModpackRequest {
+    pub file_path: String,
+    pub mode: String, // "deploy_version" | "preset_only"
+    pub root_path: Option<String>,
+    pub version_name: String,
+    pub mc_version: String,
+    pub loader_kind: Option<String>,
+    pub loader_version: Option<String>,
+    pub optifine_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub create_preset: bool,
+    pub preset_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub download_remote_in_preset_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualModItem {
+    pub name: String,
+    pub file_name: String,
+    pub project_id: Option<u64>,
+    pub file_id: Option<u64>,
+    pub download_page_url: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallModpackResult {
+    pub mode: String,
+    pub format: ModpackFormat,
+    pub version_id: Option<String>,
+    pub root_path: Option<String>,
+    pub version_dir: Option<String>,
+    pub mods_dir: Option<String>,
+    pub preset: Option<PresetSummary>,
+    pub bundled_mods_installed: usize,
+    pub reused_from_library: usize,
+    pub downloaded_mods: usize,
+    pub overrides_extracted: usize,
+    pub manual_required_mods: Vec<ManualModItem>,
+    pub failed_files: Vec<String>,
+    pub notes: Vec<String>,
+    pub java_compat: Option<JavaCompatCheck>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteManualModsResult {
+    pub added_count: usize,
+    pub reused_count: usize,
+    pub failed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOverrideEntry {
+    pub rel_path: String,
+    pub label: String,
+    pub is_dir: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub default_selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionExportInspect {
+    pub version_id: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: String,
+    pub optifine_version: Option<String>,
+    pub mod_count: usize,
+    pub enabled_mod_count: usize,
+    pub mods_total_bytes: u64,
+    pub override_entries: Vec<ExportOverrideEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportModpackRequest {
+    pub source_kind: String, // "preset" | "version"
+    pub preset_id: Option<String>,
+    pub root_path: Option<String>,
+    pub version_id: Option<String>,
+    pub format: String,       // "craftshelf" | "mrpack" | "mcbbs" | "multimc" | "curseforge"
+    pub package_mode: String, // "bundled" | "online_prefer"
+    pub output_path: String,
+    pub name: String,
+    pub pack_version: String,
+    pub author: String,
+    pub description: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: Option<String>,
+    pub include_disabled: bool,
+    #[serde(default)]
+    pub include_overrides: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportModpackResult {
+    pub output_path: String,
+    pub format: ModpackFormat,
+    pub bundled_mod_count: usize,
+    pub remote_mod_count: usize,
+    pub override_file_count: usize,
+    pub total_bytes: u64,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+}

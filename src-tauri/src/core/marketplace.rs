@@ -145,7 +145,7 @@ pub(crate) async fn checked_response(
 }
 
 #[cfg(windows)]
-fn proxy_settings() -> Option<(String, String)> {
+pub(crate) fn proxy_settings() -> Option<(String, String)> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
@@ -159,11 +159,11 @@ fn proxy_settings() -> Option<(String, String)> {
     ))
 }
 #[cfg(not(windows))]
-fn proxy_settings() -> Option<(String, String)> {
+pub(crate) fn proxy_settings() -> Option<(String, String)> {
     None
 }
 
-fn proxy_for(server: &str, scheme: &str) -> Option<String> {
+pub(crate) fn proxy_for(server: &str, scheme: &str) -> Option<String> {
     let mut socks = None;
     for part in server.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (protocol, address) = part.split_once('=').unwrap_or((scheme, part));
@@ -188,7 +188,7 @@ fn proxy_for(server: &str, scheme: &str) -> Option<String> {
     socks
 }
 
-fn bypass_proxy(rules: &str, url: &Url) -> bool {
+pub(crate) fn bypass_proxy(rules: &str, url: &Url) -> bool {
     let host = url.host_str().unwrap_or("");
     let authority = format!("{host}:{}", url.port_or_known_default().unwrap_or(0));
     rules.split(';').map(str::trim).any(|rule| {
@@ -1557,14 +1557,14 @@ async fn expected_file(
 
 // Streaming legacy checksums for the two algorithms exposed by CurseForge.
 // Keep at most one partial block, regardless of HTTP chunk boundaries.
-struct LegacyDigest {
+pub(crate) struct LegacyDigest {
     sha1: bool,
     state: [u32; 5],
     tail: Vec<u8>,
     len: u64,
 }
 impl LegacyDigest {
-    fn new(sha1: bool) -> Self {
+    pub(crate) fn new(sha1: bool) -> Self {
         Self {
             sha1,
             state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
@@ -1572,7 +1572,7 @@ impl LegacyDigest {
             len: 0,
         }
     }
-    fn update(&mut self, mut input: &[u8]) {
+    pub(crate) fn update(&mut self, mut input: &[u8]) {
         self.len += input.len() as u64;
         if !self.tail.is_empty() {
             let n = (64 - self.tail.len()).min(input.len());
@@ -1590,7 +1590,7 @@ impl LegacyDigest {
         }
         self.tail.extend_from_slice(chunks.remainder());
     }
-    fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> String {
         let bits = self.len * 8;
         let mut padding = [0u8; 128];
         padding[0] = 0x80;

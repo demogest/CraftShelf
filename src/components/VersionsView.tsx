@@ -3,6 +3,7 @@ import {
   Edit3,
   FolderOpen,
   FolderPlus,
+  FolderUp,
   Gamepad2,
   Layers,
   Loader2,
@@ -13,6 +14,7 @@ import {
   Puzzle,
   RefreshCw,
   Search,
+  Share2,
   Sparkles,
   Square,
   Trash2,
@@ -28,6 +30,7 @@ import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, VersionAddon } from "../types";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
 import { PageHeader } from "./layout/PageHeader";
+import { ExportModal } from "./modals/ExportModal";
 import { InstallVersionModal } from "./modals/InstallVersionModal";
 import { ManageAddonsModal } from "./modals/ManageAddonsModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
@@ -96,6 +99,7 @@ export function VersionsView() {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
   const openSettings = useAppStore((s) => s.openSettings);
+  const openModpackPreview = useAppStore((s) => s.openModpackPreview);
   const pushToast = useAppStore((s) => s.pushToast);
   const launchProfile = useAppStore((s) => s.launchProfile);
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
@@ -107,6 +111,7 @@ export function VersionsView() {
   const [query, setQuery] = useState("");
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [managingVersion, setManagingVersion] = useState<InstalledVersion | null>(null);
+  const [exportingVersion, setExportingVersion] = useState<InstalledVersion | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameInput, setRenameInput] = useState("");
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<InstalledVersion | null>(null);
@@ -133,6 +138,13 @@ export function VersionsView() {
         ),
     );
   }, [installedVersions, query]);
+
+  const handleImportModpackClick = async () => {
+    const picked = await api.pickImportZip();
+    if (picked) {
+      await openModpackPreview(picked);
+    }
+  };
 
   const handleAddRoot = async () => {
     const picked = await api.pickFolder("选择 .minecraft 游戏根目录（可自选 D:/E: 盘）");
@@ -266,6 +278,19 @@ export function VersionsView() {
               triggerClassName="btn btn-secondary w-8 px-0 text-[var(--text-secondary)]"
               items={headerOverflowItems}
             />
+            <Tooltip
+              content="导入 Modrinth (.mrpack) / CurseForge / MCBBS (HMCL/PCL2) / MultiMC / 通用整合包并一键部署游玩"
+              side="bottom"
+            >
+              <button
+                type="button"
+                onClick={() => void handleImportModpackClick()}
+                className="btn btn-secondary"
+              >
+                <FolderUp />
+                导入整合包
+              </button>
+            </Tooltip>
             <Tooltip
               content={
                 activeRoot
@@ -429,6 +454,12 @@ export function VersionsView() {
                   onSelect: () => {
                     void linkVersionModsAsPreset(ver);
                   },
+                },
+                {
+                  id: "export-modpack",
+                  label: "导出为整合包",
+                  icon: <Share2 className="w-3.5 h-3.5" />,
+                  onSelect: () => setExportingVersion(ver),
                 },
                 {
                   id: "open-mods",
@@ -803,6 +834,15 @@ export function VersionsView() {
             installedVersions.find((v) => v.id === managingVersion.id) ?? managingVersion
           }
           onClose={() => setManagingVersion(null)}
+        />
+      )}
+
+      {exportingVersion && (
+        <ExportModal
+          version={
+            installedVersions.find((v) => v.id === exportingVersion.id) ?? exportingVersion
+          }
+          onClose={() => setExportingVersion(null)}
         />
       )}
     </div>

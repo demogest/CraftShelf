@@ -11,7 +11,7 @@ import { useEffect, useState } from "react";
 import { api } from "../../api/tauri";
 import { WIZARD_LOADERS, WIZARD_QUICK_MC_VERSIONS } from "../../config/onboarding";
 import { useAppStore } from "../../store/useAppStore";
-import type { ImportPreview } from "../../types";
+import type { ModpackPreview } from "../../types";
 import { formatBytes, getLoaderStyle, PRESET_ACCENT_COLORS } from "../../utils/format";
 
 type PresetActionTab = "scan" | "create" | "import";
@@ -26,10 +26,14 @@ export function WizardStepFirstPreset({
   onBusyChange,
 }: WizardStepFirstPresetProps) {
   const config = useAppStore((s) => s.config);
+  const gameRoots = useAppStore((s) => s.gameRoots);
   const presets = useAppStore((s) => s.presets);
+  const progress = useAppStore((s) => s.progress);
   const scanCurrentGameDir = useAppStore((s) => s.scanCurrentGameDir);
   const createPreset = useAppStore((s) => s.createPreset);
-  const confirmImportZip = useAppStore((s) => s.confirmImportZip);
+  const installModpack = useAppStore((s) => s.installModpack);
+  const completeOnboarding = useAppStore((s) => s.completeOnboarding);
+  const openModpackPreview = useAppStore((s) => s.openModpackPreview);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [tab, setTab] = useState<PresetActionTab>(() =>
@@ -47,9 +51,10 @@ export function WizardStepFirstPreset({
   const [newLoader, setNewLoader] = useState("fabric");
   const [newColor, setNewColor] = useState<string>(PRESET_ACCENT_COLORS[0]);
 
-  // Tab 3: Inline zip import preview (avoids stacking ImportModal over SetupWizardModal)
-  const [zipPreview, setZipPreview] = useState<ImportPreview | null>(null);
-  const [zipCustomName, setZipCustomName] = useState("");
+  // Tab 3: Inline modpack import preview (supports .mrpack / CurseForge / MCBBS / MultiMC / CraftShelf / generic .zip)
+  const [packPreview, setPackPreview] = useState<ModpackPreview | null>(null);
+  const [packCustomName, setPackCustomName] = useState("");
+  const [packImportMode, setPackImportMode] = useState<"deploy_version" | "preset_only">("deploy_version");
 
   useEffect(() => {
     onBusyChange(busy);
@@ -87,32 +92,49 @@ export function WizardStepFirstPreset({
     }
   };
 
-  const handlePickZip = async () => {
-    const zipPath = await api.pickImportZip();
-    if (!zipPath) return;
+  const activeRoot =
+    gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
+
+  const handlePickPack = async () => {
+    const filePath = await api.pickImportZip();
+    if (!filePath) return;
     setBusy(true);
     try {
-      const preview = await api.previewImportZip(zipPath);
-      setZipPreview(preview);
-      setZipCustomName(preview.name);
+      const preview = await api.previewModpack(filePath);
+      setPackPreview(preview);
+      setPackCustomName(preview.name);
+      setPackImportMode(activeRoot && preview.mcVersion ? "deploy_version" : "preset_only");
     } catch (e) {
-      pushToast("error", `无法解析分享包: ${String(e)}`);
+      pushToast("error", `无法解析整合包: ${String(e)}`);
     } finally {
       setBusy(false);
     }
   };
 
   const handleConfirmImport = async () => {
-    if (!zipPreview) return;
+    if (!packPreview) return;
+    const effectiveMode =
+      packImportMode === "deploy_version" && activeRoot && packPreview.mcVersion
+        ? "deploy_version"
+        : "preset_only";
     setBusy(true);
     try {
-      const ok = await confirmImportZip(
-        zipPreview.zipPath,
-        zipCustomName.trim() || zipPreview.name,
-      );
-      if (ok) {
-        setZipPreview(null);
-        setZipCustomName("");
+      const res = await installModpack({
+        filePath: packPreview.filePath,
+        mode: effectiveMode,
+        rootPath: effectiveMode === "deploy_version" ? (activeRoot?.path ?? null) : null,
+        versionName: packCustomName.trim() || packPreview.name,
+        mcVersion: packPreview.mcVersion,
+        loaderKind: packPreview.loader || null,
+        loaderVersion: packPreview.loaderVersion || null,
+        optifineVersion: packPreview.optifineVersion,
+        createPreset: true,
+        presetName: packCustomName.trim() || packPreview.name,
+        downloadRemoteInPresetMode: true,
+      });
+      if (res) {
+        setPackPreview(null);
+        setPackCustomName("");
       }
     } finally {
       setBusy(false);
@@ -150,8 +172,8 @@ export function WizardStepFirstPreset({
             },
             {
               id: "import",
-              title: "导入分享包",
-              desc: ".mcpreset.zip",
+              title: "导入整合包",
+              desc: ".mrpack / 多启动器 .zip",
               icon: <FolderUp className="w-4 h-4 text-violet-500" />,
             },
           ] as const
@@ -353,27 +375,27 @@ export function WizardStepFirstPreset({
 
       {tab === "import" && (
         <div className="p-4 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-3">
-          {!zipPreview ? (
+          {!packPreview ? (
             <div className="flex flex-col items-center justify-center py-4 gap-2.5 text-center">
               <div className="w-10 h-10 rounded-xl bg-violet-500/12 text-violet-500 grid place-items-center">
                 <Package className="w-5 h-5" />
               </div>
               <div className="space-y-0.5">
                 <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  选择好友分享的 .mcpreset.zip 预设包
+                  导入通用整合包或其他启动器整合包
                 </div>
                 <p className="text-[11px] text-[var(--text-muted)]">
-                  导入前会先展示模组数量与本地仓库复用率，确认后一键还原
+                  支持 Modrinth (.mrpack)、CurseForge、MCBBS (HMCL/PCL2)、MultiMC/Prism、CraftShelf 及普通 .zip，优先使用包内内置 JAR 一键部署游玩
                 </p>
               </div>
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handlePickZip()}
+                onClick={() => void handlePickPack()}
                 className="btn btn-primary mt-1"
               >
                 {busy ? <Loader2 className="animate-spin" /> : <FolderUp />}
-                {busy ? "正在解析..." : "选择 .mcpreset.zip 文件"}
+                {busy ? "正在解析..." : "选择整合包 (.mrpack / .zip)"}
               </button>
             </div>
           ) : (
@@ -382,45 +404,116 @@ export function WizardStepFirstPreset({
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-xs font-semibold text-[var(--text-primary)]">
-                      分享包解析完成
+                      {packPreview.formatLabel}
                     </span>
-                    {zipPreview.mcVersion && (
-                      <span className="badge font-mono">MC {zipPreview.mcVersion}</span>
+                    {packPreview.mcVersion && (
+                      <span className="badge font-mono">MC {packPreview.mcVersion}</span>
                     )}
-                    <span className={`badge ${getLoaderStyle(zipPreview.loader).text}`}>
-                      {getLoaderStyle(zipPreview.loader).label}
-                    </span>
+                    {packPreview.loader && (
+                      <span className={`badge ${getLoaderStyle(packPreview.loader).text}`}>
+                        {getLoaderStyle(packPreview.loader).label}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)]">
-                    共 {zipPreview.totalMods} 个模组（新增 {zipPreview.newToLibrary}，复用{" "}
-                    {zipPreview.alreadyInLibrary}） · {formatBytes(zipPreview.totalSize)}
+                    内置 JAR {packPreview.bundledModCount} · 联网补齐 {packPreview.remoteModCount} ·
+                    覆盖配置 {packPreview.overrideFileCount} · {formatBytes(packPreview.totalSize)}
                   </div>
                 </div>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => setZipPreview(null)}
+                  onClick={() => setPackPreview(null)}
                   className="btn btn-ghost btn-sm shrink-0"
                 >
                   重选
                 </button>
               </div>
 
+              {activeRoot && packPreview.mcVersion && (
+                <div className="grid grid-cols-2 gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setPackImportMode("deploy_version")}
+                    className={`px-2.5 py-1.5 rounded-lg border text-left transition-colors ${
+                      packImportMode === "deploy_version"
+                        ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] font-medium"
+                        : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    一键部署可游玩版本（推荐）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setPackImportMode("preset_only")}
+                    className={`px-2.5 py-1.5 rounded-lg border text-left transition-colors ${
+                      packImportMode === "preset_only"
+                        ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] font-medium"
+                        : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    仅导入为模组预设
+                  </button>
+                </div>
+              )}
+
               <div className="field">
                 <label htmlFor="wizard-zip-name" className="field-label">
-                  导入后的预设名称
+                  {packImportMode === "deploy_version" && activeRoot && packPreview.mcVersion
+                    ? "部署后的版本与预设名称"
+                    : "导入后的预设名称"}
                 </label>
                 <input
                   id="wizard-zip-name"
                   type="text"
                   disabled={busy}
-                  value={zipCustomName}
-                  onChange={(e) => setZipCustomName(e.target.value)}
+                  value={packCustomName}
+                  onChange={(e) => setPackCustomName(e.target.value)}
                   className="input bg-[var(--bg-surface)]"
                 />
               </div>
 
-              <div className="flex justify-end">
+              {busy && progress?.label && (
+                <div className="text-[11px] text-[var(--accent-text)] truncate">
+                  {progress.label}
+                </div>
+              )}
+
+              {(packPreview.needsMcConfirm || packPreview.needsCurseforgeKey) && (
+                <div className="callout callout-warning text-xs flex items-center justify-between gap-2">
+                  <span className="min-w-0">
+                    {packPreview.needsCurseforgeKey
+                      ? "该 CurseForge 整合包含需联网拉取的模组，建议在完整导入窗口配置 Key 或手动补齐。"
+                      : "该整合包需确认 MC 版本与加载器，建议在完整导入窗口中精细配置。"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const path = packPreview.filePath;
+                      void completeOnboarding(true).then(() => openModpackPreview(path));
+                    }}
+                    className="btn btn-sm btn-secondary shrink-0"
+                  >
+                    打开完整导入窗口
+                  </button>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const path = packPreview.filePath;
+                    void completeOnboarding(true).then(() => openModpackPreview(path));
+                  }}
+                  className="btn btn-secondary"
+                >
+                  高级配置并导入
+                </button>
                 <button
                   type="button"
                   disabled={busy}
@@ -428,7 +521,11 @@ export function WizardStepFirstPreset({
                   className="btn btn-primary"
                 >
                   {busy ? <Loader2 className="animate-spin" /> : <FolderUp />}
-                  {busy ? "正在导入..." : "确认导入预设"}
+                  {busy
+                    ? "正在部署导入..."
+                    : packImportMode === "deploy_version" && activeRoot && packPreview.mcVersion
+                      ? "确认部署并创建预设"
+                      : "确认导入预设"}
                 </button>
               </div>
             </div>

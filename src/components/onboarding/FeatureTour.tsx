@@ -1,6 +1,7 @@
 import { driver, type Config, type DriveStep } from "driver.js";
 import "driver.js/dist/driver.css";
 import { useEffect, useRef } from "react";
+import { api } from "../../api/tauri";
 import {
   FEATURE_TOUR_STEPS,
   tourSelector,
@@ -13,6 +14,7 @@ export function FeatureTour() {
   const onboardingMode = useAppStore((s) => s.onboardingMode);
   const switchTourToWizard = useAppStore((s) => s.switchTourToWizard);
   const completeOnboarding = useAppStore((s) => s.completeOnboarding);
+  const openModpackPreview = useAppStore((s) => s.openModpackPreview);
 
   const switchingToWizardRef = useRef(false);
 
@@ -114,11 +116,32 @@ export function FeatureTour() {
             popover.progress.textContent = `${idx} / ${spotlightTotal}`;
           }
 
+          if (stepDef.showImportCta) {
+            const importBtn = document.createElement("button");
+            importBtn.type = "button";
+            importBtn.className = "craftshelf-tour-wizard-btn";
+            importBtn.textContent = "导入整合包";
+            importBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              switchingToWizardRef.current = true;
+              instance?.destroy();
+              void (async () => {
+                await completeOnboarding(true);
+                const picked = await api.pickImportZip();
+                if (picked) {
+                  await openModpackPreview(picked);
+                }
+              })();
+            });
+            popover.nextButton.insertAdjacentElement("beforebegin", importBtn);
+          }
+
           if (stepDef.showWizardCta) {
             const wizardBtn = document.createElement("button");
             wizardBtn.type = "button";
             wizardBtn.className = "craftshelf-tour-wizard-btn";
-            wizardBtn.textContent = isWelcome ? "全套配置向导" : "配置向导";
+            wizardBtn.textContent = isWelcome ? "配置向导" : "配置向导";
             wizardBtn.addEventListener("click", (e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -148,7 +171,7 @@ export function FeatureTour() {
         instance = null;
       }
     };
-  }, [initialized, onboardingMode, switchTourToWizard, completeOnboarding]);
+  }, [initialized, onboardingMode, switchTourToWizard, completeOnboarding, openModpackPreview]);
 
   return null;
 }

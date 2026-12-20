@@ -1,0 +1,1635 @@
+use crate::core::app_config::get_curseforge_api_key;
+use crate::core::env_detector::{
+    check_java_requirement, detect_java_runtimes_with_managed, resolve_default_java_path,
+};
+use crate::core::fs_safety;
+use crate::core::mod_parser::parse_mod_from_file;
+use crate::core::modpack::archive::{
+    extract_entry_to_file_capped, index_zip_entries, is_disabled_jar_name, is_mod_jar_name,
+    MAX_PACK_SINGLE_FILE_BYTES, MAX_PACK_TOTAL_BYTES,
+};
+use crate::core::modpack::detect::detect_and_parse_modpack;
+use crate::core::modpack::hash::compute_file_hashes;
+use crate::core::modpack::remote::{
+    build_modpack_download_client, download_remote_file_verified, resolve_curseforge_files,
+    DownloadVerifySpec,
+};
+use crate::core::modpack::{
+    clean_loader_version, normalize_loader_kind, sanitize_version_name, ParsedModpack,
+    RemotePackFile,
+};
+use crate::core::storage::CasStorage;
+use crate::core::version_installer::{fetch_remote_addons, install_new_version};
+use crate::core::version_scanner::validate_version_id;
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    CompleteManualModsResult, CreatePresetInput, InstallModpackRequest, InstallModpackResult,
+    InstallVersionRequest, ManualModItem, ModpackFormat, ModpackPreview, ModpackPreviewItem,
+    ProgressEvent,
+};
+use futures_util::stream::{self, StreamExt};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use uuid::Uuid;
+use zip::ZipArchive;
+
+/// Preview any supported modpack archive without modifying disk or database.
+pub fn preview_modpack(
+    db: &Database,
+    storage: &CasStorage,
+    pack_path: &Path,
+) -> AppResult<ModpackPreview> {
+    let parsed = detect_and_parse_modpack(pack_path)?;
+
+    let mut bundled_paths_lower: HashSet<String> = HashSet::with_capacity(parsed.bundled_mods.len());
+    let mut mods_preview: Vec<ModpackPreviewItem> = Vec::new();
+    let mut already_in_library = 0usize;
+    let mut total_size = parsed.override_total_bytes;
+
+    for b in &parsed.bundled_mods {
+        bundled_paths_lower.insert(b.target_rel_path.to_ascii_lowercase());
+        total_size = total_size.saturating_add(b.file_size);
+        let in_lib = b
+            .expected_sha256
+            .as_deref()
+            .is_some_and(|h| db.mod_exists(h).unwrap_or(false) && storage.blob_path(h).is_ok_and(|p| p.is_file()));
+        if in_lib {
+            already_in_library += 1;
+        }
+        mods_preview.push(ModpackPreviewItem {
+            name: b
+                .display_name
+                .clone()
+                .unwrap_or_else(|| strip_jar_ext(&b.file_name).to_string()),
+            file_name: b.file_name.clone(),
+            version: b.version.clone().unwrap_or_default(),
+            source_kind: "bundled".to_string(),
+            enabled: b.enabled,
+            file_size: b.file_size,
+            already_in_library: in_lib,
+        });
+    }
+
+    // Count only remote items NOT already provided by a bundled JAR in the archive
+    let mut remote_mod_count = 0usize;
+    let mut cf_remote_count = 0usize;
+    let mut shadowed_by_bundled = 0usize;
+
+    for rf in &parsed.remote_files {
+        match rf {
+            RemotePackFile::DirectUrl {
+                target_rel_path,
+                file_size,
+                display_name,
+                ..
+            } => {
+                if bundled_paths_lower.contains(&target_rel_path.to_ascii_lowercase()) {
+                    shadowed_by_bundled += 1;
+                    continue;
+                }
+                remote_mod_count += 1;
+                total_size = total_size.saturating_add(*file_size);
+                let fname = target_rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(target_rel_path)
+                    .to_string();
+                mods_preview.push(ModpackPreviewItem {
+                    name: display_name
+                        .clone()
+                        .unwrap_or_else(|| strip_jar_ext(&fname).to_string()),
+                    file_name: fname,
+                    version: String::new(),
+                    source_kind: "modrinth".to_string(),
+                    enabled: true,
+                    file_size: *file_size,
+                    already_in_library: false,
+                });
+            }
+            RemotePackFile::CurseForge {
+                project_id,
+                file_id,
+                required,
+            } => {
+                remote_mod_count += 1;
+                cf_remote_count += 1;
+                mods_preview.push(ModpackPreviewItem {
+                    name: format!("CurseForge #{project_id}"),
+                    file_name: format!("cf-{project_id}-{file_id}.jar"),
+                    version: format!("file {file_id}"),
+                    source_kind: "curseforge".to_string(),
+                    enabled: *required,
+                    file_size: 0,
+                    already_in_library: false,
+                });
+            }
+        }
+    }
+
+    let has_cf_key = get_curseforge_api_key(db)?.is_some();
+    let needs_curseforge_key = cf_remote_count > 0 && !has_cf_key;
+
+    let mut warnings = parsed.warnings;
+    if shadowed_by_bundled > 0 {
+        warnings.push(format!(
+            "已检测到 {shadowed_by_bundled} 个模组同时存在于包内内置目录与在线清单中，安装时将优先使用内置 JAR。"
+        ));
+    }
+    if needs_curseforge_key {
+        warnings.push(format!(
+            "该整合包包含 {cf_remote_count} 个需通过 CurseForge 接口拉取的模组，当前未配置 CurseForge API Key。你可以先配置 Key，或直接继续安装内置内容并在完成后手动补齐。"
+        ));
+    }
+
+    let safe_name = sanitize_version_name(&parsed.name, "ImportedModpack");
+
+    Ok(ModpackPreview {
+        file_path: pack_path.to_string_lossy().to_string(),
+        format: parsed.format,
+        format_label: parsed.format.display_label().to_string(),
+        name: safe_name,
+        pack_version: parsed.pack_version,
+        author: parsed.author,
+        description: parsed.description,
+        mc_version: parsed.mc_version.unwrap_or_default(),
+        loader: parsed.loader.unwrap_or_default(),
+        loader_version: parsed.loader_version.unwrap_or_default(),
+        optifine_version: parsed.optifine_version,
+        accent_color: parsed
+            .accent_color
+            .unwrap_or_else(|| "#10B981".to_string()),
+        min_memory_mb: parsed.min_memory_mb,
+        bundled_mod_count: parsed.bundled_mods.len(),
+        remote_mod_count,
+        already_in_library,
+        override_file_count: parsed.override_file_count,
+        override_total_bytes: parsed.override_total_bytes,
+        total_size,
+        needs_mc_confirm: parsed.needs_mc_confirm,
+        needs_curseforge_key,
+        warnings,
+        mods: mods_preview,
+    })
+}
+
+/// Information recorded after Stage 1 (bundled JARs & overrides extracted).
+struct BundledExtractOutcome {
+    bundled_mods_installed: usize,
+    reused_from_library: usize,
+    overrides_extracted: usize,
+    installed_rel_paths: HashSet<String>,
+    installed_sha256: HashSet<String>,
+    installed_sha512: HashSet<String>,
+    installed_sha1: HashSet<String>,
+    installed_murmur2: HashSet<u32>,
+    /// `(mod_hash, file_name, enabled)` for creating linked CraftShelf preset.
+    preset_mods: Vec<(String, String, bool)>,
+    notes: Vec<String>,
+}
+
+/// A remote file ready to be downloaded (after bundled-JAR filtering & CF API resolution).
+#[derive(Debug, Clone)]
+struct PendingRemoteDownload {
+    display_name: String,
+    target_rel_path: String,
+    is_mod_jar: bool,
+    file_name: String,
+    enabled: bool,
+    urls: Vec<String>,
+    sha512: Option<String>,
+    sha1: Option<String>,
+    md5: Option<String>,
+    fingerprint: Option<u32>,
+    expected_size: Option<u64>,
+    cf_project_id: Option<u64>,
+    cf_file_id: Option<u64>,
+    download_page_url: Option<String>,
+}
+
+/// Install a modpack either as a fully playable isolated game version (`deploy_version`)
+/// or as a CraftShelf mod preset (`preset_only`), strictly prioritizing bundled JARs.
+pub async fn install_modpack<F>(
+    db: Arc<Database>,
+    storage: Arc<CasStorage>,
+    cas_lock: Arc<RwLock<()>>,
+    cancel_flag: Arc<AtomicBool>,
+    req: InstallModpackRequest,
+    on_progress: F,
+) -> AppResult<InstallModpackResult>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static,
+{
+    let start = Instant::now();
+    let on_progress = Arc::new(on_progress);
+    let pack_path = PathBuf::from(req.file_path.trim());
+    let parsed = {
+        let p = pack_path.clone();
+        tauri::async_runtime::spawn_blocking(move || detect_and_parse_modpack(&p))
+            .await
+            .map_err(|e| AppError::Other(format!("解析整合包异常: {e}")))??
+    };
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(AppError::Other("用户已取消整合包安装".into()));
+    }
+
+    let deploy_mode = !req.mode.eq_ignore_ascii_case("preset_only");
+
+    // ------------------------------------------------------------------
+    // Branch 1: preset_only (no MC version installation)
+    // ------------------------------------------------------------------
+    if !deploy_mode {
+        return install_modpack_preset_only(
+            db,
+            storage,
+            cas_lock,
+            cancel_flag,
+            pack_path,
+            parsed,
+            req,
+            on_progress,
+            start,
+        )
+        .await;
+    }
+
+    // ------------------------------------------------------------------
+    // Branch 2: deploy_version (Install isolated MC + Loader + Bundled + Remote + Preset)
+    // ------------------------------------------------------------------
+    let root_str = req
+        .root_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::InvalidInput("请先选择目标 .minecraft 游戏根目录后再部署整合包。".into())
+        })?
+        .to_string();
+    let root_path = PathBuf::from(&root_str);
+    fs::create_dir_all(&root_path)?;
+
+    let mc_version = req.mc_version.trim().to_string();
+    if mc_version.is_empty() {
+        return Err(AppError::InvalidInput(
+            "缺少 Minecraft 游戏版本，请在预览弹窗中选择对应版本。".into(),
+        ));
+    }
+    validate_version_id(&mc_version)?;
+
+    let version_name = sanitize_version_name(req.version_name.trim(), &parsed.name);
+    validate_version_id(&version_name)?;
+
+    let target_ver_dir = root_path.join("versions").join(&version_name);
+    if target_ver_dir.exists() {
+        return Err(AppError::InvalidInput(format!(
+            "游戏版本「{version_name}」已存在，请修改版本名称后重试。"
+        )));
+    }
+
+    let loader_kind = req
+        .loader_kind
+        .as_deref()
+        .and_then(normalize_loader_kind);
+    let mut loader_version = req
+        .loader_version
+        .as_deref()
+        .map(|v| {
+            loader_kind
+                .as_deref()
+                .map(|k| clean_loader_version(k, v, Some(&mc_version)))
+                .unwrap_or_else(|| v.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    let mirror = db
+        .get_setting("download_mirror")?
+        .unwrap_or_else(|| "bmclapi".to_string());
+
+    let mut notes = Vec::new();
+
+    // Auto-resolve loader_version when loader_kind is chosen without an explicit version
+    if let Some(ref lk) = loader_kind {
+        if loader_version.is_none() {
+            on_progress(ProgressEvent {
+                task: "install-modpack".to_string(),
+                current: 1,
+                total: 100,
+                label: format!("正在查询 Minecraft {mc_version} 兼容的 {lk} 推荐版本..."),
+            });
+            let bundle = fetch_remote_addons(&mirror, &mc_version).await?;
+            let list = match lk.as_str() {
+                "fabric" => &bundle.fabric,
+                "neoforge" => &bundle.neoforge,
+                "forge" => &bundle.forge,
+                "quilt" => &bundle.quilt,
+                _ => &bundle.fabric,
+            };
+            let picked = list
+                .iter()
+                .find(|o| o.recommended)
+                .or_else(|| list.first())
+                .ok_or_else(|| {
+                    AppError::NotFound(format!(
+                        "未找到适用于 Minecraft {mc_version} 的 {lk} 加载器版本，请手动检查版本与加载器组合。"
+                    ))
+                })?;
+            loader_version = Some(picked.version.clone());
+            notes.push(format!("已自动匹配 {lk} 推荐版本 {}", picked.version));
+        }
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(AppError::Other("用户已取消整合包安装".into()));
+    }
+
+    // Step 1: Install isolated MC version + Loader (+ optional OptiFine)
+    on_progress(ProgressEvent {
+        task: "install-modpack".to_string(),
+        current: 5,
+        total: 100,
+        label: format!("正在安装 Minecraft {mc_version} 与加载器环境..."),
+    });
+
+    let install_ver_req = InstallVersionRequest {
+        root_path: root_str.clone(),
+        version_name: version_name.clone(),
+        mc_version: mc_version.clone(),
+        loader_kind: loader_kind.clone(),
+        loader_version: loader_version.clone(),
+        optifine_version: req
+            .optifine_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        isolated: true,
+        create_preset: false,
+    };
+
+    let prog_for_ver = on_progress.clone();
+    let ver_res = install_new_version(&db, storage.data_dir(), &install_ver_req, &mirror, move |evt| {
+        let pct = 5 + ((evt.current.saturating_mul(25)) / evt.total.max(1));
+        prog_for_ver(ProgressEvent {
+            task: "install-modpack".to_string(),
+            current: pct.min(30),
+            total: 100,
+            label: evt.label,
+        });
+    })
+    .await?;
+
+    notes.extend(ver_res.notes);
+    let ver_dir = PathBuf::from(&ver_res.version_dir);
+    let mods_dir = PathBuf::from(&ver_res.mods_dir);
+    fs::create_dir_all(&mods_dir)?;
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(AppError::Other(format!(
+            "已取消整合包安装（基础游戏版本「{version_name}」已创建，可在游戏版本页删除）"
+        )));
+    }
+
+    // Step 2: Bundled JARs & overrides FIRST ("优先使用整合包内置jar")
+    on_progress(ProgressEvent {
+        task: "install-modpack".to_string(),
+        current: 32,
+        total: 100,
+        label: "正在优先解压整合包内置 JAR 与覆盖配置...".to_string(),
+    });
+
+    let mut bundled_outcome = {
+        let db_c = db.clone();
+        let storage_c = storage.clone();
+        let cas_lock_c = cas_lock.clone();
+        let pack_c = pack_path.clone();
+        let parsed_c = parsed.clone();
+        let ver_dir_c = ver_dir.clone();
+        let mods_dir_c = mods_dir.clone();
+        let vname_c = version_name.clone();
+        let cancel_c = cancel_flag.clone();
+        let prog_c = on_progress.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = cas_lock_c
+                .read()
+                .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+            extract_bundled_and_overrides(
+                &db_c,
+                &storage_c,
+                &pack_c,
+                &parsed_c,
+                Some(&ver_dir_c),
+                Some(&mods_dir_c),
+                Some(&vname_c),
+                &cancel_c,
+                move |cur, tot, label| {
+                    let pct = 32 + ((cur.saturating_mul(28)) / tot.max(1));
+                    prog_c(ProgressEvent {
+                        task: "install-modpack".to_string(),
+                        current: pct.min(60),
+                        total: 100,
+                        label,
+                    });
+                },
+            )
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("解压内置文件异常: {e}")))??
+    };
+    notes.extend(bundled_outcome.notes.drain(..));
+
+    // Step 3: Resolve & download ONLY missing remote files (skipping anything satisfied by bundled JAR or local CAS)
+    let mut manual_required_mods = Vec::new();
+    let mut failed_files = Vec::new();
+    let mut downloaded_mods = 0usize;
+
+    if !parsed.remote_files.is_empty() && !cancel_flag.load(Ordering::Relaxed) {
+        let (pending, mut cf_manuals, mut resolve_notes) = prepare_pending_remote_downloads(
+            &db,
+            &parsed.remote_files,
+            &bundled_outcome,
+            &on_progress,
+        )
+        .await?;
+        manual_required_mods.append(&mut cf_manuals);
+        notes.append(&mut resolve_notes);
+
+        // Check local CAS Vault for any pending mod JAR with known SHA-512 / SHA-1 before downloading
+        let mut to_download = Vec::new();
+        if !pending.is_empty() {
+            let cas_index = {
+                let db_c = db.clone();
+                let storage_c = storage.clone();
+                let cas_lock_c = cas_lock.clone();
+                let need_sha_lookup = pending
+                    .iter()
+                    .any(|p| p.is_mod_jar && (p.sha512.is_some() || p.sha1.is_some() || p.fingerprint.is_some()));
+                if need_sha_lookup {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _guard = cas_lock_c.read().ok();
+                        build_cas_secondary_hash_index(&db_c, &storage_c)
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    CasSecondaryIndex::default()
+                }
+            };
+
+            for item in pending {
+                if item.is_mod_jar {
+                    let matched_sha256 = item
+                        .sha512
+                        .as_deref()
+                        .and_then(|s| cas_index.by_sha512.get(&s.to_ascii_lowercase()))
+                        .or_else(|| {
+                            item.sha1
+                                .as_deref()
+                                .and_then(|s| cas_index.by_sha1.get(&s.to_ascii_lowercase()))
+                        })
+                        .or_else(|| {
+                            item.fingerprint
+                                .and_then(|fp| cas_index.by_murmur2.get(&fp))
+                        });
+                    if let Some(existing_sha256) = matched_sha256 {
+                        if let Ok(safe_name) = fs_safety::sanitize_single_filename(&item.file_name) {
+                            let dest = mods_dir.join(&safe_name);
+                            if storage.materialize_blob(existing_sha256, &dest).is_ok() {
+                                bundled_outcome.reused_from_library += 1;
+                                bundled_outcome
+                                    .preset_mods
+                                    .push((existing_sha256.clone(), safe_name, item.enabled));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                to_download.push(item);
+            }
+        }
+
+        // Concurrent bounded downloads for truly missing files
+        if !to_download.is_empty() {
+            let client = build_modpack_download_client()?;
+            let dl_stage_dir = storage
+                .data_dir()
+                .join("vault")
+                .join("blobs")
+                .join(format!("modpack-dl-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dl_stage_dir)?;
+
+            let total_dl = to_download.len();
+            let completed = Arc::new(AtomicUsize::new(0));
+            let dl_results: Vec<(PendingRemoteDownload, AppResult<(PathBuf, crate::core::modpack::hash::FileHashes)>)> =
+                stream::iter(to_download.into_iter().enumerate())
+                    .map(|(idx, item)| {
+                        let client = client.clone();
+                        let stage = dl_stage_dir.clone();
+                        let cancel = cancel_flag.clone();
+                        let completed = completed.clone();
+                        let prog = on_progress.clone();
+                        async move {
+                            let tmp_dest = stage.join(format!("{idx}-{}.bin", Uuid::new_v4()));
+                            let spec = DownloadVerifySpec {
+                                sha512: item.sha512.clone(),
+                                sha1: item.sha1.clone(),
+                                md5: item.md5.clone(),
+                                expected_size: item.expected_size,
+                                require_zip_magic: item.is_mod_jar,
+                            };
+                            let res = download_remote_file_verified(
+                                &client,
+                                &item.urls,
+                                &tmp_dest,
+                                &spec,
+                                &cancel,
+                            )
+                            .await
+                            .map(|h| (tmp_dest, h));
+                            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            let pct = 62 + ((done.saturating_mul(30)) / total_dl.max(1));
+                            prog(ProgressEvent {
+                                task: "install-modpack".to_string(),
+                                current: pct.min(92),
+                                total: 100,
+                                label: format!("正在下载缺失模组 [{done}/{total_dl}] {}", item.display_name),
+                            });
+                            (item, res)
+                        }
+                    })
+                    .buffer_unordered(6)
+                    .collect()
+                    .await;
+
+            // Commit downloaded files to CAS & version directory
+            let db_c = db.clone();
+            let storage_c = storage.clone();
+            let cas_lock_c = cas_lock.clone();
+            let ver_dir_c = ver_dir.clone();
+            let mods_dir_c = mods_dir.clone();
+            let commit_res = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, usize, Vec<(String, String, bool)>, Vec<ManualModItem>, Vec<String>)> {
+                let _guard = cas_lock_c
+                    .read()
+                    .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+                let mut dl_ok_mods = 0usize;
+                let mut dl_ok_overrides = 0usize;
+                let mut new_preset_mods = Vec::new();
+                let mut new_manuals = Vec::new();
+                let mut new_failed = Vec::new();
+
+                for (item, res) in dl_results {
+                    match res {
+                        Ok((tmp_file, hashes)) => {
+                            if item.is_mod_jar {
+                                let safe_name = match fs_safety::sanitize_single_filename(&item.file_name) {
+                                    Ok(n) => n,
+                                    Err(e) => {
+                                        let _ = fs::remove_file(&tmp_file);
+                                        new_failed.push(format!("{} ({e})", item.file_name));
+                                        continue;
+                                    }
+                                };
+                                let (sha256, size, _newly) = match storage_c.store_blob_from_file(&tmp_file) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        let _ = fs::remove_file(&tmp_file);
+                                        new_failed.push(format!("{} ({e})", item.file_name));
+                                        continue;
+                                    }
+                                };
+                                let _ = fs::remove_file(&tmp_file);
+                                if !db_c.mod_exists(&sha256).unwrap_or(false) {
+                                    if let Ok(blob_path) = storage_c.blob_path(&sha256) {
+                                        let mut parsed_mod =
+                                            parse_mod_from_file(&blob_path, sha256.clone(), size);
+                                        parsed_mod.info.default_file_name = safe_name.clone();
+                                        if let Some(icon) = &parsed_mod.icon_bytes {
+                                            let _ = storage_c.store_icon(&sha256, icon);
+                                        }
+                                        let _ = db_c.upsert_mod(&parsed_mod.info);
+                                    }
+                                }
+                                let dest = mods_dir_c.join(&safe_name);
+                                if let Err(e) = storage_c.materialize_blob(&sha256, &dest) {
+                                    new_failed.push(format!("{safe_name} ({e})"));
+                                    continue;
+                                }
+                                new_preset_mods.push((sha256, safe_name, item.enabled));
+                                dl_ok_mods += 1;
+                                let _ = hashes;
+                            } else {
+                                match fs_safety::safe_join(&ver_dir_c, &item.target_rel_path) {
+                                    Ok(dest) => {
+                                        if let Some(p) = dest.parent() {
+                                            let _ = fs::create_dir_all(p);
+                                        }
+                                        if dest.symlink_metadata().is_ok() {
+                                            let _ = fs::remove_file(&dest);
+                                        }
+                                        if fs::rename(&tmp_file, &dest).is_err() {
+                                            let _ = fs::copy(&tmp_file, &dest);
+                                            let _ = fs::remove_file(&tmp_file);
+                                        }
+                                        dl_ok_overrides += 1;
+                                    }
+                                    Err(e) => {
+                                        let _ = fs::remove_file(&tmp_file);
+                                        new_failed.push(format!("{} ({e})", item.target_rel_path));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(page_url) = item.download_page_url {
+                                new_manuals.push(ManualModItem {
+                                    name: item.display_name,
+                                    file_name: item.file_name,
+                                    project_id: item.cf_project_id,
+                                    file_id: item.cf_file_id,
+                                    download_page_url: page_url,
+                                    reason: e.to_string(),
+                                });
+                            } else {
+                                new_failed.push(format!("{} ({e})", item.display_name));
+                            }
+                        }
+                    }
+                }
+                Ok((dl_ok_mods, dl_ok_overrides, new_preset_mods, new_manuals, new_failed))
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("提交下载文件异常: {e}")))??;
+
+            let _ = fs::remove_dir_all(&dl_stage_dir);
+            downloaded_mods += commit_res.0;
+            bundled_outcome.overrides_extracted += commit_res.1;
+            bundled_outcome.preset_mods.extend(commit_res.2);
+            manual_required_mods.extend(commit_res.3);
+            failed_files.extend(commit_res.4);
+        }
+    }
+
+    // Step 4: Create linked CraftShelf preset (if requested)
+    on_progress(ProgressEvent {
+        task: "install-modpack".to_string(),
+        current: 95,
+        total: 100,
+        label: "正在建立关联模组预设并检查运行环境...".to_string(),
+    });
+
+    let created_preset = if req.create_preset {
+        let desired_preset_name = req
+            .preset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&version_name)
+            .to_string();
+        let preset_name = disambiguate_preset_name(&db, &desired_preset_name);
+        let preset_loader = loader_kind.clone().unwrap_or_else(|| "mixed".to_string());
+        let desc = if !parsed.description.trim().is_empty() {
+            parsed.description.trim().to_string()
+        } else {
+            format!("导入自 {} · 绑定游戏版本 {}", parsed.format.display_label(), version_name)
+        };
+        let preset = db.create_preset(&CreatePresetInput {
+            name: preset_name,
+            description: desc,
+            mc_version: mc_version.clone(),
+            loader: preset_loader,
+            accent_color: parsed
+                .accent_color
+                .clone()
+                .unwrap_or_else(|| "#10B981".to_string()),
+        })?;
+        for (hash, fname, enabled) in &bundled_outcome.preset_mods {
+            let _ = db.add_mod_to_preset(&preset.id, hash, fname, *enabled);
+        }
+        let _ = db.set_setting("game_mods_dir", Some(&mods_dir.to_string_lossy()));
+        let _ = db.set_setting("active_preset_id", Some(&preset.id));
+        db.get_preset_summary(&preset.id).ok()
+    } else {
+        None
+    };
+
+    // Step 5: Check Java compatibility so UI can offer "Launch Now" or "Install Java X"
+    let java_compat = {
+        let custom_javas = db.list_custom_javas().unwrap_or_default();
+        let managed_javas = db.list_managed_javas().unwrap_or_default();
+        let runtimes = detect_java_runtimes_with_managed(
+            &custom_javas,
+            &managed_javas,
+            storage.data_dir(),
+        );
+        let default_java = resolve_default_java_path(&db, storage.data_dir()).ok().flatten();
+        Some(check_java_requirement(
+            &mc_version,
+            &runtimes,
+            default_java.as_deref(),
+            None,
+        ))
+    };
+
+    on_progress(ProgressEvent {
+        task: "install-modpack".to_string(),
+        current: 100,
+        total: 100,
+        label: format!("整合包「{version_name}」部署完成"),
+    });
+
+    Ok(InstallModpackResult {
+        mode: "deploy_version".to_string(),
+        format: parsed.format,
+        version_id: Some(version_name),
+        root_path: Some(root_str),
+        version_dir: Some(ver_dir.to_string_lossy().to_string()),
+        mods_dir: Some(mods_dir.to_string_lossy().to_string()),
+        preset: created_preset,
+        bundled_mods_installed: bundled_outcome.bundled_mods_installed,
+        reused_from_library: bundled_outcome.reused_from_library,
+        downloaded_mods,
+        overrides_extracted: bundled_outcome.overrides_extracted,
+        manual_required_mods,
+        failed_files,
+        notes,
+        java_compat,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+async fn install_modpack_preset_only<F>(
+    db: Arc<Database>,
+    storage: Arc<CasStorage>,
+    cas_lock: Arc<RwLock<()>>,
+    cancel_flag: Arc<AtomicBool>,
+    pack_path: PathBuf,
+    parsed: ParsedModpack,
+    req: InstallModpackRequest,
+    on_progress: Arc<F>,
+    start: Instant,
+) -> AppResult<InstallModpackResult>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static,
+{
+    on_progress(ProgressEvent {
+        task: "install-modpack".to_string(),
+        current: 10,
+        total: 100,
+        label: "正在优先导入整合包内置 JAR 到模组库...".to_string(),
+    });
+
+    let mut bundled_outcome = {
+        let db_c = db.clone();
+        let storage_c = storage.clone();
+        let cas_lock_c = cas_lock.clone();
+        let pack_c = pack_path.clone();
+        let parsed_c = parsed.clone();
+        let cancel_c = cancel_flag.clone();
+        let prog_c = on_progress.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = cas_lock_c
+                .read()
+                .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+            extract_bundled_and_overrides(
+                &db_c,
+                &storage_c,
+                &pack_c,
+                &parsed_c,
+                None,
+                None,
+                None,
+                &cancel_c,
+                move |cur, tot, label| {
+                    let pct = 10 + ((cur.saturating_mul(45)) / tot.max(1));
+                    prog_c(ProgressEvent {
+                        task: "install-modpack".to_string(),
+                        current: pct.min(55),
+                        total: 100,
+                        label,
+                    });
+                },
+            )
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("导入内置模组异常: {e}")))??
+    };
+
+    let mut manual_required_mods = Vec::new();
+    let mut failed_files = Vec::new();
+    let mut notes = bundled_outcome.notes.drain(..).collect::<Vec<_>>();
+    let mut downloaded_mods = 0usize;
+
+    if req.download_remote_in_preset_mode
+        && !parsed.remote_files.is_empty()
+        && !cancel_flag.load(Ordering::Relaxed)
+    {
+        let (pending_all, mut cf_manuals, mut resolve_notes) = prepare_pending_remote_downloads(
+            &db,
+            &parsed.remote_files,
+            &bundled_outcome,
+            &on_progress,
+        )
+        .await?;
+        manual_required_mods.append(&mut cf_manuals);
+        notes.append(&mut resolve_notes);
+
+        let pending_mods: Vec<_> = pending_all.into_iter().filter(|p| p.is_mod_jar).collect();
+        let mut to_download = Vec::new();
+        if !pending_mods.is_empty() {
+            let cas_index = {
+                let db_c = db.clone();
+                let storage_c = storage.clone();
+                let cas_lock_c = cas_lock.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _guard = cas_lock_c.read().ok();
+                    build_cas_secondary_hash_index(&db_c, &storage_c)
+                })
+                .await
+                .unwrap_or_default()
+            };
+            for item in pending_mods {
+                let matched = item
+                    .sha512
+                    .as_deref()
+                    .and_then(|s| cas_index.by_sha512.get(&s.to_ascii_lowercase()))
+                    .or_else(|| {
+                        item.sha1
+                            .as_deref()
+                            .and_then(|s| cas_index.by_sha1.get(&s.to_ascii_lowercase()))
+                    })
+                    .or_else(|| {
+                        item.fingerprint
+                            .and_then(|fp| cas_index.by_murmur2.get(&fp))
+                    });
+                if let Some(existing_sha256) = matched {
+                    if let Ok(safe_name) = fs_safety::sanitize_single_filename(&item.file_name) {
+                        bundled_outcome.reused_from_library += 1;
+                        bundled_outcome
+                            .preset_mods
+                            .push((existing_sha256.clone(), safe_name, item.enabled));
+                        continue;
+                    }
+                }
+                to_download.push(item);
+            }
+        }
+
+        if !to_download.is_empty() {
+            let client = build_modpack_download_client()?;
+            let dl_stage_dir = storage
+                .data_dir()
+                .join("vault")
+                .join("blobs")
+                .join(format!("modpack-preset-dl-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dl_stage_dir)?;
+            let total_dl = to_download.len();
+            let completed = Arc::new(AtomicUsize::new(0));
+            let dl_results: Vec<_> = stream::iter(to_download.into_iter().enumerate())
+                .map(|(idx, item)| {
+                    let client = client.clone();
+                    let stage = dl_stage_dir.clone();
+                    let cancel = cancel_flag.clone();
+                    let completed = completed.clone();
+                    let prog = on_progress.clone();
+                    async move {
+                        let tmp_dest = stage.join(format!("{idx}-{}.bin", Uuid::new_v4()));
+                        let spec = DownloadVerifySpec {
+                            sha512: item.sha512.clone(),
+                            sha1: item.sha1.clone(),
+                            md5: item.md5.clone(),
+                            expected_size: item.expected_size,
+                            require_zip_magic: true,
+                        };
+                        let res = download_remote_file_verified(
+                            &client,
+                            &item.urls,
+                            &tmp_dest,
+                            &spec,
+                            &cancel,
+                        )
+                        .await
+                        .map(|_| tmp_dest);
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        let pct = 58 + ((done.saturating_mul(34)) / total_dl.max(1));
+                        prog(ProgressEvent {
+                            task: "install-modpack".to_string(),
+                            current: pct.min(92),
+                            total: 100,
+                            label: format!("正在下载远程模组 [{done}/{total_dl}] {}", item.display_name),
+                        });
+                        (item, res)
+                    }
+                })
+                .buffer_unordered(6)
+                .collect()
+                .await;
+
+            let db_c = db.clone();
+            let storage_c = storage.clone();
+            let cas_lock_c = cas_lock.clone();
+            let commit_res = tauri::async_runtime::spawn_blocking(move || -> AppResult<(usize, Vec<(String, String, bool)>, Vec<ManualModItem>, Vec<String>)> {
+                let _guard = cas_lock_c
+                    .read()
+                    .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+                let mut dl_ok = 0usize;
+                let mut p_mods = Vec::new();
+                let mut manuals = Vec::new();
+                let mut failed = Vec::new();
+                for (item, res) in dl_results {
+                    match res {
+                        Ok(tmp_file) => {
+                            let safe_name = match fs_safety::sanitize_single_filename(&item.file_name) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    let _ = fs::remove_file(&tmp_file);
+                                    failed.push(format!("{} ({e})", item.file_name));
+                                    continue;
+                                }
+                            };
+                            let (sha256, size, _) = match storage_c.store_blob_from_file(&tmp_file) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    let _ = fs::remove_file(&tmp_file);
+                                    failed.push(format!("{} ({e})", item.file_name));
+                                    continue;
+                                }
+                            };
+                            let _ = fs::remove_file(&tmp_file);
+                            if !db_c.mod_exists(&sha256).unwrap_or(false) {
+                                if let Ok(blob_path) = storage_c.blob_path(&sha256) {
+                                    let mut parsed_mod =
+                                        parse_mod_from_file(&blob_path, sha256.clone(), size);
+                                    parsed_mod.info.default_file_name = safe_name.clone();
+                                    if let Some(icon) = &parsed_mod.icon_bytes {
+                                        let _ = storage_c.store_icon(&sha256, icon);
+                                    }
+                                    let _ = db_c.upsert_mod(&parsed_mod.info);
+                                }
+                            }
+                            p_mods.push((sha256, safe_name, item.enabled));
+                            dl_ok += 1;
+                        }
+                        Err(e) => {
+                            if let Some(page_url) = item.download_page_url {
+                                manuals.push(ManualModItem {
+                                    name: item.display_name,
+                                    file_name: item.file_name,
+                                    project_id: item.cf_project_id,
+                                    file_id: item.cf_file_id,
+                                    download_page_url: page_url,
+                                    reason: e.to_string(),
+                                });
+                            } else {
+                                failed.push(format!("{} ({e})", item.display_name));
+                            }
+                        }
+                    }
+                }
+                Ok((dl_ok, p_mods, manuals, failed))
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("提交下载模组异常: {e}")))??;
+            let _ = fs::remove_dir_all(&dl_stage_dir);
+            downloaded_mods += commit_res.0;
+            bundled_outcome.preset_mods.extend(commit_res.1);
+            manual_required_mods.extend(commit_res.2);
+            failed_files.extend(commit_res.3);
+        }
+    }
+
+    let desired_name = req
+        .preset_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let v = req.version_name.trim();
+            if v.is_empty() { None } else { Some(v) }
+        })
+        .unwrap_or(&parsed.name);
+    let preset_name = disambiguate_preset_name(&db, desired_name);
+    let mc_ver = if !req.mc_version.trim().is_empty() {
+        req.mc_version.trim().to_string()
+    } else {
+        parsed.mc_version.unwrap_or_default()
+    };
+    let loader = req
+        .loader_kind
+        .as_deref()
+        .and_then(normalize_loader_kind)
+        .or(parsed.loader)
+        .unwrap_or_else(|| "mixed".to_string());
+
+    let preset = db.create_preset(&CreatePresetInput {
+        name: preset_name,
+        description: parsed.description,
+        mc_version: mc_ver,
+        loader,
+        accent_color: parsed.accent_color.unwrap_or_else(|| "#10B981".to_string()),
+    })?;
+    for (hash, fname, enabled) in &bundled_outcome.preset_mods {
+        let _ = db.add_mod_to_preset(&preset.id, hash, fname, *enabled);
+    }
+    let summary = db.get_preset_summary(&preset.id)?;
+
+    on_progress(ProgressEvent {
+        task: "install-modpack".to_string(),
+        current: 100,
+        total: 100,
+        label: format!("预设「{}」导入完成", summary.name),
+    });
+
+    Ok(InstallModpackResult {
+        mode: "preset_only".to_string(),
+        format: parsed.format,
+        version_id: None,
+        root_path: None,
+        version_dir: None,
+        mods_dir: None,
+        preset: Some(summary),
+        bundled_mods_installed: bundled_outcome.bundled_mods_installed,
+        reused_from_library: bundled_outcome.reused_from_library,
+        downloaded_mods,
+        overrides_extracted: 0,
+        manual_required_mods,
+        failed_files,
+        notes,
+        java_compat: None,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Extract bundled mod JARs (into CAS + optional `mods_dir`) and non-mod overrides (into optional `ver_dir`).
+#[allow(clippy::too_many_arguments)]
+fn extract_bundled_and_overrides<F>(
+    db: &Database,
+    storage: &CasStorage,
+    pack_path: &Path,
+    parsed: &ParsedModpack,
+    ver_dir: Option<&Path>,
+    mods_dir: Option<&Path>,
+    version_name: Option<&str>,
+    cancel_flag: &AtomicBool,
+    on_step: F,
+) -> AppResult<BundledExtractOutcome>
+where
+    F: Fn(usize, usize, String),
+{
+    let file = File::open(pack_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let entries = index_zip_entries(&mut archive)?;
+
+    let mut index_by_raw: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for e in &entries {
+        index_by_raw.insert(e.raw_name.clone(), e.index);
+    }
+
+    let mut outcome = BundledExtractOutcome {
+        bundled_mods_installed: 0,
+        reused_from_library: 0,
+        overrides_extracted: 0,
+        installed_rel_paths: HashSet::new(),
+        installed_sha256: HashSet::new(),
+        installed_sha512: HashSet::new(),
+        installed_sha1: HashSet::new(),
+        installed_murmur2: HashSet::new(),
+        preset_mods: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    let mut total_uncompressed = 0u64;
+
+    // 1. Handle CraftShelf `.mcpreset.zip` bundled mods (with SHA-256 verification & CAS reuse)
+    if parsed.format == ModpackFormat::Craftshelf {
+        let total = parsed.bundled_mods.len().max(1);
+        for (idx, item) in parsed.bundled_mods.iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(AppError::Other("用户已取消整合包安装".into()));
+            }
+            let safe_name = fs_safety::sanitize_single_filename(&item.file_name)?;
+            let expected_hash = item.expected_sha256.as_deref();
+
+            let final_hash = if let Some(exp) = expected_hash {
+                if db.mod_exists(exp)? && storage.blob_path(exp)?.is_file() {
+                    outcome.reused_from_library += 1;
+                    exp.to_string()
+                } else if let Some(&zip_idx) = index_by_raw.get(&item.zip_entry_name) {
+                    let remaining = MAX_PACK_TOTAL_BYTES.saturating_sub(total_uncompressed);
+                    let limit = MAX_PACK_SINGLE_FILE_BYTES.min(remaining);
+                    let mut entry = archive.by_index(zip_idx)?;
+                    let (actual_hash, actual_size, newly_stored) =
+                        storage.store_blob_from_reader(&mut entry, limit, Some(exp))?;
+                    total_uncompressed = total_uncompressed.saturating_add(actual_size);
+                    ingest_mod_metadata_if_new(db, storage, &actual_hash, actual_size, &safe_name)?;
+                    if newly_stored {
+                        outcome.bundled_mods_installed += 1;
+                    } else {
+                        outcome.reused_from_library += 1;
+                    }
+                    actual_hash
+                } else {
+                    return Err(AppError::NotFound(format!(
+                        "分享包缺少模组文件且本地库中不存在: {safe_name}"
+                    )));
+                }
+            } else {
+                continue;
+            };
+
+            let disk_name = if !item.enabled && !is_disabled_jar_name(&safe_name) {
+                format!("{safe_name}.disabled")
+            } else {
+                safe_name.clone()
+            };
+            if let Some(mdir) = mods_dir {
+                storage.materialize_blob(&final_hash, &mdir.join(&disk_name))?;
+            }
+            outcome
+                .installed_rel_paths
+                .insert(format!("mods/{}", safe_name.to_ascii_lowercase()));
+            outcome.installed_sha256.insert(final_hash.clone());
+            outcome
+                .preset_mods
+                .push((final_hash, safe_name.clone(), item.enabled));
+
+            on_step(
+                idx + 1,
+                total,
+                format!("正在处理内置模组 {}", item.display_name.as_deref().unwrap_or(&safe_name)),
+            );
+        }
+        return Ok(outcome);
+    }
+
+    // 2. For all other formats: walk `override_layers` in order (later layers win over earlier layers)
+    let mut planned_ops: Vec<(usize, String, bool)> = Vec::new();
+    let mut seen_target_order: HashMap<String, usize> = HashMap::new();
+
+    for layer in &parsed.override_layers {
+        for e in &entries {
+            let rel_in_layer = if layer.archive_prefix.is_empty() {
+                e.normalized.as_str()
+            } else {
+                let Some(rest) = e.normalized.strip_prefix(&layer.archive_prefix) else {
+                    continue;
+                };
+                rest
+            };
+            if rel_in_layer.is_empty() {
+                continue;
+            }
+            let target_rel = if layer.target_subdir.is_empty() {
+                rel_in_layer.to_string()
+            } else {
+                format!("{}/{}", layer.target_subdir.trim_end_matches('/'), rel_in_layer)
+            };
+
+            // Never allow overrides to overwrite the freshly installed <version_name>.jar / .json
+            if let Some(vname) = version_name {
+                if target_rel.eq_ignore_ascii_case(&format!("{vname}.jar"))
+                    || target_rel.eq_ignore_ascii_case(&format!("{vname}.json"))
+                {
+                    continue;
+                }
+            }
+
+            let is_top_mod_jar = target_rel
+                .strip_prefix("mods/")
+                .or_else(|| target_rel.strip_prefix("Mods/"))
+                .is_some_and(|rest| !rest.contains('/') && is_mod_jar_name(rest));
+
+            // In preset_only mode, only extract top-level mod JARs
+            if ver_dir.is_none() && !is_top_mod_jar {
+                continue;
+            }
+
+            let key = target_rel.to_ascii_lowercase();
+            if let Some(&prev_pos) = seen_target_order.get(&key) {
+                planned_ops[prev_pos] = (e.index, target_rel, is_top_mod_jar);
+            } else {
+                seen_target_order.insert(key, planned_ops.len());
+                planned_ops.push((e.index, target_rel, is_top_mod_jar));
+            }
+        }
+    }
+
+    let total = planned_ops.len().max(1);
+    let need_secondary_hashes = !parsed.remote_files.is_empty();
+
+    for (idx, (zip_idx, target_rel, is_top_mod_jar)) in planned_ops.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(AppError::Other("用户已取消整合包安装".into()));
+        }
+
+        if is_top_mod_jar {
+            let raw_fname = target_rel
+                .strip_prefix("mods/")
+                .or_else(|| target_rel.strip_prefix("Mods/"))
+                .unwrap_or(&target_rel);
+            let safe_name = match fs_safety::sanitize_single_filename(raw_fname) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let enabled = !is_disabled_jar_name(&safe_name);
+            let remaining = MAX_PACK_TOTAL_BYTES.saturating_sub(total_uncompressed);
+            let limit = MAX_PACK_SINGLE_FILE_BYTES.min(remaining);
+
+            let (actual_hash, actual_size, newly_stored) = {
+                let mut entry = archive.by_index(zip_idx)?;
+                storage.store_blob_from_reader(&mut entry, limit, None)?
+            };
+            total_uncompressed = total_uncompressed.saturating_add(actual_size);
+            let existed_in_db = db.mod_exists(&actual_hash)?;
+            ingest_mod_metadata_if_new(db, storage, &actual_hash, actual_size, &safe_name)?;
+
+            if newly_stored || !existed_in_db {
+                outcome.bundled_mods_installed += 1;
+            } else {
+                outcome.reused_from_library += 1;
+            }
+
+            if let Some(mdir) = mods_dir {
+                storage.materialize_blob(&actual_hash, &mdir.join(&safe_name))?;
+            }
+
+            outcome
+                .installed_rel_paths
+                .insert(format!("mods/{}", safe_name.to_ascii_lowercase()));
+            outcome.installed_sha256.insert(actual_hash.clone());
+            // Also index secondary hashes when remote entries exist so we never redownload a bundled JAR
+            if need_secondary_hashes {
+                if let Ok(blob_path) = storage.blob_path(&actual_hash) {
+                    if let Ok(h) = compute_file_hashes(&blob_path) {
+                        outcome.installed_sha512.insert(h.sha512);
+                        outcome.installed_sha1.insert(h.sha1);
+                        outcome.installed_murmur2.insert(h.curseforge_murmur2);
+                    }
+                }
+            }
+            outcome
+                .preset_mods
+                .push((actual_hash, safe_name.clone(), enabled));
+
+            if idx % 4 == 0 || idx + 1 == total {
+                on_step(idx + 1, total, format!("正在导入内置模组 {safe_name}"));
+            }
+        } else if let Some(vdir) = ver_dir {
+            extract_entry_to_file_capped(
+                &mut archive,
+                zip_idx,
+                vdir,
+                &target_rel,
+                MAX_PACK_SINGLE_FILE_BYTES,
+                &mut total_uncompressed,
+                MAX_PACK_TOTAL_BYTES,
+            )?;
+            outcome
+                .installed_rel_paths
+                .insert(target_rel.to_ascii_lowercase());
+            outcome.overrides_extracted += 1;
+            if idx % 20 == 0 || idx + 1 == total {
+                on_step(idx + 1, total, format!("正在解压覆盖文件 {target_rel}"));
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+async fn prepare_pending_remote_downloads<F>(
+    db: &Database,
+    remote_files: &[RemotePackFile],
+    bundled: &BundledExtractOutcome,
+    on_progress: &Arc<F>,
+) -> AppResult<(Vec<PendingRemoteDownload>, Vec<ManualModItem>, Vec<String>)>
+where
+    F: Fn(ProgressEvent),
+{
+    let mut pending = Vec::new();
+    let mut manuals = Vec::new();
+    let mut notes = Vec::new();
+    let mut skipped_by_bundled = 0usize;
+
+    // 1. Direct URL entries (Modrinth .mrpack)
+    let mut cf_pairs: Vec<(u64, u64, bool)> = Vec::new();
+    for rf in remote_files {
+        match rf {
+            RemotePackFile::DirectUrl {
+                target_rel_path,
+                downloads,
+                sha512,
+                sha1,
+                file_size,
+                display_name,
+            } => {
+                let norm_lower = target_rel_path.to_ascii_lowercase();
+                if bundled.installed_rel_paths.contains(&norm_lower)
+                    || sha512
+                        .as_deref()
+                        .is_some_and(|h| bundled.installed_sha512.contains(&h.to_ascii_lowercase()))
+                    || sha1
+                        .as_deref()
+                        .is_some_and(|h| bundled.installed_sha1.contains(&h.to_ascii_lowercase()))
+                {
+                    skipped_by_bundled += 1;
+                    continue;
+                }
+                let fname = target_rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(target_rel_path)
+                    .to_string();
+                let is_mod_jar = target_rel_path
+                    .strip_prefix("mods/")
+                    .or_else(|| target_rel_path.strip_prefix("Mods/"))
+                    .is_some_and(|rest| !rest.contains('/') && is_mod_jar_name(rest));
+                pending.push(PendingRemoteDownload {
+                    display_name: display_name.clone().unwrap_or_else(|| fname.clone()),
+                    target_rel_path: target_rel_path.clone(),
+                    is_mod_jar,
+                    file_name: fname.clone(),
+                    enabled: !is_disabled_jar_name(&fname),
+                    urls: downloads.clone(),
+                    sha512: sha512.clone(),
+                    sha1: sha1.clone(),
+                    md5: None,
+                    fingerprint: None,
+                    expected_size: if *file_size > 0 { Some(*file_size) } else { None },
+                    cf_project_id: None,
+                    cf_file_id: None,
+                    download_page_url: None,
+                });
+            }
+            RemotePackFile::CurseForge {
+                project_id,
+                file_id,
+                required,
+            } => {
+                cf_pairs.push((*project_id, *file_id, *required));
+            }
+        }
+    }
+
+    // 2. CurseForge entries
+    if !cf_pairs.is_empty() {
+        let api_key = get_curseforge_api_key(db)?;
+        if let Some(key) = api_key {
+            on_progress(ProgressEvent {
+                task: "install-modpack".to_string(),
+                current: 61,
+                total: 100,
+                label: format!("正在通过 CurseForge 接口解析 {} 个模组元数据...", cf_pairs.len()),
+            });
+            let id_list: Vec<(u64, u64)> = cf_pairs.iter().map(|(p, f, _)| (*p, *f)).collect();
+            match resolve_curseforge_files(&key, &id_list).await {
+                Ok(resolved_map) => {
+                    for (pid, fid, required) in cf_pairs {
+                        if let Some(res) = resolved_map.get(&(pid, fid)) {
+                            let mod_rel_lower = format!("mods/{}", res.file_name.to_ascii_lowercase());
+                            if bundled.installed_rel_paths.contains(&mod_rel_lower)
+                                || res
+                                    .fingerprint
+                                    .is_some_and(|fp| bundled.installed_murmur2.contains(&fp))
+                                || res
+                                    .sha1
+                                    .as_deref()
+                                    .is_some_and(|h| bundled.installed_sha1.contains(h))
+                            {
+                                skipped_by_bundled += 1;
+                                continue;
+                            }
+                            let is_jar = is_mod_jar_name(&res.file_name);
+                            let target_rel = if is_jar {
+                                format!("mods/{}", res.file_name)
+                            } else {
+                                format!("resourcepacks/{}", res.file_name)
+                            };
+                            pending.push(PendingRemoteDownload {
+                                display_name: res.display_name.clone(),
+                                target_rel_path: target_rel,
+                                is_mod_jar: is_jar,
+                                file_name: res.file_name.clone(),
+                                enabled: required && !is_disabled_jar_name(&res.file_name),
+                                urls: res.candidate_urls.clone(),
+                                sha512: None,
+                                sha1: res.sha1.clone(),
+                                md5: res.md5.clone(),
+                                fingerprint: res.fingerprint,
+                                expected_size: if res.file_size > 0 { Some(res.file_size) } else { None },
+                                cf_project_id: Some(pid),
+                                cf_file_id: Some(fid),
+                                download_page_url: Some(res.download_page_url.clone()),
+                            });
+                        } else {
+                            manuals.push(ManualModItem {
+                                name: format!("CurseForge #{pid}"),
+                                file_name: format!("cf-{pid}-{fid}.jar"),
+                                project_id: Some(pid),
+                                file_id: Some(fid),
+                                download_page_url: format!(
+                                    "https://www.curseforge.com/projects/{pid}/files/{fid}"
+                                ),
+                                reason: "CurseForge 接口未返回该文件信息（可能已下架或受限）".into(),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    notes.push(format!("CurseForge 元数据解析失败（{e}），已转为手动补齐清单。"));
+                    for (pid, fid, _) in cf_pairs {
+                        manuals.push(ManualModItem {
+                            name: format!("CurseForge #{pid}"),
+                            file_name: format!("cf-{pid}-{fid}.jar"),
+                            project_id: Some(pid),
+                            file_id: Some(fid),
+                            download_page_url: format!(
+                                "https://www.curseforge.com/projects/{pid}/files/{fid}"
+                            ),
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
+        } else {
+            notes.push(format!(
+                "未配置 CurseForge API Key，已跳过 {} 个远程 CurseForge 条目并生成手动补齐清单。",
+                cf_pairs.len()
+            ));
+            for (pid, fid, _) in cf_pairs {
+                manuals.push(ManualModItem {
+                    name: format!("CurseForge #{pid}"),
+                    file_name: format!("cf-{pid}-{fid}.jar"),
+                    project_id: Some(pid),
+                    file_id: Some(fid),
+                    download_page_url: format!(
+                        "https://www.curseforge.com/projects/{pid}/files/{fid}"
+                    ),
+                    reason: "尚未配置 CurseForge API Key".into(),
+                });
+            }
+        }
+    }
+
+    if skipped_by_bundled > 0 {
+        notes.push(format!(
+            "已优先采用 {skipped_by_bundled} 个整合包内置 JAR，自动跳过重复联网下载。"
+        ));
+    }
+
+    Ok((pending, manuals, notes))
+}
+
+#[derive(Default)]
+struct CasSecondaryIndex {
+    by_sha512: HashMap<String, String>,
+    by_sha1: HashMap<String, String>,
+    by_murmur2: HashMap<u32, String>,
+}
+
+fn build_cas_secondary_hash_index(db: &Database, storage: &CasStorage) -> CasSecondaryIndex {
+    let Ok(all_mods) = db.get_all_mods() else {
+        return CasSecondaryIndex::default();
+    };
+    let computed: Vec<(String, crate::core::modpack::hash::FileHashes)> = all_mods
+        .par_iter()
+        .filter_map(|m| {
+            let blob = storage.blob_path(&m.hash).ok()?;
+            if !blob.is_file() {
+                return None;
+            }
+            let hashes = compute_file_hashes(&blob).ok()?;
+            Some((m.hash.clone(), hashes))
+        })
+        .collect();
+
+    let mut idx = CasSecondaryIndex::default();
+    for (sha256, h) in computed {
+        idx.by_sha512.insert(h.sha512, sha256.clone());
+        idx.by_sha1.insert(h.sha1, sha256.clone());
+        idx.by_murmur2.insert(h.curseforge_murmur2, sha256);
+    }
+    idx
+}
+
+fn ingest_mod_metadata_if_new(
+    db: &Database,
+    storage: &CasStorage,
+    sha256: &str,
+    size: u64,
+    safe_name: &str,
+) -> AppResult<()> {
+    if !db.mod_exists(sha256)? {
+        let blob_path = storage.blob_path(sha256)?;
+        let mut parsed = parse_mod_from_file(&blob_path, sha256.to_string(), size);
+        parsed.info.default_file_name = safe_name.to_string();
+        if let Some(icon) = &parsed.icon_bytes {
+            let _ = storage.store_icon(sha256, icon);
+        }
+        db.upsert_mod(&parsed.info)?;
+    }
+    Ok(())
+}
+
+fn disambiguate_preset_name(db: &Database, desired: &str) -> String {
+    let existing: HashSet<String> = db
+        .list_presets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+    if !existing.contains(&desired.to_ascii_lowercase()) {
+        return desired.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{desired} ({n})");
+        if !existing.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{desired}-{}", &Uuid::new_v4().to_string()[..6])
+}
+
+fn strip_jar_ext(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".jar.disabled") {
+        &name[..name.len() - ".jar.disabled".len()]
+    } else if lower.ends_with(".jar") {
+        &name[..name.len() - ".jar".len()]
+    } else {
+        name
+    }
+}
+
+/// Complete manually downloaded mods (e.g. CurseForge third-party restricted mods) by ingesting
+/// them into CAS, materializing into `<version_dir>/mods/`, and adding to the linked preset.
+pub fn complete_manual_mods(
+    db: &Database,
+    storage: &CasStorage,
+    version_dir: &Path,
+    preset_id: Option<&str>,
+    jar_paths: &[PathBuf],
+) -> AppResult<CompleteManualModsResult> {
+    let mods_dir = version_dir.join("mods");
+    fs::create_dir_all(&mods_dir)?;
+
+    let mut added_count = 0usize;
+    let mut reused_count = 0usize;
+    let mut failed_files = Vec::new();
+
+    for path in jar_paths {
+        if !path.is_file() {
+            failed_files.push(format!("{} (文件不存在)", path.display()));
+            continue;
+        }
+        let raw_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) if is_mod_jar_name(n) => n,
+            _ => {
+                failed_files.push(format!("{} (非 .jar 模组文件)", path.display()));
+                continue;
+            }
+        };
+        let safe_name = match fs_safety::sanitize_single_filename(raw_name) {
+            Ok(n) => n,
+            Err(e) => {
+                failed_files.push(format!("{raw_name} ({e})"));
+                continue;
+            }
+        };
+        let (sha256, size, newly_stored) = match storage.store_blob_from_file(path) {
+            Ok(t) => t,
+            Err(e) => {
+                failed_files.push(format!("{safe_name} ({e})"));
+                continue;
+            }
+        };
+        let existed = db.mod_exists(&sha256).unwrap_or(false);
+        if let Err(e) = ingest_mod_metadata_if_new(db, storage, &sha256, size, &safe_name) {
+            failed_files.push(format!("{safe_name} ({e})"));
+            continue;
+        }
+        if let Err(e) = storage.materialize_blob(&sha256, &mods_dir.join(&safe_name)) {
+            failed_files.push(format!("{safe_name} ({e})"));
+            continue;
+        }
+        if let Some(pid) = preset_id {
+            let enabled = !is_disabled_jar_name(&safe_name);
+            let _ = db.add_mod_to_preset(pid, &sha256, &safe_name, enabled);
+        }
+        if newly_stored || !existed {
+            added_count += 1;
+        } else {
+            reused_count += 1;
+        }
+    }
+
+    Ok(CompleteManualModsResult {
+        added_count,
+        reused_count,
+        failed_files,
+    })
+}

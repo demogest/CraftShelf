@@ -13,10 +13,14 @@ import type {
   ApplyUpdatesResult,
   AttachAddonRequest,
   BatchImportResult,
+  CompleteManualModsResult,
   CreatePresetInput,
   DependencyPlan,
   DetectedMcDir,
   DeviceCodeStartInfo,
+  ExportModpackFormat,
+  ExportModpackRequest,
+  ExportModpackResult,
   ExportResult,
   GameExitEvent,
   GameLogEvent,
@@ -29,6 +33,8 @@ import type {
   InstallJavaResult,
   InstallMarketItemRequest,
   InstallMarketItemResult,
+  InstallModpackRequest,
+  InstallModpackResult,
   InstallVersionRequest,
   InstallVersionResult,
   JavaRuntime,
@@ -40,6 +46,7 @@ import type {
   MigrateDataDirResult,
   MirrorTestResult,
   ModInfo,
+  ModpackPreview,
   ModUpdateItem,
   MsAuthConfigStatus,
   MsAuthStageEvent,
@@ -58,6 +65,7 @@ import type {
   SystemEnvSummary,
   UpdatePresetInput,
   UpdateSettingsInput,
+  VersionExportInspect,
 } from "../types";
 
 export const api = {
@@ -144,6 +152,27 @@ export const api = {
     invoke<ImportResult>("confirm_import_zip", { zipPath, customName }),
   exportPresetText: (presetId: string, format: "markdown" | "text") =>
     invoke<string>("export_preset_text", { presetId, format }),
+
+  // Universal & Multi-Launcher Modpack Import / Export
+  previewModpack: (filePath: string) =>
+    invoke<ModpackPreview>("preview_modpack", { filePath }),
+  installModpack: (req: InstallModpackRequest) =>
+    invoke<InstallModpackResult>("install_modpack", { req }),
+  cancelModpackInstall: () => invoke<boolean>("cancel_modpack_install"),
+  completeManualModpackMods: (
+    versionDir: string,
+    presetId: string | null,
+    jarPaths: string[],
+  ) =>
+    invoke<CompleteManualModsResult>("complete_manual_modpack_mods", {
+      versionDir,
+      presetId,
+      jarPaths,
+    }),
+  inspectVersionForExport: (rootPath: string, versionId: string) =>
+    invoke<VersionExportInspect>("inspect_version_for_export", { rootPath, versionId }),
+  exportModpack: (req: ExportModpackRequest) =>
+    invoke<ExportModpackResult>("export_modpack", { req }),
 
   // Environment & Game Discovery
   getSystemEnv: () => invoke<SystemEnvSummary>("get_system_env"),
@@ -240,8 +269,12 @@ export const api = {
   pickImportZip: async (): Promise<string | null> => {
     const res = await open({
       multiple: false,
-      title: "选择 CraftShelf 预设分享包 (.mcpreset.zip)",
-      filters: [{ name: "CraftShelf 预设包", extensions: ["zip"] }],
+      title: "选择整合包或预设分享包 (.mrpack / .zip)",
+      filters: [
+        { name: "整合包与分享包", extensions: ["mrpack", "zip"] },
+        { name: "Modrinth 整合包 (.mrpack)", extensions: ["mrpack"] },
+        { name: "ZIP 整合包 / 预设包 (.zip)", extensions: ["zip"] },
+      ],
     });
     return typeof res === "string" ? res : null;
   },
@@ -251,6 +284,54 @@ export const api = {
       title: "导出完整预设分享包",
       defaultPath: `${safeName}.mcpreset.zip`,
       filters: [{ name: "CraftShelf 预设分享包", extensions: ["zip"] }],
+    });
+    return res ?? null;
+  },
+  pickExportModpackPath: async (
+    defaultName: string,
+    format: ExportModpackFormat,
+  ): Promise<string | null> => {
+    const safeName = defaultName.replace(/[<>:"/\\|?*]+/g, "_").trim() || "modpack";
+    const spec: Record<
+      ExportModpackFormat,
+      { title: string; defaultPath: string; filterName: string; extensions: string[] }
+    > = {
+      craftshelf: {
+        title: "导出 CraftShelf 预设分享包",
+        defaultPath: `${safeName}.mcpreset.zip`,
+        filterName: "CraftShelf 预设包 (.mcpreset.zip)",
+        extensions: ["zip"],
+      },
+      mrpack: {
+        title: "导出 Modrinth 整合包 (.mrpack)",
+        defaultPath: `${safeName}.mrpack`,
+        filterName: "Modrinth 整合包 (.mrpack)",
+        extensions: ["mrpack"],
+      },
+      mcbbs: {
+        title: "导出 MCBBS 整合包 (HMCL / PCL2)",
+        defaultPath: `${safeName}-mcbbs.zip`,
+        filterName: "MCBBS 整合包 (.zip)",
+        extensions: ["zip"],
+      },
+      multimc: {
+        title: "导出 MultiMC / PrismLauncher 实例包",
+        defaultPath: `${safeName}-multimc.zip`,
+        filterName: "MultiMC / Prism 实例包 (.zip)",
+        extensions: ["zip"],
+      },
+      curseforge: {
+        title: "导出 CurseForge 整合包",
+        defaultPath: `${safeName}-curseforge.zip`,
+        filterName: "CurseForge 整合包 (.zip)",
+        extensions: ["zip"],
+      },
+    };
+    const chosen = spec[format];
+    const res = await save({
+      title: chosen.title,
+      defaultPath: chosen.defaultPath,
+      filters: [{ name: chosen.filterName, extensions: chosen.extensions }],
     });
     return res ?? null;
   },

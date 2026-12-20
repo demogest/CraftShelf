@@ -5,6 +5,7 @@ import {
   Compass,
   Cpu,
   FolderOpen,
+  FolderUp,
   Gamepad2,
   Globe,
   Layers,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useMemo } from "react";
+import { api } from "../../api/tauri";
 import { isUsableJavaRuntime } from "../../config/java";
 import { useAppStore } from "../../store/useAppStore";
 
@@ -23,6 +25,8 @@ export function WizardStepSummary({ onFinishAndNavigate }: WizardStepSummaryProp
   const config = useAppStore((s) => s.config);
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
   const presets = useAppStore((s) => s.presets);
+  const completeOnboarding = useAppStore((s) => s.completeOnboarding);
+  const openModpackPreview = useAppStore((s) => s.openModpackPreview);
 
   const usableJavas = useMemo(() => javaRuntimes.filter(isUsableJavaRuntime), [javaRuntimes]);
   const highestJava = useMemo(
@@ -137,31 +141,47 @@ export function WizardStepSummary({ onFinishAndNavigate }: WizardStepSummaryProp
           <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
           接下来想去哪里？
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           {[
             {
-              view: "discover" as const,
+              key: "import-modpack",
+              title: "导入整合包即刻游玩",
+              desc: "支持 .mrpack / CF / HMCL / PCL2 / Prism",
+              icon: <FolderUp className="w-4 h-4 text-amber-500" />,
+              onClick: async () => {
+                await completeOnboarding(true);
+                const picked = await api.pickImportZip();
+                if (picked) {
+                  await openModpackPreview(picked);
+                }
+              },
+            },
+            {
+              key: "versions",
+              title: "游戏版本与整合包",
+              desc: "安装加载器、导出整合包并启动",
+              icon: <Gamepad2 className="w-4 h-4 text-sky-500" />,
+              onClick: () => onFinishAndNavigate("versions"),
+            },
+            {
+              key: "discover",
               title: "在线模组市场",
               desc: "搜索并下载模组、光影",
               icon: <Compass className="w-4 h-4 text-emerald-500" />,
+              onClick: () => onFinishAndNavigate("discover"),
             },
             {
-              view: "versions" as const,
-              title: "游戏版本管理",
-              desc: "安装加载器或启动游戏",
-              icon: <Gamepad2 className="w-4 h-4 text-sky-500" />,
-            },
-            {
-              view: "preset" as const,
+              key: "preset",
               title: "模组预设工作台",
               desc: "管理预设并一键同步",
               icon: <Layers className="w-4 h-4 text-violet-500" />,
+              onClick: () => onFinishAndNavigate("preset"),
             },
           ].map((dest) => (
             <button
-              key={dest.view}
+              key={dest.key}
               type="button"
-              onClick={() => void onFinishAndNavigate(dest.view)}
+              onClick={() => void dest.onClick()}
               className="group p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--accent-border)] hover:shadow-[var(--shadow-sm)] text-left transition-all space-y-1"
             >
               <div className="flex items-center justify-between gap-1">

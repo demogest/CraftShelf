@@ -255,6 +255,157 @@ export interface ExportResult {
   elapsedMs: number;
 }
 
+export type ModpackFormat =
+  | "craftshelf"
+  | "mrpack"
+  | "curseforge"
+  | "mcbbs"
+  | "multimc"
+  | "hmcl"
+  | "generic_zip";
+
+export type ExportModpackFormat =
+  | "craftshelf"
+  | "mrpack"
+  | "mcbbs"
+  | "multimc"
+  | "curseforge";
+
+export interface ModpackPreviewItem {
+  name: string;
+  fileName: string;
+  version: string;
+  sourceKind: "bundled" | "modrinth" | "curseforge" | string;
+  enabled: boolean;
+  fileSize: number;
+  alreadyInLibrary: boolean;
+}
+
+export interface ModpackPreview {
+  filePath: string;
+  format: ModpackFormat;
+  formatLabel: string;
+  name: string;
+  packVersion: string;
+  author: string;
+  description: string;
+  mcVersion: string;
+  loader: string;
+  loaderVersion: string;
+  optifineVersion: string | null;
+  accentColor: string;
+  minMemoryMb: number | null;
+  bundledModCount: number;
+  remoteModCount: number;
+  alreadyInLibrary: number;
+  overrideFileCount: number;
+  overrideTotalBytes: number;
+  totalSize: number;
+  needsMcConfirm: boolean;
+  needsCurseforgeKey: boolean;
+  warnings: string[];
+  mods: ModpackPreviewItem[];
+}
+
+export interface InstallModpackRequest {
+  filePath: string;
+  mode: "deploy_version" | "preset_only";
+  rootPath: string | null;
+  versionName: string;
+  mcVersion: string;
+  loaderKind: string | null;
+  loaderVersion: string | null;
+  optifineVersion: string | null;
+  createPreset: boolean;
+  presetName: string | null;
+  downloadRemoteInPresetMode: boolean;
+}
+
+export interface ManualModItem {
+  name: string;
+  fileName: string;
+  projectId: number | null;
+  fileId: number | null;
+  downloadPageUrl: string;
+  reason: string;
+}
+
+export interface InstallModpackResult {
+  mode: "deploy_version" | "preset_only" | string;
+  format: ModpackFormat;
+  versionId: string | null;
+  rootPath: string | null;
+  versionDir: string | null;
+  modsDir: string | null;
+  preset: PresetSummary | null;
+  bundledModsInstalled: number;
+  reusedFromLibrary: number;
+  downloadedMods: number;
+  overridesExtracted: number;
+  manualRequiredMods: ManualModItem[];
+  failedFiles: string[];
+  notes: string[];
+  javaCompat: JavaCompatCheck | null;
+  elapsedMs: number;
+}
+
+export interface CompleteManualModsResult {
+  addedCount: number;
+  reusedCount: number;
+  failedFiles: string[];
+}
+
+export interface ExportOverrideEntry {
+  relPath: string;
+  label: string;
+  isDir: boolean;
+  fileCount: number;
+  totalBytes: number;
+  defaultSelected: boolean;
+}
+
+export interface VersionExportInspect {
+  versionId: string;
+  mcVersion: string;
+  loader: string;
+  loaderVersion: string;
+  optifineVersion: string | null;
+  modCount: number;
+  enabledModCount: number;
+  modsTotalBytes: number;
+  overrideEntries: ExportOverrideEntry[];
+}
+
+export interface ExportModpackRequest {
+  sourceKind: "preset" | "version";
+  presetId: string | null;
+  rootPath: string | null;
+  versionId: string | null;
+  format: ExportModpackFormat;
+  packageMode: "bundled" | "online_prefer";
+  outputPath: string;
+  name: string;
+  packVersion: string;
+  author: string;
+  description: string;
+  mcVersion: string;
+  loader: string;
+  loaderVersion: string | null;
+  includeDisabled: boolean;
+  includeOverrides: string[];
+}
+
+export interface ExportModpackResult {
+  outputPath: string;
+  format: ModpackFormat;
+  bundledModCount: number;
+  remoteModCount: number;
+  overrideFileCount: number;
+  totalBytes: number;
+  warnings: string[];
+  elapsedMs: number;
+}
+
 export interface DetectedMcDir {
   label: string;
   path: string;

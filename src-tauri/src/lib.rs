@@ -23,6 +23,7 @@ pub struct AppState {
     pub java_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub ms_login_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub app_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub modpack_install_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -92,6 +93,7 @@ pub fn run() {
                 java_install_cancel: Arc::new(Mutex::new(None)),
                 ms_login_cancel: Arc::new(Mutex::new(None)),
                 app_update_cancel: Arc::new(Mutex::new(None)),
+                modpack_install_cancel: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -185,6 +187,12 @@ pub fn run() {
             commands::share::preview_import_zip,
             commands::share::confirm_import_zip,
             commands::share::export_preset_text,
+            commands::share::preview_modpack,
+            commands::share::install_modpack,
+            commands::share::cancel_modpack_install,
+            commands::share::complete_manual_modpack_mods,
+            commands::share::inspect_version_for_export,
+            commands::share::export_modpack,
             commands::env::get_system_env,
             commands::env::scan_java_runtimes,
             commands::env::add_custom_java,

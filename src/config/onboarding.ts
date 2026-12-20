@@ -22,6 +22,7 @@ export interface FeatureTourStepDef {
   side?: "top" | "right" | "bottom" | "left";
   align?: "start" | "center" | "end";
   showWizardCta?: boolean;
+  showImportCta?: boolean;
   nextBtnText?: string;
 }
 
@@ -30,18 +31,28 @@ export const FEATURE_TOUR_STEPS: readonly FeatureTourStepDef[] = [
     id: "welcome",
     title: "欢迎使用 CraftShelf",
     description:
-      "花 30 秒快速认识界面核心功能区，或直接进入配置向导完成 Java、游戏目录与首个预设初始化。",
+      "花 30 秒快速认识界面核心功能区，或进入配置向导初始化 Java 与游戏目录；手头已有 .mrpack / CurseForge / HMCL / PCL2 / Prism 整合包，也可以直接导入并部署游玩。",
     showWizardCta: true,
-    nextBtnText: "开始功能导览 →",
+    showImportCta: true,
+    nextBtnText: "功能导览 →",
   },
   {
     id: "sidebar-presets",
     anchor: TOUR_ANCHORS.sidebarPresets,
     title: "多套模组预设",
     description:
-      "点击预设可预览和编辑模组清单；在预设页点击「同步」或「启动游戏」才会应用到游戏 mods 目录。随时可将 .jar 或 .mcpreset.zip 拖入窗口导入。",
+      "点击预设可预览和编辑模组清单，并支持导出为 .mrpack / MCBBS / MultiMC / CurseForge / .mcpreset.zip；随时可将 .jar、.mrpack 或 .zip 整合包拖入窗口导入。",
     side: "right",
     align: "center",
+  },
+  {
+    id: "nav-versions",
+    anchor: TOUR_ANCHORS.navVersions,
+    title: "游戏版本与多格式整合包",
+    description:
+      "支持直接导入 Modrinth (.mrpack)、CurseForge、MCBBS (HMCL/PCL2)、MultiMC/Prism 及通用 .zip 整合包，优先采用包内内置 JAR 一键部署游戏版本、加载器与配置文件并直接启动游玩；也可将已安装版本导出为多种启动器格式分享。",
+    side: "right",
+    align: "start",
   },
   {
     id: "nav-discover",
@@ -100,7 +111,7 @@ export const WIZARD_STEPS: readonly WizardStepMeta[] = [
     id: "preset",
     shortTitle: "首个预设",
     title: "创建你的第一套模组预设",
-    subtitle: "接管现有 mods 文件夹、新建空白预设，或直接导入好友分享包",
+    subtitle: "接管现有 mods 文件夹、新建空白预设，或直接导入多格式整合包与分享包",
   },
   {
     id: "summary",

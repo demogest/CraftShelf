@@ -1,8 +1,14 @@
-use crate::core::share_engine;
+use crate::core::{modpack, share_engine};
 use crate::error::{AppError, AppResult};
-use crate::models::{ExportResult, ImportPreview, ImportResult};
+use crate::models::{
+    CompleteManualModsResult, ExportModpackRequest, ExportModpackResult, ExportResult,
+    ImportPreview, ImportResult, InstallModpackRequest, InstallModpackResult, ModpackPreview,
+    VersionExportInspect,
+};
 use crate::AppState;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
@@ -73,4 +79,128 @@ pub fn export_preset_text(
     format: String,
 ) -> AppResult<String> {
     share_engine::export_preset_text(&state.db, &preset_id, &format)
+}
+
+#[tauri::command]
+pub async fn preview_modpack(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> AppResult<ModpackPreview> {
+    let db = state.db.clone();
+    let storage = state.storage.clone();
+    let fp = PathBuf::from(file_path);
+    tauri::async_runtime::spawn_blocking(move || modpack::installer::preview_modpack(&db, &storage, &fp))
+        .await
+        .map_err(|e| AppError::Other(format!("预览整合包异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn install_modpack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: InstallModpackRequest,
+) -> AppResult<InstallModpackResult> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state
+            .modpack_install_cancel
+            .lock()
+            .map_err(|_| AppError::Other("安装状态锁异常".into()))?;
+        if slot.is_some() {
+            return Err(AppError::InvalidInput(
+                "当前已有整合包正在安装，请等待完成或先取消。".into(),
+            ));
+        }
+        *slot = Some(cancel_flag.clone());
+    }
+
+    let db = state.db.clone();
+    let storage = state.storage.clone();
+    let cas_lock = state.cas_lock.clone();
+    let app_for_evt = app.clone();
+
+    let res = modpack::installer::install_modpack(
+        db,
+        storage,
+        cas_lock,
+        cancel_flag,
+        req,
+        move |evt| {
+            let _ = app_for_evt.emit("task-progress", evt);
+        },
+    )
+    .await;
+
+    if let Ok(mut slot) = state.modpack_install_cancel.lock() {
+        *slot = None;
+    }
+
+    res
+}
+
+#[tauri::command]
+pub fn cancel_modpack_install(state: State<'_, AppState>) -> AppResult<bool> {
+    let slot = state
+        .modpack_install_cancel
+        .lock()
+        .map_err(|_| AppError::Other("安装状态锁异常".into()))?;
+    if let Some(flag) = slot.as_ref() {
+        flag.store(true, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn complete_manual_modpack_mods(
+    state: State<'_, AppState>,
+    version_dir: String,
+    preset_id: Option<String>,
+    jar_paths: Vec<String>,
+) -> AppResult<CompleteManualModsResult> {
+    let db = state.db.clone();
+    let storage = state.storage.clone();
+    let cas_lock = state.cas_lock.clone();
+    let vdir = PathBuf::from(version_dir);
+    let paths: Vec<PathBuf> = jar_paths.into_iter().map(PathBuf::from).collect();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = cas_lock
+            .read()
+            .map_err(|_| AppError::Other("仓库锁异常".into()))?;
+        modpack::installer::complete_manual_mods(&db, &storage, &vdir, preset_id.as_deref(), &paths)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("补齐手动模组异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn inspect_version_for_export(
+    root_path: String,
+    version_id: String,
+) -> AppResult<VersionExportInspect> {
+    let root = PathBuf::from(root_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        modpack::exporter::inspect_version_for_export(&root, &version_id)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("扫描版本导出内容异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn export_modpack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ExportModpackRequest,
+) -> AppResult<ExportModpackResult> {
+    let db = state.db.clone();
+    let storage = state.storage.clone();
+    let cas_lock = state.cas_lock.clone();
+    let app_for_evt = app.clone();
+
+    modpack::exporter::export_modpack(db, storage, cas_lock, req, move |evt| {
+        let _ = app_for_evt.emit("task-progress", evt);
+    })
+    .await
 }

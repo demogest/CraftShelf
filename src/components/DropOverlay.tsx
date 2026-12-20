@@ -38,8 +38,10 @@ export function DropOverlay({ visible, targetPresetName }: DropOverlayProps) {
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 flex items-start gap-2.5">
             <FileArchive className="w-4 h-4 mt-0.5 shrink-0 text-violet-500" />
             <div className="min-w-0">
-              <code className="text-[11px] font-semibold text-[var(--text-primary)]">.mcpreset.zip</code>
-              <p className="text-[11px] leading-4 text-[var(--text-muted)]">完整预设分享包</p>
+              <code className="text-[11px] font-semibold text-[var(--text-primary)]">.mrpack / .zip</code>
+              <p className="text-[11px] leading-4 text-[var(--text-muted)]">
+                Modrinth / CF / HMCL / PCL2 / Prism / 通用整合包
+              </p>
             </div>
           </div>
         </div>
