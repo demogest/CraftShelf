@@ -178,19 +178,66 @@ fn bundled(path: &Path) -> bool {
         || normalized.contains("/library/application support/minecraft/runtime/")
 }
 
+fn is_metadata_only_path(path: &Path) -> bool {
+    if bundled(path) {
+        return true;
+    }
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    normalized.contains("/.sdkman/")
+        || normalized.starts_with(".sdkman/")
+        || normalized.contains("/modrinthapp/meta/java_versions/")
+        || normalized.contains("/library/java/javavirtualmachines/")
+        || normalized.contains("/appdata/local/programs/eclipse adoptium/")
+}
+
+fn has_trusted_symlink_ownership(raw_path: &Path, resolved: &Path) -> bool {
+    let Ok(sym_meta) = fs::symlink_metadata(raw_path) else {
+        return false;
+    };
+    if !sym_meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(target_meta) = fs::metadata(resolved) else {
+            return false;
+        };
+        let link_uid = sym_meta.uid();
+        let target_uid = target_meta.uid();
+        target_uid == 0 || target_uid == link_uid
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = resolved;
+        true
+    }
+}
+
 pub(crate) fn probe_java_executable(java_exe: &Path, source: &str) -> Option<JavaRuntime> {
     if !java_name(java_exe) || !java_exe.is_file() {
         return None;
     }
     let resolved = fs::canonicalize(java_exe).ok()?;
-    if !java_name(&resolved) {
+    if !java_name(&resolved) || !has_trusted_symlink_ownership(java_exe, &resolved) {
         return None;
     }
-    let metadata_only = bundled(java_exe)
-        || bundled(&resolved)
+    let metadata_only = is_metadata_only_path(java_exe)
+        || is_metadata_only_path(&resolved)
         || matches!(
             source,
-            ".minecraft 内置" | "手动添加" | "PCL2 发现" | "官方启动器内置" | MANAGED_JAVA_SOURCE
+            ".minecraft 内置"
+                | "手动添加"
+                | "PCL2 发现"
+                | "官方启动器内置"
+                | "SDKMAN"
+                | "Modrinth 内置"
+                | "用户 JVM"
+                | "用户目录"
+                | MANAGED_JAVA_SOURCE
         );
     let display = display_path(&resolved);
     let java_exe = Path::new(&display);
@@ -653,9 +700,10 @@ fn scan_java_root(root: &Path, label: &str, max_depth: usize, out: &mut Vec<(Pat
         .filter_map(|e| e.ok())
     {
         let ft = entry.file_type();
+        let is_symlink = ft.is_symlink();
         // `follow_links(false)` yields `is_file() == false` for symlinked `java` binaries
         // common in Homebrew and Linux /usr/lib/jvm layouts.
-        if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
+        if ft.is_file() || (is_symlink && entry.path().is_file()) {
             if let Some(name) = entry.file_name().to_str() {
                 let matched = if cfg!(windows) {
                     name.eq_ignore_ascii_case(JAVA_BIN)
@@ -663,6 +711,16 @@ fn scan_java_root(root: &Path, label: &str, max_depth: usize, out: &mut Vec<(Pat
                     name == JAVA_BIN
                 };
                 if matched {
+                    if is_symlink {
+                        let Ok(resolved) = fs::canonicalize(entry.path()) else {
+                            continue;
+                        };
+                        if !java_name(&resolved)
+                            || !has_trusted_symlink_ownership(entry.path(), &resolved)
+                        {
+                            continue;
+                        }
+                    }
                     out.push((entry.into_path(), label.to_string()));
                 }
             }
@@ -1089,5 +1147,60 @@ mod detection_regressions {
         assert!(bundled(Path::new(
             "/Users/player/Library/Application Support/minecraft/runtime/java-runtime-delta/bin/java"
         )));
+    }
+
+    #[test]
+    fn third_party_user_java_dirs_require_release_file_and_never_exec_unknown_binary() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sdkman_bin = tmp
+            .path()
+            .join(".sdkman")
+            .join("candidates")
+            .join("java")
+            .join("fake")
+            .join("bin");
+        fs::create_dir_all(&sdkman_bin)?;
+        let marker = tmp.path().join("executed.marker");
+        let fake_java = sdkman_bin.join(JAVA_BIN);
+        #[cfg(windows)]
+        fs::write(&fake_java, b"not a valid java binary")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &fake_java,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )?;
+            let mut perms = fs::metadata(&fake_java)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_java, perms)?;
+        }
+
+        // Without a valid `release` file, SDKMAN/Modrinth/user-writable roots must return None without executing.
+        assert!(probe_java_executable(&fake_java, "SDKMAN").is_none());
+        assert!(probe_java_executable(&fake_java, "Modrinth 内置").is_none());
+        assert!(probe_java_executable(&fake_java, "系统 PATH").is_none());
+        assert!(!marker.exists(), "unknown binary must never be executed");
+
+        // SDKMAN and Modrinth paths are metadata-only for probing, yet NOT excluded as `.minecraft` bundled runtimes.
+        assert!(is_metadata_only_path(&fake_java));
+        assert!(!bundled(&fake_java));
+        assert!(is_metadata_only_path(Path::new(
+            "/home/player/.local/share/ModrinthApp/meta/java_versions/zulu21/bin/java"
+        )));
+        assert!(!bundled(Path::new(
+            "/home/player/.local/share/ModrinthApp/meta/java_versions/zulu21/bin/java"
+        )));
+
+        // Adding a valid `release` file lets probing succeed without spawning a subprocess.
+        fs::write(
+            sdkman_bin.parent().unwrap().join("release"),
+            "JAVA_VERSION=\"21.0.5\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nOS_ARCH=\"amd64\"",
+        )?;
+        let probed = probe_java_executable(&fake_java, "SDKMAN")
+            .expect("should parse release file without executing binary");
+        assert_eq!(probed.major_version, 21);
+        assert!(!marker.exists(), "binary must not be executed when release exists");
+        Ok(())
     }
 }

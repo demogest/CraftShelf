@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 const SCHEMES: [&str; 2] = ["modrinth", "curseforge"];
 pub const MRPACK_SCHEME: &str = "mrpack";
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(target_os = "linux", test))]
 const MRPACK_MIME: &str = "application/x-modrinth-modpack+zip";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,18 +26,40 @@ pub fn is_mrpack_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mrpack"))
 }
 
-fn decode_local_file_url(arg: &str) -> Option<PathBuf> {
-    if arg.len() < 7 || !arg[..7].eq_ignore_ascii_case("file://") {
-        return None;
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
+}
+
+fn is_windows_unc_path(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let is_sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) {
+        // Allow local extended-length drive paths like `\\?\C:\...`, reject UNC (`\\server\share`, `\\?\UNC\...`, `\\.\...`).
+        if b.len() >= 6
+            && b[2] == b'?'
+            && is_sep(b[3])
+            && b[4].is_ascii_alphabetic()
+            && b[5] == b':'
+        {
+            return false;
+        }
+        return true;
     }
-    let rest = &arg[7..];
+    // Also reject decoded `file:///` forms like `/\\server\share\pack.mrpack` or `/\server\share`.
+    b.len() >= 2 && b[0] == b'/' && b[1] == b'\\'
+}
+
+fn decode_local_file_url(arg: &str) -> Option<PathBuf> {
+    let rest = strip_ascii_prefix_ignore_case(arg, "file://")?;
     // Accept only empty host (`file:///...`) or `localhost` (`file://localhost/...`).
     let encoded_path = if rest.starts_with('/') {
         rest
-    } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
-        &rest[9..]
     } else {
-        return None;
+        let after_host = strip_ascii_prefix_ignore_case(rest, "localhost")?;
+        after_host.starts_with('/').then_some(after_host)?
     };
     let decoded = percent_encoding::percent_decode_str(encoded_path)
         .decode_utf8()
@@ -45,11 +67,14 @@ fn decode_local_file_url(arg: &str) -> Option<PathBuf> {
     if decoded.contains('\0') {
         return None;
     }
+    if cfg!(windows) && is_windows_unc_path(&decoded) {
+        return None;
+    }
     #[cfg(windows)]
     let path_str = {
         let b = decoded.as_bytes();
         if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-            &decoded[1..]
+            decoded.get(1..).unwrap_or(&decoded)
         } else {
             &decoded
         }
@@ -62,6 +87,9 @@ fn decode_local_file_url(arg: &str) -> Option<PathBuf> {
 fn resolve_mrpack_arg(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
+        return None;
+    }
+    if cfg!(windows) && is_windows_unc_path(trimmed) {
         return None;
     }
     let candidate = if let Some(file_path) = decode_local_file_url(trimmed) {
@@ -243,6 +271,40 @@ fn mrpack_handler(db: &Database, action: Action) -> AppResult<ProtocolHandlerSta
     apply_target(db, MRPACK_SCHEME, action)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_target_status(target: &str, action: Action) -> AppResult<ProtocolHandlerStatus> {
+    if target == MRPACK_SCHEME {
+        return match action {
+            Action::Inspect => Ok(ProtocolHandlerStatus {
+                scheme: target.into(),
+                state: "unsupported_os".into(),
+                current_command: None,
+                owner_label: None,
+                has_backup: false,
+                backup_owner_label: None,
+            }),
+            Action::Register | Action::Unregister => Err(AppError::InvalidInput(
+                "当前版本尚未声明 macOS .mrpack fileAssociations 或接入 RunEvent::Opened，暂不支持启用系统关联"
+                    .into(),
+            )),
+        };
+    }
+    match action {
+        Action::Inspect => Ok(ProtocolHandlerStatus {
+            scheme: target.into(),
+            state: "bundle_managed".into(),
+            current_command: Some("macOS Info.plist (Launch Services)".into()),
+            owner_label: Some("macOS 应用包".into()),
+            has_backup: false,
+            backup_owner_label: None,
+        }),
+        Action::Register | Action::Unregister => Err(AppError::InvalidInput(
+            "macOS 通过应用包 Info.plist 托管协议关联，请在系统设置或访达「显示简介 → 打开方式」中修改"
+                .into(),
+        )),
+    }
+}
+
 fn apply_target(db: &Database, target: &str, action: Action) -> AppResult<ProtocolHandlerStatus> {
     #[cfg(windows)]
     {
@@ -258,21 +320,8 @@ fn apply_target(db: &Database, target: &str, action: Action) -> AppResult<Protoc
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (db, target);
-        match action {
-            Action::Inspect => Ok(ProtocolHandlerStatus {
-                scheme: target.into(),
-                state: "bundle_managed".into(),
-                current_command: Some("macOS Info.plist (Launch Services)".into()),
-                owner_label: Some("macOS 应用包".into()),
-                has_backup: false,
-                backup_owner_label: None,
-            }),
-            Action::Register | Action::Unregister => Err(AppError::InvalidInput(
-                "macOS 通过应用包 Info.plist 托管协议与 .mrpack 关联，请在系统设置或访达「显示简介 → 打开方式」中修改"
-                    .into(),
-            )),
-        }
+        let _ = db;
+        macos_target_status(target, action)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -433,6 +482,50 @@ mod registry {
         }
     }
 
+    fn is_craftshelf_command(cmd: &str, exe: &str) -> bool {
+        matches!(classify(cmd, exe).0, "registered_current" | "registered_stale")
+    }
+
+    fn should_restore_progid(
+        progid: &str,
+        backup_cmd: Option<&str>,
+        live_progid_cmd: Option<&str>,
+        exe: &str,
+    ) -> bool {
+        let trimmed = progid.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(MRPACK_PROGID)
+            || trimmed.contains('\\')
+            || trimmed.contains('/')
+        {
+            return false;
+        }
+        if backup_cmd.is_some_and(|cmd| is_craftshelf_command(cmd, exe)) {
+            return false;
+        }
+        if live_progid_cmd.is_some_and(|cmd| is_craftshelf_command(cmd, exe)) {
+            return false;
+        }
+        true
+    }
+
+    fn is_safe_restore_progid(
+        root: &RegKey,
+        progid: &str,
+        backup_cmd: Option<&str>,
+        exe: &str,
+    ) -> bool {
+        let trimmed = progid.trim();
+        if !should_restore_progid(trimmed, backup_cmd, None, exe) {
+            return false;
+        }
+        let pid_path = format!(r"Software\Classes\{trimmed}");
+        let Ok(vals) = HandlerValues::read(root, &pid_path) else {
+            return false;
+        };
+        should_restore_progid(trimmed, backup_cmd, vals.command.as_deref(), exe)
+    }
+
     fn inspect_mrpack(root: &RegKey, exe: &str) -> AppResult<(MrpackBackup, &'static str, Option<String>)> {
         let Some(ext_key) = optional(root.open_subkey(MRPACK_EXT_KEY))? else {
             return Ok((MrpackBackup::default(), "unregistered", None));
@@ -501,38 +594,28 @@ mod registry {
                 .write(&root, MRPACK_PROGID_KEY, false)?;
 
                 let (ext_key, _) = root.create_subkey(MRPACK_EXT_KEY)?;
+                // Only update (Default); preserve Content Type, OpenWithProgids, and other shared metadata.
                 ext_key.set_value("", &MRPACK_PROGID)?;
-                ext_key.set_value("Content Type", &MRPACK_MIME)?;
             }
             Action::Unregister => {
                 if matches!(state, "registered_current" | "registered_stale") {
                     let backup = MrpackBackup::load(db)?;
-                    if let Some(prev_pid) = backup
+                    let restore_pid = backup
                         .progid
                         .as_deref()
-                        .filter(|pid| !pid.eq_ignore_ascii_case(MRPACK_PROGID))
-                    {
+                        .map(str::trim)
+                        .filter(|pid| {
+                            is_safe_restore_progid(&root, pid, backup.command.as_deref(), &exe)
+                        });
+                    if let Some(prev_pid) = restore_pid {
                         let (ext_key, _) = root.create_subkey(MRPACK_EXT_KEY)?;
                         ext_key.set_value("", &prev_pid)?;
-                        if let Some(ct) = backup.content_type.as_deref() {
-                            ext_key.set_value("Content Type", &ct)?;
-                        } else {
-                            optional(ext_key.delete_value("Content Type"))?;
-                        }
-                    } else if backup.content_type.is_some() || backup.command.is_some() {
-                        if let Some(ext_key) = optional(root.open_subkey_with_flags(
-                            MRPACK_EXT_KEY,
-                            winreg::enums::KEY_READ | winreg::enums::KEY_WRITE,
-                        ))? {
-                            optional(ext_key.delete_value(""))?;
-                            if let Some(ct) = backup.content_type.as_deref() {
-                                ext_key.set_value("Content Type", &ct)?;
-                            } else {
-                                optional(ext_key.delete_value("Content Type"))?;
-                            }
-                        }
-                    } else {
-                        optional(root.delete_subkey_all(MRPACK_EXT_KEY))?;
+                    } else if let Some(ext_key) = optional(root.open_subkey_with_flags(
+                        MRPACK_EXT_KEY,
+                        winreg::enums::KEY_READ | winreg::enums::KEY_WRITE,
+                    ))? {
+                        // Never delete_subkey_all the shared `.mrpack` key; only remove our (Default) value.
+                        optional(ext_key.delete_value(""))?;
                     }
                     optional(root.delete_subkey_all(MRPACK_PROGID_KEY))?;
                 }
@@ -655,6 +738,49 @@ mod registry {
         let cleared = MrpackBackup::load(&db).unwrap();
         assert!(!cleared.has_any());
         assert_eq!(cleared, MrpackBackup::default());
+    }
+
+    #[test]
+    fn mrpack_restore_progid_rejects_self_referencing_and_invalid_entries() {
+        let exe = r"C:\Apps\CraftShelf.exe";
+        assert!(should_restore_progid(
+            "Modrinth.Mrpack",
+            Some(r#""C:\Modrinth App\Modrinth.exe" "%1""#),
+            Some(r#""C:\Modrinth App\Modrinth.exe" "%1""#),
+            exe
+        ));
+        assert!(!should_restore_progid(
+            "CraftShelf.Mrpack",
+            Some(r#""C:\Modrinth App\Modrinth.exe" "%1""#),
+            None,
+            exe
+        ));
+        assert!(!should_restore_progid(
+            "craftshelf.mrpack",
+            None,
+            None,
+            exe
+        ));
+        assert!(!should_restore_progid(
+            "Alias.Mrpack",
+            Some(r#""C:\Apps\CraftShelf.exe" "%1""#),
+            None,
+            exe
+        ));
+        assert!(!should_restore_progid(
+            "Alias.Mrpack",
+            Some(r#""D:\Old\CraftShelf.exe" "%1""#),
+            None,
+            exe
+        ));
+        assert!(!should_restore_progid(
+            "Alias.Mrpack",
+            None,
+            Some(r#""C:\Apps\CraftShelf.exe" "%1""#),
+            exe
+        ));
+        assert!(!should_restore_progid(r"Bad\ProgId", None, None, exe));
+        assert!(!should_restore_progid("", None, None, exe));
     }
 }
 
@@ -794,6 +920,53 @@ MimeType={mime_line}\n",
         ("owned_by_other", Some(owner))
     }
 
+    pub(super) fn parse_xdg_query_default_output(
+        status_success: bool,
+        code: Option<i32>,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> AppResult<String> {
+        if !status_success {
+            let err_text = String::from_utf8_lossy(stderr);
+            return Err(AppError::Other(format!(
+                "xdg-mime 查询默认应用失败 (exit {code:?}): {}",
+                err_text.trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(stdout).trim().to_string())
+    }
+
+    pub(super) fn is_valid_executable_file(path: &Path) -> bool {
+        if !path.is_absolute() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    pub(super) fn resolve_linux_executable(appimage_env: Option<&str>, current_exe: &Path) -> String {
+        if let Some(candidate) = appimage_env.map(str::trim).filter(|s| !s.is_empty()) {
+            let path = Path::new(candidate);
+            if is_valid_executable_file(path) {
+                return display_path(path);
+            }
+        }
+        display_path(current_exe)
+    }
+
     #[cfg(target_os = "linux")]
     fn xdg_data_home() -> AppResult<PathBuf> {
         if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
@@ -811,10 +984,12 @@ MimeType={mime_line}\n",
             .args(["query", "default", mime])
             .output()
             .map_err(|e| AppError::Other(format!("无法调用 xdg-mime 查询默认应用: {e}")))?;
-        if !output.status.success() {
-            return Ok(String::new());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        parse_xdg_query_default_output(
+            output.status.success(),
+            output.status.code(),
+            &output.stdout,
+            &output.stderr,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -853,7 +1028,8 @@ MimeType={mime_line}\n",
             .join("packages")
             .join("craftshelf-mrpack.xml");
         let current_exe = std::env::current_exe()?;
-        let exe = display_path(&current_exe);
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        let exe = resolve_linux_executable(appimage_env.as_deref(), &current_exe);
         let backup_key = format!("linux_mime_backup_{target}");
 
         let existing_content = fs::read_to_string(&desktop_path).unwrap_or_default();
@@ -1038,6 +1214,121 @@ mod tests {
             format!("/{zip_raw}")
         };
         assert!(extract_modpack_file_from_args([format!("file://{zip_url_path}")]).is_none());
+    }
+
+    #[test]
+    fn utf8_multibyte_paths_never_panic_and_unc_paths_are_rejected() {
+        // Direct non-URL paths where byte index 7 or 10 falls mid-character must never panic.
+        for raw in [
+            "/tmp/中.mrpack",
+            "中.mrpack",
+            "中文整合包.mrpack",
+            "file://中文路径.mrpack",
+            "file://localhost中文路径.mrpack",
+        ] {
+            let _ = decode_local_file_url(raw);
+            let _ = resolve_mrpack_arg(raw, None);
+        }
+
+        // Case-insensitive ASCII prefix helper safely rejects mid-char boundaries.
+        assert_eq!(strip_ascii_prefix_ignore_case("FILE:///tmp/a", "file://"), Some("/tmp/a"));
+        assert_eq!(strip_ascii_prefix_ignore_case("/tmp/中.mrpack", "file://"), None);
+        assert_eq!(
+            strip_ascii_prefix_ignore_case("LocalHost/tmp/中.mrpack", "localhost"),
+            Some("/tmp/中.mrpack")
+        );
+        assert_eq!(strip_ascii_prefix_ignore_case("中文路径.mrpack", "localhost"), None);
+
+        // Actual Chinese-named .mrpack resolves both via raw path and percent-encoded file:// URL.
+        let tmp = tempfile::tempdir().unwrap();
+        let cjk_pack = tmp.path().join("中文整合包.mrpack");
+        std::fs::write(&cjk_pack, b"dummy").unwrap();
+        assert!(extract_modpack_file_from_args([cjk_pack.to_string_lossy().into_owned()]).is_some());
+        let raw_cjk = display_path(&cjk_pack).replace('\\', "/");
+        let url_path = if raw_cjk.starts_with('/') {
+            raw_cjk
+        } else {
+            format!("/{raw_cjk}")
+        };
+        assert!(extract_modpack_file_from_args([format!("FILE://{url_path}")]).is_some());
+        assert!(extract_modpack_file_from_args([format!("file://LOCALHOST{url_path}")]).is_some());
+
+        // Windows UNC / device remote paths are rejected while extended-length local drive paths remain distinct.
+        assert!(is_windows_unc_path(r"\\server\share\pack.mrpack"));
+        assert!(is_windows_unc_path("//server/share/pack.mrpack"));
+        assert!(is_windows_unc_path(r"\\?\UNC\server\share\pack.mrpack"));
+        assert!(is_windows_unc_path(r"\\.\pipe\something"));
+        assert!(is_windows_unc_path(r"/\\server\share\pack.mrpack"));
+        assert!(!is_windows_unc_path(r"\\?\C:\packs\cool.mrpack"));
+        assert!(!is_windows_unc_path(r"C:\packs\cool.mrpack"));
+        assert!(!is_windows_unc_path("/tmp/中.mrpack"));
+        #[cfg(windows)]
+        {
+            assert!(decode_local_file_url("file:////server/share/pack.mrpack").is_none());
+            assert!(decode_local_file_url("file:///%5C%5Cserver%5Cshare%5Cpack.mrpack").is_none());
+            assert!(resolve_mrpack_arg(r"\\server\share\pack.mrpack", None).is_none());
+        }
+    }
+
+    #[test]
+    fn linux_query_failure_errors_and_appimage_env_is_validated() {
+        assert!(linux_xdg::parse_xdg_query_default_output(false, Some(4), b"", b"boom").is_err());
+        assert_eq!(
+            linux_xdg::parse_xdg_query_default_output(true, Some(0), b"modrinth-app.desktop\n", b"")
+                .unwrap(),
+            "modrinth-app.desktop"
+        );
+        assert_eq!(
+            linux_xdg::parse_xdg_query_default_output(true, Some(0), b"\n", b"").unwrap(),
+            ""
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mount_exe = tmp.path().join("mount-craftshelf");
+        let appimage = tmp.path().join("CraftShelf.AppImage");
+        std::fs::write(&appimage, b"fake").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&appimage).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&appimage, perms).unwrap();
+            // Non-executable APPIMAGE must fall back to current_exe.
+            assert_eq!(
+                linux_xdg::resolve_linux_executable(appimage.to_str(), &mount_exe),
+                display_path(&mount_exe)
+            );
+            let mut exec_perms = std::fs::metadata(&appimage).unwrap().permissions();
+            exec_perms.set_mode(0o755);
+            std::fs::set_permissions(&appimage, exec_perms).unwrap();
+        }
+        assert_eq!(
+            linux_xdg::resolve_linux_executable(appimage.to_str(), &mount_exe),
+            display_path(&appimage)
+        );
+        // Directory, missing, or relative APPIMAGE values must be ignored.
+        assert_eq!(
+            linux_xdg::resolve_linux_executable(tmp.path().to_str(), &mount_exe),
+            display_path(&mount_exe)
+        );
+        assert_eq!(
+            linux_xdg::resolve_linux_executable(Some("/nonexistent/CraftShelf.AppImage"), &mount_exe),
+            display_path(&mount_exe)
+        );
+        assert_eq!(
+            linux_xdg::resolve_linux_executable(Some("relative/CraftShelf.AppImage"), &mount_exe),
+            display_path(&mount_exe)
+        );
+    }
+
+    #[test]
+    fn macos_mrpack_status_honestly_reports_unsupported_os() {
+        let mrpack = macos_target_status(MRPACK_SCHEME, Action::Inspect).unwrap();
+        assert_eq!(mrpack.state, "unsupported_os");
+        assert_eq!(mrpack.current_command, None);
+        assert_eq!(mrpack.owner_label, None);
+        assert!(macos_target_status(MRPACK_SCHEME, Action::Register).is_err());
+        assert!(macos_target_status(MRPACK_SCHEME, Action::Unregister).is_err());
     }
 
     #[test]

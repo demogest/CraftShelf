@@ -8,20 +8,24 @@ const SECRETSERVICE_PREFIX: &str = "secretservice:";
 const LEGACY_PLAIN_PREFIX: &str = "plain:v1:";
 const LEGACY_B64_PREFIX: &str = "b64:";
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const CHUNK_MANIFEST_PREFIX: &str = "chunked:v1:";
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const KEYRING_MAX_CHUNKS: usize = 1024;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_KEYCHAIN_SERVICE: &str = "dev.craftshelf.credentials";
 // Darwin's `/usr/bin/security -i` reads lines via fgets() with BUFSIZ (4096 bytes).
 // Chunk Base64 payloads safely below that limit so large OAuth/JWT tokens never truncate.
 #[cfg(any(target_os = "macos", test))]
 const MACOS_CHUNK_SIZE: usize = 2000;
-#[cfg(any(target_os = "macos", test))]
-const MACOS_CHUNK_MANIFEST_PREFIX: &str = "chunked:v1:";
-#[cfg(any(target_os = "macos", test))]
-const MACOS_MAX_CHUNKS: usize = 1024;
 #[cfg(any(target_os = "linux", test))]
 const LINUX_SECRET_APPLICATION: &str = "craftshelf";
 #[cfg(any(target_os = "linux", test))]
 const LINUX_SECRET_ATTR_KEY: &str = "credential_id";
+// libsecret's `secret-tool store` silently truncates stdin past 8192 bytes.
+// Chunk Base64 payloads safely below that limit and verify via readback after every write.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_CHUNK_SIZE: usize = 4096;
 
 #[cfg(target_os = "windows")]
 const ENTROPY: &[u8] = b"CraftShelf.MSAuth.v1";
@@ -91,48 +95,160 @@ fn decode_keyring_payload(raw_stdout: &str) -> Result<String, DecryptError> {
         .map_err(|e| DecryptError::Corrupted(format!("密钥环凭证内容编码损坏: {e}")))
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn macos_chunk_account(id: &str, index: usize) -> String {
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn keyring_chunk_id(id: &str, index: usize) -> String {
     format!("{id}.chunk.{index}")
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn parse_macos_chunk_manifest(raw: &str) -> Result<Option<usize>, DecryptError> {
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn parse_chunk_manifest(raw: &str, backend_label: &str) -> Result<Option<usize>, DecryptError> {
     let trimmed = raw.trim_end_matches(['\r', '\n']);
-    let Some(count_str) = trimmed.strip_prefix(MACOS_CHUNK_MANIFEST_PREFIX) else {
+    let Some(count_str) = trimmed.strip_prefix(CHUNK_MANIFEST_PREFIX) else {
         return Ok(None);
     };
     let count = count_str
         .parse::<usize>()
         .ok()
-        .filter(|&n| n > 0 && n <= MACOS_MAX_CHUNKS)
-        .ok_or_else(|| DecryptError::Corrupted("macOS Keychain 分片凭证清单损坏".into()))?;
+        .filter(|&n| n > 0 && n <= KEYRING_MAX_CHUNKS)
+        .ok_or_else(|| DecryptError::Corrupted(format!("{backend_label} 分片凭证清单损坏")))?;
     Ok(Some(count))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn plan_keyring_chunks(encoded_b64: &str, chunk_size: usize) -> AppResult<Vec<&str>> {
+    if encoded_b64.len() <= chunk_size {
+        return Ok(Vec::new());
+    }
+    if encoded_b64.len() > chunk_size.saturating_mul(KEYRING_MAX_CHUNKS) {
+        return Err(AppError::InvalidInput(
+            "凭证数据过长，无法写入系统密钥环".into(),
+        ));
+    }
+    Ok(encoded_b64
+        .as_bytes()
+        .chunks(chunk_size)
+        .map(|chunk| std::str::from_utf8(chunk).expect("base64 is valid ascii"))
+        .collect())
+}
+
 #[cfg(any(target_os = "macos", test))]
-fn build_macos_add_script(id: &str, encoded_b64: &str) -> (String, usize) {
-    if encoded_b64.len() <= MACOS_CHUNK_SIZE {
-        return (
+fn build_macos_add_script(id: &str, encoded_b64: &str) -> AppResult<(String, usize)> {
+    let chunks = plan_keyring_chunks(encoded_b64, MACOS_CHUNK_SIZE)?;
+    if chunks.is_empty() {
+        return Ok((
             format!("add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {encoded_b64}\n"),
             0,
-        );
+        ));
     }
-    let chunks: Vec<&[u8]> = encoded_b64.as_bytes().chunks(MACOS_CHUNK_SIZE).collect();
     let count = chunks.len();
     let mut script = String::with_capacity(encoded_b64.len() + count * 96 + 96);
     // Write all chunk items before the manifest so interrupted writes never publish dangling refs.
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let chunk_str = std::str::from_utf8(chunk).expect("base64 is valid ascii");
-        let acct = macos_chunk_account(id, idx);
+    for (idx, chunk_str) in chunks.iter().enumerate() {
+        let acct = keyring_chunk_id(id, idx);
         script.push_str(&format!(
             "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {acct} -w {chunk_str}\n"
         ));
     }
     script.push_str(&format!(
-        "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {MACOS_CHUNK_MANIFEST_PREFIX}{count}\n"
+        "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {CHUNK_MANIFEST_PREFIX}{count}\n"
     ));
-    (script, count)
+    Ok((script, count))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn lookup_chunked_with(
+    id: &str,
+    backend_label: &str,
+    mut lookup_raw: impl FnMut(&str) -> Result<String, DecryptError>,
+) -> Result<String, DecryptError> {
+    let raw = lookup_raw(id)?;
+    let Some(count) = parse_chunk_manifest(&raw, backend_label)? else {
+        return decode_keyring_payload(&raw);
+    };
+    let mut joined = String::with_capacity(count * LINUX_CHUNK_SIZE);
+    for idx in 0..count {
+        let part = lookup_raw(&keyring_chunk_id(id, idx))?;
+        joined.push_str(part.trim_end_matches(['\r', '\n']));
+    }
+    decode_keyring_payload(&joined)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cleanup_chunked_best_effort(
+    id: &str,
+    chunk_count: usize,
+    mut clear_raw: impl FnMut(&str) -> AppResult<()>,
+) {
+    for idx in 0..chunk_count {
+        let _ = clear_raw(&keyring_chunk_id(id, idx));
+    }
+    let _ = clear_raw(id);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn delete_chunked_with(
+    id: &str,
+    backend_label: &str,
+    mut lookup_raw: impl FnMut(&str) -> Result<String, DecryptError>,
+    mut clear_raw: impl FnMut(&str) -> AppResult<()>,
+) -> AppResult<()> {
+    if let Ok(raw) = lookup_raw(id) {
+        if let Ok(Some(count)) = parse_chunk_manifest(&raw, backend_label) {
+            for idx in 0..count {
+                clear_raw(&keyring_chunk_id(id, idx))?;
+            }
+        }
+    }
+    clear_raw(id)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn store_linux_chunked_with(
+    id: &str,
+    plaintext: &str,
+    mut store_raw: impl FnMut(&str, &str) -> AppResult<()>,
+    mut lookup_raw: impl FnMut(&str) -> Result<String, DecryptError>,
+    mut clear_raw: impl FnMut(&str) -> AppResult<()>,
+) -> AppResult<()> {
+    let encoded = BASE64.encode(plaintext.as_bytes());
+    let chunks = plan_keyring_chunks(&encoded, LINUX_CHUNK_SIZE)?;
+    let chunk_count = chunks.len();
+
+    if chunk_count == 0 {
+        if let Err(err) = store_raw(id, &encoded) {
+            let _ = clear_raw(id);
+            return Err(err);
+        }
+    } else {
+        // Write all chunk items before the manifest so interrupted writes never publish dangling refs.
+        for (idx, chunk_str) in chunks.iter().enumerate() {
+            if let Err(err) = store_raw(&keyring_chunk_id(id, idx), chunk_str) {
+                cleanup_chunked_best_effort(id, idx + 1, &mut clear_raw);
+                return Err(err);
+            }
+        }
+        let manifest = format!("{CHUNK_MANIFEST_PREFIX}{chunk_count}");
+        if let Err(err) = store_raw(id, &manifest) {
+            cleanup_chunked_best_effort(id, chunk_count, &mut clear_raw);
+            return Err(err);
+        }
+    }
+
+    match lookup_chunked_with(id, "Linux Secret Service", &mut lookup_raw) {
+        Ok(readback) if readback == plaintext => Ok(()),
+        Ok(_) => {
+            cleanup_chunked_best_effort(id, chunk_count, &mut clear_raw);
+            Err(AppError::Other(
+                "Linux Secret Service 凭证校验不一致（可能被截断或损坏，拒绝明文降级）".into(),
+            ))
+        }
+        Err(err) => {
+            cleanup_chunked_best_effort(id, chunk_count, &mut clear_raw);
+            Err(AppError::Other(format!(
+                "Linux Secret Service 不可用或凭证回读失败（拒绝明文降级）: {err}"
+            )))
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -369,10 +485,7 @@ fn macos_keychain_store(id: &str, plaintext: &str) -> AppResult<()> {
     use std::process::{Command, Stdio};
 
     let encoded = BASE64.encode(plaintext.as_bytes());
-    let (script, chunk_count) = build_macos_add_script(id, &encoded);
-    if chunk_count > MACOS_MAX_CHUNKS {
-        return Err(AppError::InvalidInput("凭证数据过长，无法写入系统钥匙串".into()));
-    }
+    let (script, chunk_count) = build_macos_add_script(id, &encoded)?;
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
         .stdin(Stdio::piped())
@@ -382,13 +495,22 @@ fn macos_keychain_store(id: &str, plaintext: &str) -> AppResult<()> {
         .map_err(|e| AppError::Other(format!("无法调用 macOS 系统钥匙串工具: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| AppError::Other(format!("写入 macOS 系统钥匙串失败: {e}")))?;
+        if let Err(e) = stdin.write_all(script.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            macos_keychain_delete_with_chunks(id, chunk_count);
+            return Err(AppError::Other(format!("写入 macOS 系统钥匙串失败: {e}")));
+        }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::Other(format!("等待 macOS 系统钥匙串操作失败: {e}")))?;
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(e) => {
+            macos_keychain_delete_with_chunks(id, chunk_count);
+            return Err(AppError::Other(format!(
+                "等待 macOS 系统钥匙串操作失败: {e}"
+            )));
+        }
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() || !stderr.trim().is_empty() {
         macos_keychain_delete_with_chunks(id, chunk_count);
@@ -443,12 +565,12 @@ fn macos_raw_lookup(account: &str) -> Result<String, DecryptError> {
 #[cfg(target_os = "macos")]
 fn macos_keychain_lookup(id: &str) -> Result<String, DecryptError> {
     let raw = macos_raw_lookup(id)?;
-    let Some(count) = parse_macos_chunk_manifest(&raw)? else {
+    let Some(count) = parse_chunk_manifest(&raw, "macOS Keychain")? else {
         return decode_keyring_payload(&raw);
     };
     let mut joined = String::with_capacity(count * MACOS_CHUNK_SIZE);
     for idx in 0..count {
-        let part = macos_raw_lookup(&macos_chunk_account(id, idx))?;
+        let part = macos_raw_lookup(&keyring_chunk_id(id, idx))?;
         joined.push_str(part.trim_end_matches(['\r', '\n']));
     }
     decode_keyring_payload(&joined)
@@ -482,7 +604,7 @@ fn macos_delete_account(account: &str) -> AppResult<()> {
 #[cfg(target_os = "macos")]
 fn macos_keychain_delete_with_chunks(id: &str, chunk_count: usize) {
     for idx in 0..chunk_count {
-        let _ = macos_delete_account(&macos_chunk_account(id, idx));
+        let _ = macos_delete_account(&keyring_chunk_id(id, idx));
     }
     let _ = macos_delete_account(id);
 }
@@ -490,9 +612,9 @@ fn macos_keychain_delete_with_chunks(id: &str, chunk_count: usize) {
 #[cfg(target_os = "macos")]
 fn macos_keychain_delete(id: &str) -> AppResult<()> {
     if let Ok(raw) = macos_raw_lookup(id) {
-        if let Ok(Some(count)) = parse_macos_chunk_manifest(&raw) {
+        if let Ok(Some(count)) = parse_chunk_manifest(&raw, "macOS Keychain") {
             for idx in 0..count {
-                macos_delete_account(&macos_chunk_account(id, idx))?;
+                macos_delete_account(&keyring_chunk_id(id, idx))?;
             }
         }
     }
@@ -500,11 +622,15 @@ fn macos_keychain_delete(id: &str) -> AppResult<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_secret_service_store(id: &str, plaintext: &str) -> AppResult<()> {
+fn linux_secret_tool_store_raw(attr_id: &str, value: &str) -> AppResult<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let encoded = BASE64.encode(plaintext.as_bytes());
+    if value.len() > LINUX_CHUNK_SIZE {
+        return Err(AppError::InvalidInput(
+            "Linux Secret Service 单片凭证超出安全长度限制".into(),
+        ));
+    }
     let mut child = Command::new("secret-tool")
         .args([
             "store",
@@ -512,7 +638,7 @@ fn linux_secret_service_store(id: &str, plaintext: &str) -> AppResult<()> {
             "application",
             LINUX_SECRET_APPLICATION,
             LINUX_SECRET_ATTR_KEY,
-            id,
+            attr_id,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -525,9 +651,11 @@ fn linux_secret_service_store(id: &str, plaintext: &str) -> AppResult<()> {
         })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(encoded.as_bytes())
-            .map_err(|e| AppError::Other(format!("写入 Linux Secret Service 失败: {e}")))?;
+        if let Err(e) = stdin.write_all(value.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::Other(format!("写入 Linux Secret Service 失败: {e}")));
+        }
     }
     let output = child
         .wait_with_output()
@@ -543,7 +671,7 @@ fn linux_secret_service_store(id: &str, plaintext: &str) -> AppResult<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_secret_service_lookup(id: &str) -> Result<String, DecryptError> {
+fn linux_secret_tool_lookup_raw(attr_id: &str) -> Result<String, DecryptError> {
     use std::process::Command;
 
     let output = Command::new("secret-tool")
@@ -552,7 +680,7 @@ fn linux_secret_service_lookup(id: &str) -> Result<String, DecryptError> {
             "application",
             LINUX_SECRET_APPLICATION,
             LINUX_SECRET_ATTR_KEY,
-            id,
+            attr_id,
         ])
         .output()
         .map_err(|e| {
@@ -565,11 +693,11 @@ fn linux_secret_service_lookup(id: &str) -> Result<String, DecryptError> {
             stderr.trim()
         )));
     }
-    decode_keyring_payload(&String::from_utf8_lossy(&output.stdout))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(target_os = "linux")]
-fn linux_secret_service_delete(id: &str) -> AppResult<()> {
+fn linux_secret_tool_clear_raw(attr_id: &str) -> AppResult<()> {
     use std::process::Command;
 
     let output = Command::new("secret-tool")
@@ -578,7 +706,7 @@ fn linux_secret_service_delete(id: &str) -> AppResult<()> {
             "application",
             LINUX_SECRET_APPLICATION,
             LINUX_SECRET_ATTR_KEY,
-            id,
+            attr_id,
         ])
         .output()
         .map_err(|e| {
@@ -592,6 +720,32 @@ fn linux_secret_service_delete(id: &str) -> AppResult<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_secret_service_store(id: &str, plaintext: &str) -> AppResult<()> {
+    store_linux_chunked_with(
+        id,
+        plaintext,
+        linux_secret_tool_store_raw,
+        linux_secret_tool_lookup_raw,
+        linux_secret_tool_clear_raw,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_secret_service_lookup(id: &str) -> Result<String, DecryptError> {
+    lookup_chunked_with(id, "Linux Secret Service", linux_secret_tool_lookup_raw)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_secret_service_delete(id: &str) -> AppResult<()> {
+    delete_chunked_with(
+        id,
+        "Linux Secret Service",
+        linux_secret_tool_lookup_raw,
+        linux_secret_tool_clear_raw,
+    )
 }
 
 #[cfg(test)]
@@ -702,25 +856,28 @@ mod tests {
             decode_keyring_payload("not-base64!!!"),
             Err(DecryptError::Corrupted(_))
         ));
-        let (script, chunks) = build_macos_add_script("abc123", &encoded);
+        let (script, chunks) = build_macos_add_script("abc123", &encoded).unwrap();
         assert_eq!(chunks, 0);
         assert_eq!(
             script,
             format!("add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a abc123 -w {encoded}\n")
         );
-        assert_eq!(parse_macos_chunk_manifest(&encoded).unwrap(), None);
+        assert_eq!(parse_chunk_manifest(&encoded, "macOS Keychain").unwrap(), None);
 
         // Large payload must be chunked well below Darwin's 4096-byte `security -i` fgets buffer.
         let large_secret = "x".repeat(4000);
         let large_b64 = BASE64.encode(large_secret.as_bytes());
         assert!(large_b64.len() > MACOS_CHUNK_SIZE * 2);
-        let (chunk_script, chunk_count) = build_macos_add_script("abc123", &large_b64);
+        let (chunk_script, chunk_count) = build_macos_add_script("abc123", &large_b64).unwrap();
         assert_eq!(chunk_count, large_b64.len().div_ceil(MACOS_CHUNK_SIZE));
         let lines: Vec<&str> = chunk_script.lines().collect();
         assert_eq!(lines.len(), chunk_count + 1);
         assert!(lines.iter().all(|line| line.len() < 2200));
         let manifest = lines.last().unwrap().rsplit(" -w ").next().unwrap();
-        assert_eq!(parse_macos_chunk_manifest(manifest).unwrap(), Some(chunk_count));
+        assert_eq!(
+            parse_chunk_manifest(manifest, "macOS Keychain").unwrap(),
+            Some(chunk_count)
+        );
         assert!(lines[..chunk_count]
             .iter()
             .enumerate()
@@ -731,14 +888,115 @@ mod tests {
             .collect();
         assert_eq!(decode_keyring_payload(&reassembled).unwrap(), large_secret);
         assert!(matches!(
-            parse_macos_chunk_manifest("chunked:v1:0"),
+            parse_chunk_manifest("chunked:v1:0", "macOS Keychain"),
             Err(DecryptError::Corrupted(_))
         ));
         assert!(matches!(
-            parse_macos_chunk_manifest("chunked:v1:99999"),
+            parse_chunk_manifest("chunked:v1:99999", "macOS Keychain"),
             Err(DecryptError::Corrupted(_))
         ));
+        assert!(build_macos_add_script(
+            "abc123",
+            &"A".repeat(MACOS_CHUNK_SIZE * KEYRING_MAX_CHUNKS + 1)
+        )
+        .is_err());
         assert_eq!(LINUX_SECRET_APPLICATION, "craftshelf");
         assert_eq!(LINUX_SECRET_ATTR_KEY, "credential_id");
+    }
+
+    #[test]
+    fn linux_chunked_store_verifies_readback_and_cleans_up_on_truncation_or_failure() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        let store: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        let lookup = |k: &str| {
+            store
+                .borrow()
+                .get(k)
+                .cloned()
+                .ok_or_else(|| DecryptError::KeyUnavailable("missing".into()))
+        };
+        let clear = |k: &str| {
+            store.borrow_mut().remove(k);
+            Ok(())
+        };
+
+        // Large payload (> 8192B raw and > 12000B base64) chunks below 4096B and roundtrips.
+        let large_secret = "tok-你好-".repeat(1200);
+        assert!(large_secret.len() > 8192);
+        store_linux_chunked_with(
+            "cred1",
+            &large_secret,
+            |k, v| {
+                assert!(v.len() <= LINUX_CHUNK_SIZE);
+                store.borrow_mut().insert(k.to_string(), format!("{v}\n"));
+                Ok(())
+            },
+            lookup,
+            clear,
+        )
+        .unwrap();
+        let expected_chunks = BASE64
+            .encode(large_secret.as_bytes())
+            .len()
+            .div_ceil(LINUX_CHUNK_SIZE);
+        assert_eq!(
+            store.borrow().get("cred1").map(String::as_str),
+            Some(format!("chunked:v1:{expected_chunks}\n").as_str())
+        );
+        assert_eq!(
+            lookup_chunked_with("cred1", "Linux Secret Service", lookup).unwrap(),
+            large_secret
+        );
+        delete_chunked_with("cred1", "Linux Secret Service", lookup, clear).unwrap();
+        assert!(store.borrow().is_empty());
+
+        // Simulated silent truncation during write MUST be rejected and leave zero leftover entries.
+        let trunc_err = store_linux_chunked_with(
+            "cred2",
+            &large_secret,
+            |k, v| {
+                let truncated: String = v.chars().take(128).collect();
+                store.borrow_mut().insert(k.to_string(), truncated);
+                Ok(())
+            },
+            lookup,
+            clear,
+        );
+        assert!(trunc_err.is_err());
+        assert!(store.borrow().is_empty());
+
+        // Simulated mid-write failure on chunk 1 MUST clean up chunk 0 and manifest.
+        let fail_err = store_linux_chunked_with(
+            "cred3",
+            &large_secret,
+            |k, v| {
+                if k == "cred3.chunk.1" {
+                    return Err(AppError::Other("simulated dbus error".into()));
+                }
+                store.borrow_mut().insert(k.to_string(), v.to_string());
+                Ok(())
+            },
+            lookup,
+            clear,
+        );
+        assert!(fail_err.is_err());
+        assert!(store.borrow().is_empty());
+
+        // Oversized payload is rejected before writing anything.
+        let mut wrote_any = false;
+        let oversized = "a".repeat(LINUX_CHUNK_SIZE * KEYRING_MAX_CHUNKS);
+        assert!(store_linux_chunked_with(
+            "cred4",
+            &oversized,
+            |_, _| {
+                wrote_any = true;
+                Ok(())
+            },
+            |_| Err(DecryptError::KeyUnavailable("missing".into())),
+            |_| Ok(()),
+        )
+        .is_err());
+        assert!(!wrote_any);
     }
 }

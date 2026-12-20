@@ -69,6 +69,8 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libsecret-tools \
+            gnome-keyring \
+            dbus-x11 \
             patchelf \
             libfuse2
 
@@ -124,7 +126,21 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets
 
       - name: Run Rust unit tests
+        if: runner.os != 'Linux'
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Run Rust unit tests (Linux with headless Secret Service)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${RUNNER_TEMP}/xdg-runtime}"
+          mkdir -p "${XDG_RUNTIME_DIR}"
+          chmod 700 "${XDG_RUNTIME_DIR}"
+          dbus-run-session -- bash -euo pipefail -c '
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --replace --components=secrets)"
+            export GNOME_KEYRING_CONTROL
+            cargo test --manifest-path src-tauri/Cargo.toml --locked
+          '
 
       - name: Resolve packaging mode
         id: pkg_mode
@@ -135,9 +151,16 @@ jobs:
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.package_bundles }}" == "true" ]]; then
             SHOULD_BUNDLE="true"
           fi
+          if [[ "${RUNNER_OS}" == "macOS" && ! -f "src-tauri/icons/icon.icns" ]]; then
+            if [[ "${SHOULD_BUNDLE}" == "true" ]]; then
+              echo "::warning::src-tauri/icons/icon.icns is missing; switching macOS job to --no-bundle build verification (no installer bundle produced)."
+            fi
+            SHOULD_BUNDLE="false"
+          fi
           echo "should_bundle=${SHOULD_BUNDLE}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build Tauri application and verify packaging
+      - name: Build Tauri installer bundles
+        if: steps.pkg_mode.outputs.should_bundle == 'true'
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
@@ -150,17 +173,23 @@ jobs:
           if [[ -z "${CRAFTSHELF_UPDATER_REPO}" ]]; then
             unset CRAFTSHELF_UPDATER_REPO
           fi
+          npm run tauri -- build --ci --bundles "${{ matrix.bundles }}" -- --locked
 
-          if [[ "${{ steps.pkg_mode.outputs.should_bundle }}" == "true" ]]; then
-            if [[ "${RUNNER_OS}" == "macOS" && ! -f "src-tauri/icons/icon.icns" ]]; then
-              echo "::warning::src-tauri/icons/icon.icns is missing; verifying macOS release build with --no-bundle."
-              npm run tauri -- build --ci --no-bundle -- --locked
-            else
-              npm run tauri -- build --ci --bundles "${{ matrix.bundles }}" -- --locked
-            fi
-          else
-            npm run tauri -- build --ci --no-bundle -- --locked
+      - name: Verify Tauri release build (--no-bundle)
+        if: steps.pkg_mode.outputs.should_bundle != 'true'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
+          CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CRAFTSHELF_UPDATER_PUBLIC_KEY}" ]]; then
+            unset CRAFTSHELF_UPDATER_PUBLIC_KEY
           fi
+          if [[ -z "${CRAFTSHELF_UPDATER_REPO}" ]]; then
+            unset CRAFTSHELF_UPDATER_REPO
+          fi
+          npm run tauri -- build --ci --no-bundle -- --locked
 
       - name: Upload build bundles
         if: steps.pkg_mode.outputs.should_bundle == 'true'
@@ -168,5 +197,5 @@ jobs:
         with:
           name: craftshelf-${{ matrix.platform }}
           path: ${{ matrix.bundle_glob }}
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
