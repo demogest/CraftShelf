@@ -1,4 +1,8 @@
-import type { InstallModpackResult } from "../types";
+import type {
+  CompleteManualModsResult,
+  InstallModpackResult,
+  ManualModItem,
+} from "../types";
 
 export type ModpackInstallOutcome =
   | "success"
@@ -25,6 +29,112 @@ export function isModpackCancelError(error: unknown): boolean {
   if (!msg) return false;
   const lower = msg.toLowerCase();
   return msg.includes("已取消") || lower.includes("cancel") || lower.includes("aborted");
+}
+
+export function getManualModKey(item: ManualModItem, index: number): string {
+  return `${item.projectId ?? "none"}:${item.fileId ?? "none"}:${index}`;
+}
+
+function extractBaseName(filePathOrName: string): string {
+  const trimmed = filePathOrName.trim();
+  const lastSlash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+}
+
+export function normalizeModFileName(filePathOrName: string): string {
+  let base = extractBaseName(filePathOrName);
+  try {
+    base = decodeURIComponent(base);
+  } catch {
+    // Keep raw filename when percent-encoding is malformed.
+  }
+  base = base.trim().toLowerCase();
+  if (base.endsWith(".disabled")) {
+    base = base.slice(0, -".disabled".length);
+  }
+  return base;
+}
+
+export interface ManualModCompletionUpdate {
+  nextCompletedKeys: Set<string>;
+  newlyMatchedCount: number;
+  matchedCount: number;
+  remainingCount: number;
+  unmatchedSuccessCount: number;
+}
+
+/**
+ * Reconciles a `completeManualModpackMods` result against the required manual mod list.
+ * Only non-failed picked files matching uncompleted `manualRequiredMods` filenames are
+ * counted, capped by both the backend success count (`addedCount + reusedCount`) and
+ * `manualRequiredMods.length`.
+ */
+export function reconcileManualModCompletion(
+  manualRequiredMods: ManualModItem[],
+  completedKeys: ReadonlySet<string>,
+  pickedPaths: string[],
+  result: CompleteManualModsResult,
+): ManualModCompletionUpdate {
+  const validKeys = new Set(manualRequiredMods.map((item, idx) => getManualModKey(item, idx)));
+  const nextCompletedKeys = new Set<string>();
+  for (const k of completedKeys) {
+    if (validKeys.has(k)) nextCompletedKeys.add(k);
+  }
+
+  const added = Number.isFinite(result.addedCount) ? Math.max(0, Math.floor(result.addedCount)) : 0;
+  const reused = Number.isFinite(result.reusedCount) ? Math.max(0, Math.floor(result.reusedCount)) : 0;
+  const successBudget = added + reused;
+
+  const failedRawSet = new Set<string>();
+  const failedBaseSet = new Set<string>();
+  for (const entry of result.failedFiles ?? []) {
+    const trimmed = entry.trim();
+    const parenIdx = trimmed.indexOf(" (");
+    const prefix = (parenIdx >= 0 ? trimmed.slice(0, parenIdx) : trimmed).trim();
+    if (!prefix) continue;
+    failedRawSet.add(prefix.toLowerCase());
+    failedBaseSet.add(normalizeModFileName(prefix));
+  }
+
+  let newlyMatchedCount = 0;
+  if (successBudget > 0 && manualRequiredMods.length > 0) {
+    for (const rawPath of pickedPaths) {
+      if (newlyMatchedCount >= successBudget) break;
+      const fullLower = rawPath.trim().toLowerCase();
+      const rawBaseLower = extractBaseName(rawPath).trim().toLowerCase();
+      const normBase = normalizeModFileName(rawPath);
+      if (!normBase) continue;
+      if (
+        failedRawSet.has(fullLower) ||
+        failedRawSet.has(rawBaseLower) ||
+        failedBaseSet.has(normBase)
+      ) {
+        continue;
+      }
+
+      const matchIdx = manualRequiredMods.findIndex((item, idx) => {
+        const key = getManualModKey(item, idx);
+        if (nextCompletedKeys.has(key)) return false;
+        return normalizeModFileName(item.fileName) === normBase;
+      });
+      if (matchIdx >= 0) {
+        nextCompletedKeys.add(getManualModKey(manualRequiredMods[matchIdx], matchIdx));
+        newlyMatchedCount += 1;
+      }
+    }
+  }
+
+  const matchedCount = Math.min(manualRequiredMods.length, nextCompletedKeys.size);
+  const remainingCount = Math.max(0, manualRequiredMods.length - matchedCount);
+  const unmatchedSuccessCount = Math.max(0, successBudget - newlyMatchedCount);
+
+  return {
+    nextCompletedKeys,
+    newlyMatchedCount,
+    matchedCount,
+    remainingCount,
+    unmatchedSuccessCount,
+  };
 }
 
 function getTargetLabel(result: InstallModpackResult): string {

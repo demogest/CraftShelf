@@ -50,6 +50,10 @@ import type {
 } from "../types";
 import { normalizePathForCompare } from "../utils/format";
 import { classifyModpackInstallResult } from "../utils/modpackOutcome";
+import {
+  MIGRATION_LOCK_MESSAGE,
+  shouldBlockLaunch,
+} from "../utils/migrationGuards";
 
 export interface ToastAction {
   label: string;
@@ -284,8 +288,6 @@ function recordExitedInstance(instanceId: string) {
 
 const THEME_STORAGE_KEY = "craftshelf.theme";
 const MOD_LIST_VIEW_MODE_KEY = "craftshelf.modListViewMode";
-const MIGRATION_LOCK_MESSAGE =
-  "数据目录已迁移，请先重启应用后再进行写入操作，避免继续写入旧目录导致数据不一致";
 
 export function resolveIsDark(theme: string): boolean {
   if (theme === "dark") return true;
@@ -1729,6 +1731,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   launchGameVersion: async (req) => {
+    if (shouldBlockLaunch(get().migrationPendingRestart, req)) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     if (get().launchingVersionId) {
       get().pushToast("info", "已有版本正在准备启动，请稍候...");
       return;

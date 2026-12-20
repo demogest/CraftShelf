@@ -27,7 +27,13 @@ import type { MarketProject, MarketSearchResult } from "../types";
 import { formatCount } from "../utils/format";
 import { isSupportedExternalLink } from "../utils/externalLinks";
 import { buildInstallTargetOptions, normalizeMarketLoader } from "../utils/installTargets";
-import { computePagination, getNextPage, getPrevPage } from "../utils/pagination";
+import {
+  buildSearchPaginationKey,
+  computePagination,
+  getNextPage,
+  getPrevPage,
+  recordEmptyPageBound,
+} from "../utils/pagination";
 import { BatchInstallModal, projectQueueKey } from "./modals/BatchInstallModal";
 import { ProjectDetailModal } from "./modals/ProjectDetailModal";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -101,7 +107,31 @@ export function DiscoverView() {
   const [selectedProject, setSelectedProject] = useState<MarketProject | null>(null);
   const [queuedMap, setQueuedMap] = useState<Map<string, MarketProject>>(() => new Map());
   const [showBatchModal, setShowBatchModal] = useState(false);
+  const [confirmedMaxPageEntry, setConfirmedMaxPageEntry] = useState<{
+    key: string;
+    hasCfKey: boolean;
+    maxPage: number;
+  } | null>(null);
   const requestIdRef = useRef(0);
+  const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
+  const searchKey = useMemo(
+    () =>
+      buildSearchPaginationKey({
+        query: committedQuery,
+        source,
+        projectType,
+        mcVersion,
+        loader,
+        sortBy,
+      }),
+    [committedQuery, source, projectType, mcVersion, loader, sortBy],
+  );
+  const confirmedMaxPage =
+    confirmedMaxPageEntry &&
+    confirmedMaxPageEntry.key === searchKey &&
+    confirmedMaxPageEntry.hasCfKey === hasCfKey
+      ? confirmedMaxPageEntry.maxPage
+      : null;
 
   const queuedList = useMemo(() => Array.from(queuedMap.values()), [queuedMap]);
 
@@ -182,6 +212,25 @@ export function DiscoverView() {
         if (reqId !== requestIdRef.current) return;
         setResult(res);
         setResultPage(page);
+        if (page > 1 && res.items.length === 0) {
+          setConfirmedMaxPageEntry((prev) => {
+            const current =
+              prev && prev.key === searchKey && prev.hasCfKey === hasCfKey
+                ? prev.maxPage
+                : null;
+            const nextCap = recordEmptyPageBound(current, page, res.items.length);
+            return nextCap !== null ? { key: searchKey, hasCfKey, maxPage: nextCap } : prev;
+          });
+        } else if (res.items.length > 0) {
+          setConfirmedMaxPageEntry((prev) =>
+            prev &&
+            prev.key === searchKey &&
+            prev.hasCfKey === hasCfKey &&
+            page > prev.maxPage
+              ? null
+              : prev,
+          );
+        }
       })
       .catch((e) => {
         if (reqId !== requestIdRef.current) return;
@@ -202,7 +251,8 @@ export function DiscoverView() {
     loader,
     sortBy,
     page,
-    config?.hasCurseforgeApiKey,
+    searchKey,
+    hasCfKey,
     searchNonce,
     pushToast,
   ]);
@@ -245,11 +295,11 @@ export function DiscoverView() {
         pageSize,
         totalHits: activeResult?.totalHits ?? 0,
         itemCount: activeResult?.items.length ?? 0,
+        confirmedMaxPage,
       }),
-    [page, activeResult?.totalHits, activeResult?.items.length],
+    [page, activeResult?.totalHits, activeResult?.items.length, confirmedMaxPage],
   );
   const totalPages = pagination.displayTotalPages;
-  const hasCfKey = Boolean(config?.hasCurseforgeApiKey);
   const showHotChips = query.trim() === "" || searchFocused;
 
   return (

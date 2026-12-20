@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildSearchPaginationKey,
   clampPage,
   computePagination,
   getNextPage,
   getPrevPage,
+  recordEmptyPageBound,
 } from "../pagination.ts";
 
 describe("computePagination", () => {
@@ -94,5 +96,174 @@ describe("page transition helpers", () => {
     assert.equal(getNextPage(1, 3, true), 2);
     assert.equal(getNextPage(3, 3, true), 3);
     assert.equal(getNextPage(1, 3, false), 1);
+  });
+});
+
+describe("confirmedMaxPage empty-page capping", () => {
+  it("disables next page after returning from an empty out-of-range page", () => {
+    const emptyHit = computePagination({ page: 4, pageSize: 18, totalHits: 120, itemCount: 0 });
+    assert.equal(emptyHit.isOutOfRangeEmptyPage, true);
+    const cap = recordEmptyPageBound(null, 4, 0);
+    assert.equal(cap, 3);
+
+    const backOnLastValid = computePagination({
+      page: 3,
+      pageSize: 18,
+      totalHits: 120,
+      itemCount: 12,
+      confirmedMaxPage: cap,
+    });
+    assert.equal(backOnLastValid.displayTotalPages, 3);
+    assert.equal(backOnLastValid.hasNext, false);
+    assert.equal(backOnLastValid.hasPrev, true);
+
+    const onEarlierPage = computePagination({
+      page: 2,
+      pageSize: 18,
+      totalHits: 120,
+      itemCount: 18,
+      confirmedMaxPage: cap,
+    });
+    assert.equal(onEarlierPage.displayTotalPages, 3);
+    assert.equal(onEarlierPage.hasNext, true);
+  });
+
+  it("keeps the tightest cap and ignores page 1, non-empty pages, and invalid caps", () => {
+    assert.equal(recordEmptyPageBound(null, 1, 0), null);
+    assert.equal(recordEmptyPageBound(null, 3, 5), null);
+    assert.equal(recordEmptyPageBound(5, 4, 0), 3);
+    assert.equal(recordEmptyPageBound(2, 6, 0), 2);
+    assert.equal(recordEmptyPageBound(Number.NaN, 4, 0), 3);
+    assert.equal(recordEmptyPageBound(0, 3, 5), null);
+
+    const info = computePagination({
+      page: 2,
+      pageSize: 18,
+      totalHits: 90,
+      itemCount: 18,
+      confirmedMaxPage: Number.NaN,
+    });
+    assert.equal(info.displayTotalPages, 5);
+    assert.equal(info.hasNext, true);
+  });
+
+  it("does not hide actual items if a retry returns results past a cached cap", () => {
+    const info = computePagination({
+      page: 4,
+      pageSize: 18,
+      totalHits: 120,
+      itemCount: 7,
+      confirmedMaxPage: 3,
+    });
+    assert.equal(info.displayTotalPages, 4);
+    assert.equal(info.hasNext, false);
+    assert.equal(info.isOutOfRangeEmptyPage, false);
+  });
+
+  it("builds distinct search cache keys across all filter fields and normalizes non-mod loader", () => {
+    const base = buildSearchPaginationKey({
+      query: "sodium",
+      source: "all",
+      projectType: "mod",
+      mcVersion: " 1.21.1 ",
+      loader: "fabric",
+      sortBy: "downloads",
+    });
+    assert.equal(
+      base,
+      buildSearchPaginationKey({
+        query: "sodium",
+        source: "all",
+        projectType: "mod",
+        mcVersion: "1.21.1",
+        loader: "fabric",
+        sortBy: "downloads",
+      }),
+    );
+    assert.notEqual(
+      base,
+      buildSearchPaginationKey({
+        query: "iris",
+        source: "all",
+        projectType: "mod",
+        mcVersion: "1.21.1",
+        loader: "fabric",
+        sortBy: "downloads",
+      }),
+    );
+    assert.notEqual(
+      base,
+      buildSearchPaginationKey({
+        query: "sodium",
+        source: "modrinth",
+        projectType: "mod",
+        mcVersion: "1.21.1",
+        loader: "fabric",
+        sortBy: "downloads",
+      }),
+    );
+    assert.notEqual(
+      base,
+      buildSearchPaginationKey({
+        query: "sodium",
+        source: "all",
+        projectType: "shader",
+        mcVersion: "1.21.1",
+        loader: "fabric",
+        sortBy: "downloads",
+      }),
+    );
+    assert.notEqual(
+      base,
+      buildSearchPaginationKey({
+        query: "sodium",
+        source: "all",
+        projectType: "mod",
+        mcVersion: "1.20.1",
+        loader: "fabric",
+        sortBy: "downloads",
+      }),
+    );
+    assert.notEqual(
+      base,
+      buildSearchPaginationKey({
+        query: "sodium",
+        source: "all",
+        projectType: "mod",
+        mcVersion: "1.21.1",
+        loader: "neoforge",
+        sortBy: "downloads",
+      }),
+    );
+    assert.notEqual(
+      base,
+      buildSearchPaginationKey({
+        query: "sodium",
+        source: "all",
+        projectType: "mod",
+        mcVersion: "1.21.1",
+        loader: "fabric",
+        sortBy: "relevance",
+      }),
+    );
+    // Shaders ignore loader filter
+    assert.equal(
+      buildSearchPaginationKey({
+        query: "bsl",
+        source: "all",
+        projectType: "shader",
+        mcVersion: "1.21.1",
+        loader: "fabric",
+        sortBy: "downloads",
+      }),
+      buildSearchPaginationKey({
+        query: "bsl",
+        source: "all",
+        projectType: "shader",
+        mcVersion: "1.21.1",
+        loader: "forge",
+        sortBy: "downloads",
+      }),
+    );
   });
 });

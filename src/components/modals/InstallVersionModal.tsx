@@ -16,6 +16,10 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { RemoteAddonsBundle, RemoteMcVersion } from "../../types";
 import { joinPath } from "../../utils/format";
+import {
+  MIGRATION_LOCK_MESSAGE,
+  shouldBlockVersionInstall,
+} from "../../utils/migrationGuards";
 import { Tooltip } from "../ui/Tooltip";
 
 interface InstallVersionModalProps {
@@ -34,6 +38,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
   const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
   const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
+  const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
 
   const [targetRoot, setTargetRoot] = useState(rootPath);
   const [mcVersions, setMcVersions] = useState<RemoteMcVersion[]>([]);
@@ -171,8 +176,15 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
     }
   };
 
+  const migrationLocked = Boolean(migrationPendingRestart);
+  const installBlockedByMigration = shouldBlockVersionInstall(migrationPendingRestart, createPreset);
+
   const handleInstall = async () => {
     if (!selectedMc || !versionName.trim()) return;
+    if (installBlockedByMigration) {
+      pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
     setInstalling(true);
     try {
       const res = await api.installGameVersion({
@@ -557,6 +569,14 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
                   />
                   <span>安装完成后自动创建并绑定对应的 CraftShelf Mod 预设</span>
                 </label>
+                {migrationLocked && createPreset && (
+                  <div className="callout callout-warning text-[11px] leading-relaxed">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      数据目录已迁移，请先重启应用后再创建并绑定预设；如需仅安装游戏版本文件，可取消勾选上方选项。
+                    </span>
+                  </div>
+                )}
               </div>
             </section>
           </div>
@@ -579,13 +599,21 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
           </button>
           <Tooltip
             content={
-              installing ? null : !selectedMc ? "请先选择 MC 版本" : !versionName.trim() ? "请填写版本名称" : null
+              installing
+                ? null
+                : installBlockedByMigration
+                  ? MIGRATION_LOCK_MESSAGE
+                  : !selectedMc
+                    ? "请先选择 MC 版本"
+                    : !versionName.trim()
+                      ? "请填写版本名称"
+                      : null
             }
           >
             <span className="inline-flex shrink-0">
               <button
                 type="button"
-                disabled={installing || !selectedMc || !versionName.trim()}
+                disabled={installing || installBlockedByMigration || !selectedMc || !versionName.trim()}
                 onClick={() => void handleInstall()}
                 className="btn btn-primary"
               >

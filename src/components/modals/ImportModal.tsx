@@ -35,7 +35,11 @@ import type {
   RemoteMcVersion,
 } from "../../types";
 import { formatBytes, getLoaderStyle, joinPath } from "../../utils/format";
-import { classifyModpackInstallResult } from "../../utils/modpackOutcome";
+import {
+  classifyModpackInstallResult,
+  getManualModKey,
+  reconcileManualModCompletion,
+} from "../../utils/modpackOutcome";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ImportModalProps {
@@ -122,12 +126,37 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const [result, setResult] = useState<InstallModpackResult | null>(null);
   const [confirmLaunchWithIssues, setConfirmLaunchWithIssues] = useState(false);
-  const [manualCompletedCount, setManualCompletedCount] = useState(0);
+  const [completedManualKeys, setCompletedManualKeys] = useState<Set<string>>(() => new Set());
   const [completingManual, setCompletingManual] = useState(false);
 
+  const matchedManualCount = useMemo(() => {
+    if (!result) return 0;
+    let count = 0;
+    result.manualRequiredMods.forEach((m, idx) => {
+      if (completedManualKeys.has(getManualModKey(m, idx))) count += 1;
+    });
+    return Math.min(result.manualRequiredMods.length, count);
+  }, [result, completedManualKeys]);
+
+  const remainingManualCount = result
+    ? Math.max(0, result.manualRequiredMods.length - matchedManualCount)
+    : 0;
+
+  const effectiveResult = useMemo(() => {
+    if (!result) return null;
+    if (completedManualKeys.size === 0) return result;
+    const remainingMods = result.manualRequiredMods.filter(
+      (m, idx) => !completedManualKeys.has(getManualModKey(m, idx)),
+    );
+    return {
+      ...result,
+      manualRequiredMods: remainingMods,
+    };
+  }, [result, completedManualKeys]);
+
   const resultOutcome = useMemo(
-    () => (result ? classifyModpackInstallResult(result) : null),
-    [result],
+    () => (effectiveResult ? classifyModpackInstallResult(effectiveResult) : null),
+    [effectiveResult],
   );
   const needsLaunchConfirmation =
     resultOutcome !== null && resultOutcome.outcome !== "success";
@@ -271,6 +300,8 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         downloadRemoteInPresetMode: downloadRemoteInPreset,
       });
       if (res) {
+        setCompletedManualKeys(new Set());
+        setConfirmLaunchWithIssues(false);
         setResult(res);
       }
     } finally {
@@ -300,7 +331,19 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
         files,
       );
       if (res) {
-        setManualCompletedCount((c) => c + res.addedCount + res.reusedCount);
+        const update = reconcileManualModCompletion(
+          result.manualRequiredMods,
+          completedManualKeys,
+          files,
+          res,
+        );
+        setCompletedManualKeys(update.nextCompletedKeys);
+        if (update.unmatchedSuccessCount > 0 && update.remainingCount > 0) {
+          pushToast(
+            "info",
+            `已入库 ${update.unmatchedSuccessCount} 个未匹配待补齐文件名的模组，仍有 ${update.remainingCount} 个受限模组待核对`,
+          );
+        }
       }
     } finally {
       setCompletingManual(false);
@@ -526,11 +569,27 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
               {result.manualRequiredMods.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1.5 text-xs">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      以下 {result.manualRequiredMods.length} 个受限模组需手动下载补齐
-                      {manualCompletedCount > 0 && (
-                        <span className="badge badge-accent">已补齐 {manualCompletedCount} 个</span>
+                    <span
+                      className={`font-semibold flex items-center gap-1.5 text-xs ${
+                        remainingManualCount === 0
+                          ? "text-[var(--accent-text)]"
+                          : "text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {remainingManualCount === 0 ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      )}
+                      {remainingManualCount === 0
+                        ? `全部 ${result.manualRequiredMods.length} 个受限模组已补齐`
+                        : matchedManualCount > 0
+                          ? `剩余 ${remainingManualCount} 个受限模组待手动下载补齐`
+                          : `以下 ${result.manualRequiredMods.length} 个受限模组需手动下载补齐`}
+                      {matchedManualCount > 0 && remainingManualCount > 0 && (
+                        <span className="badge badge-accent">
+                          已补齐 {matchedManualCount} / {result.manualRequiredMods.length}
+                        </span>
                       )}
                     </span>
                     {result.versionDir && (
@@ -560,29 +619,41 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                     )}
                   </div>
                   <div className="well max-h-40 overflow-y-auto divide-y divide-[var(--border-subtle)]">
-                    {result.manualRequiredMods.map((m, idx) => (
-                      <div
-                        key={`${m.projectId ?? idx}-${m.fileId ?? idx}`}
-                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-medium text-[var(--text-primary)] truncate">
-                            {m.name}
-                          </div>
-                          <div className="text-[11px] text-[var(--text-muted)] truncate">
-                            {m.fileName} · {m.reason}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void api.openExternalUrl(m.downloadPageUrl)}
-                          className="btn btn-sm btn-ghost shrink-0"
+                    {result.manualRequiredMods.map((m, idx) => {
+                      const modKey = getManualModKey(m, idx);
+                      const isCompleted = completedManualKeys.has(modKey);
+                      return (
+                        <div
+                          key={modKey}
+                          className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                         >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          去下载
-                        </button>
-                      </div>
-                    ))}
+                          <div className="min-w-0">
+                            <div className="font-medium text-[var(--text-primary)] truncate flex items-center gap-1.5">
+                              <span className="truncate">{m.name}</span>
+                              {isCompleted && (
+                                <span className="badge badge-accent text-[10px] shrink-0">
+                                  <Check className="w-2.5 h-2.5" />
+                                  已补齐
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--text-muted)] truncate">
+                              {m.fileName} · {m.reason}
+                            </div>
+                          </div>
+                          {!isCompleted && (
+                            <button
+                              type="button"
+                              onClick={() => void api.openExternalUrl(m.downloadPageUrl)}
+                              className="btn btn-sm btn-ghost shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              去下载
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
