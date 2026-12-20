@@ -10,6 +10,14 @@ const LEGACY_B64_PREFIX: &str = "b64:";
 
 #[cfg(any(target_os = "macos", test))]
 const MACOS_KEYCHAIN_SERVICE: &str = "dev.craftshelf.credentials";
+// Darwin's `/usr/bin/security -i` reads lines via fgets() with BUFSIZ (4096 bytes).
+// Chunk Base64 payloads safely below that limit so large OAuth/JWT tokens never truncate.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CHUNK_SIZE: usize = 2000;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CHUNK_MANIFEST_PREFIX: &str = "chunked:v1:";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MAX_CHUNKS: usize = 1024;
 #[cfg(any(target_os = "linux", test))]
 const LINUX_SECRET_APPLICATION: &str = "craftshelf";
 #[cfg(any(target_os = "linux", test))]
@@ -84,10 +92,47 @@ fn decode_keyring_payload(raw_stdout: &str) -> Result<String, DecryptError> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn build_macos_add_script(id: &str, encoded_b64: &str) -> String {
-    format!(
-        "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {encoded_b64}\n"
-    )
+fn macos_chunk_account(id: &str, index: usize) -> String {
+    format!("{id}.chunk.{index}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_chunk_manifest(raw: &str) -> Result<Option<usize>, DecryptError> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let Some(count_str) = trimmed.strip_prefix(MACOS_CHUNK_MANIFEST_PREFIX) else {
+        return Ok(None);
+    };
+    let count = count_str
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0 && n <= MACOS_MAX_CHUNKS)
+        .ok_or_else(|| DecryptError::Corrupted("macOS Keychain 分片凭证清单损坏".into()))?;
+    Ok(Some(count))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_add_script(id: &str, encoded_b64: &str) -> (String, usize) {
+    if encoded_b64.len() <= MACOS_CHUNK_SIZE {
+        return (
+            format!("add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {encoded_b64}\n"),
+            0,
+        );
+    }
+    let chunks: Vec<&[u8]> = encoded_b64.as_bytes().chunks(MACOS_CHUNK_SIZE).collect();
+    let count = chunks.len();
+    let mut script = String::with_capacity(encoded_b64.len() + count * 96 + 96);
+    // Write all chunk items before the manifest so interrupted writes never publish dangling refs.
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let chunk_str = std::str::from_utf8(chunk).expect("base64 is valid ascii");
+        let acct = macos_chunk_account(id, idx);
+        script.push_str(&format!(
+            "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {acct} -w {chunk_str}\n"
+        ));
+    }
+    script.push_str(&format!(
+        "add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a {id} -w {MACOS_CHUNK_MANIFEST_PREFIX}{count}\n"
+    ));
+    (script, count)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -324,7 +369,10 @@ fn macos_keychain_store(id: &str, plaintext: &str) -> AppResult<()> {
     use std::process::{Command, Stdio};
 
     let encoded = BASE64.encode(plaintext.as_bytes());
-    let script = build_macos_add_script(id, &encoded);
+    let (script, chunk_count) = build_macos_add_script(id, &encoded);
+    if chunk_count > MACOS_MAX_CHUNKS {
+        return Err(AppError::InvalidInput("凭证数据过长，无法写入系统钥匙串".into()));
+    }
     let mut child = Command::new("/usr/bin/security")
         .arg("-i")
         .stdin(Stdio::piped())
@@ -343,6 +391,7 @@ fn macos_keychain_store(id: &str, plaintext: &str) -> AppResult<()> {
         .map_err(|e| AppError::Other(format!("等待 macOS 系统钥匙串操作失败: {e}")))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() || !stderr.trim().is_empty() {
+        macos_keychain_delete_with_chunks(id, chunk_count);
         return Err(AppError::Other(format!(
             "macOS 系统钥匙串保存凭证失败（拒绝明文降级）: {}",
             stderr.trim()
@@ -352,13 +401,13 @@ fn macos_keychain_store(id: &str, plaintext: &str) -> AppResult<()> {
     match macos_keychain_lookup(id) {
         Ok(readback) if readback == plaintext => Ok(()),
         Ok(_) => {
-            let _ = macos_keychain_delete(id);
+            macos_keychain_delete_with_chunks(id, chunk_count);
             Err(AppError::Other(
                 "macOS 系统钥匙串凭证校验不一致（拒绝明文降级）".into(),
             ))
         }
         Err(err) => {
-            let _ = macos_keychain_delete(id);
+            macos_keychain_delete_with_chunks(id, chunk_count);
             Err(AppError::Other(format!(
                 "macOS 系统钥匙串不可用或被锁定（拒绝明文降级）: {err}"
             )))
@@ -367,7 +416,7 @@ fn macos_keychain_store(id: &str, plaintext: &str) -> AppResult<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_keychain_lookup(id: &str) -> Result<String, DecryptError> {
+fn macos_raw_lookup(account: &str) -> Result<String, DecryptError> {
     use std::process::Command;
 
     let output = Command::new("/usr/bin/security")
@@ -376,7 +425,7 @@ fn macos_keychain_lookup(id: &str) -> Result<String, DecryptError> {
             "-s",
             MACOS_KEYCHAIN_SERVICE,
             "-a",
-            id,
+            account,
             "-w",
         ])
         .output()
@@ -388,11 +437,25 @@ fn macos_keychain_lookup(id: &str) -> Result<String, DecryptError> {
             stderr.trim()
         )));
     }
-    decode_keyring_payload(&String::from_utf8_lossy(&output.stdout))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
-fn macos_keychain_delete(id: &str) -> AppResult<()> {
+fn macos_keychain_lookup(id: &str) -> Result<String, DecryptError> {
+    let raw = macos_raw_lookup(id)?;
+    let Some(count) = parse_macos_chunk_manifest(&raw)? else {
+        return decode_keyring_payload(&raw);
+    };
+    let mut joined = String::with_capacity(count * MACOS_CHUNK_SIZE);
+    for idx in 0..count {
+        let part = macos_raw_lookup(&macos_chunk_account(id, idx))?;
+        joined.push_str(part.trim_end_matches(['\r', '\n']));
+    }
+    decode_keyring_payload(&joined)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_delete_account(account: &str) -> AppResult<()> {
     use std::process::Command;
 
     let output = Command::new("/usr/bin/security")
@@ -401,7 +464,7 @@ fn macos_keychain_delete(id: &str) -> AppResult<()> {
             "-s",
             MACOS_KEYCHAIN_SERVICE,
             "-a",
-            id,
+            account,
         ])
         .output()
         .map_err(|e| AppError::Other(format!("无法访问 macOS 系统钥匙串: {e}")))?;
@@ -414,6 +477,26 @@ fn macos_keychain_delete(id: &str) -> AppResult<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keychain_delete_with_chunks(id: &str, chunk_count: usize) {
+    for idx in 0..chunk_count {
+        let _ = macos_delete_account(&macos_chunk_account(id, idx));
+    }
+    let _ = macos_delete_account(id);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keychain_delete(id: &str) -> AppResult<()> {
+    if let Ok(raw) = macos_raw_lookup(id) {
+        if let Ok(Some(count)) = parse_macos_chunk_manifest(&raw) {
+            for idx in 0..count {
+                macos_delete_account(&macos_chunk_account(id, idx))?;
+            }
+        }
+    }
+    macos_delete_account(id)
 }
 
 #[cfg(target_os = "linux")]
@@ -619,11 +702,42 @@ mod tests {
             decode_keyring_payload("not-base64!!!"),
             Err(DecryptError::Corrupted(_))
         ));
-        let script = build_macos_add_script("abc123", &encoded);
+        let (script, chunks) = build_macos_add_script("abc123", &encoded);
+        assert_eq!(chunks, 0);
         assert_eq!(
             script,
             format!("add-generic-password -U -s {MACOS_KEYCHAIN_SERVICE} -a abc123 -w {encoded}\n")
         );
+        assert_eq!(parse_macos_chunk_manifest(&encoded).unwrap(), None);
+
+        // Large payload must be chunked well below Darwin's 4096-byte `security -i` fgets buffer.
+        let large_secret = "x".repeat(4000);
+        let large_b64 = BASE64.encode(large_secret.as_bytes());
+        assert!(large_b64.len() > MACOS_CHUNK_SIZE * 2);
+        let (chunk_script, chunk_count) = build_macos_add_script("abc123", &large_b64);
+        assert_eq!(chunk_count, large_b64.len().div_ceil(MACOS_CHUNK_SIZE));
+        let lines: Vec<&str> = chunk_script.lines().collect();
+        assert_eq!(lines.len(), chunk_count + 1);
+        assert!(lines.iter().all(|line| line.len() < 2200));
+        let manifest = lines.last().unwrap().rsplit(" -w ").next().unwrap();
+        assert_eq!(parse_macos_chunk_manifest(manifest).unwrap(), Some(chunk_count));
+        assert!(lines[..chunk_count]
+            .iter()
+            .enumerate()
+            .all(|(i, l)| l.contains(&format!("-a abc123.chunk.{i} -w "))));
+        let reassembled: String = lines[..chunk_count]
+            .iter()
+            .map(|l| l.rsplit(" -w ").next().unwrap())
+            .collect();
+        assert_eq!(decode_keyring_payload(&reassembled).unwrap(), large_secret);
+        assert!(matches!(
+            parse_macos_chunk_manifest("chunked:v1:0"),
+            Err(DecryptError::Corrupted(_))
+        ));
+        assert!(matches!(
+            parse_macos_chunk_manifest("chunked:v1:99999"),
+            Err(DecryptError::Corrupted(_))
+        ));
         assert_eq!(LINUX_SECRET_APPLICATION, "craftshelf");
         assert_eq!(LINUX_SECRET_ATTR_KEY, "credential_id");
     }

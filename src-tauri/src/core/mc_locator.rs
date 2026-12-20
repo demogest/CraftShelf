@@ -333,6 +333,9 @@ pub fn detect_minecraft_dirs() -> Vec<DetectedMcDir> {
         if !path.is_dir() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        let key = normalized_path(&path);
+        #[cfg(not(target_os = "linux"))]
         let key = path.to_string_lossy().to_lowercase();
         if seen.insert(key) {
             results.push(DetectedMcDir {

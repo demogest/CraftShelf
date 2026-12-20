@@ -83,6 +83,7 @@ export default function App() {
   const [confirmBannerRestart, setConfirmBannerRestart] = useState(false);
   const [deepLinks, setDeepLinks] = useState<string[]>([]);
   const [modpackFiles, setModpackFiles] = useState<string[]>([]);
+  const [openingModpack, setOpeningModpack] = useState(false);
   const [linksReady, setLinksReady] = useState(false);
 
   const [dragging, setDragging] = useState(false);
@@ -142,7 +143,8 @@ export default function App() {
 
   useEffect(() => {
     if (!initialized || !linksReady || onboardingMode !== "idle" || linkActive ||
-        pendingModpackPreview || (!deepLinks.length && !modpackFiles.length && promptChecked)) return;
+        pendingModpackPreview || openingModpack ||
+        (!deepLinks.length && !modpackFiles.length && promptChecked)) return;
     // Some dialogs (including marketplace details) are owned by child views.
     // Wait for them to close so one Escape press never dismisses two dialogs.
     const processNext = () => {
@@ -153,7 +155,8 @@ export default function App() {
         void state.handleExternalLink(deepLinks[0]);
       } else if (modpackFiles.length) {
         setModpackFiles((queue) => queue.slice(1));
-        void state.openModpackPreview(modpackFiles[0]);
+        setOpeningModpack(true);
+        void state.openModpackPreview(modpackFiles[0]).finally(() => setOpeningModpack(false));
       } else {
         state.checkStartupProtocolPrompt();
       }
@@ -166,7 +169,7 @@ export default function App() {
     });
     observer.observe(document.body, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, deepLinks, modpackFiles, promptChecked]);
+  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, openingModpack, deepLinks, modpackFiles, promptChecked]);
 
   // Refresh mod lists when background startup metadata/icon cache upgrade finishes
   useEffect(() => {

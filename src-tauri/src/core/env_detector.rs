@@ -478,6 +478,9 @@ pub fn detect_java_runtimes_with_managed(
         let Ok(canonical) = fs::canonicalize(&path) else {
             continue;
         };
+        #[cfg(target_os = "linux")]
+        let key = display_path(&canonical);
+        #[cfg(not(target_os = "linux"))]
         let key = display_path(&canonical).to_lowercase();
         if seen.contains(&key) {
             continue;
@@ -549,13 +552,15 @@ pub(crate) fn java_scan_roots_for_platform(
                     "用户 JVM",
                     4,
                 ));
+                // macOS official launcher runtime nesting reaches depth 8:
+                // runtime/<comp>/mac-os-arm64/<comp>/jre.bundle/Contents/Home/bin/java
                 roots.push((
                     home.join("Library")
                         .join("Application Support")
                         .join("minecraft")
                         .join("runtime"),
                     ".minecraft 内置",
-                    4,
+                    7,
                 ));
                 roots.push((
                     home.join("Library")
@@ -647,9 +652,17 @@ fn scan_java_root(root: &Path, label: &str, max_depth: usize, out: &mut Vec<(Pat
         .into_iter()
         .filter_map(|e| e.ok())
     {
-        if entry.file_type().is_file() {
+        let ft = entry.file_type();
+        // `follow_links(false)` yields `is_file() == false` for symlinked `java` binaries
+        // common in Homebrew and Linux /usr/lib/jvm layouts.
+        if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
             if let Some(name) = entry.file_name().to_str() {
-                if name.eq_ignore_ascii_case(JAVA_BIN) {
+                let matched = if cfg!(windows) {
+                    name.eq_ignore_ascii_case(JAVA_BIN)
+                } else {
+                    name == JAVA_BIN
+                };
+                if matched {
                     out.push((entry.into_path(), label.to_string()));
                 }
             }
@@ -1021,6 +1034,17 @@ mod detection_regressions {
         assert!(mac_paths
             .iter()
             .any(|p| p == "/Users/player/Library/Application Support/minecraft/runtime"));
+        let mac_mc_runtime = mac_roots
+            .iter()
+            .find(|(p, _, _)| {
+                p.to_string_lossy().replace('\\', "/")
+                    == "/Users/player/Library/Application Support/minecraft/runtime"
+            })
+            .expect("macOS official launcher runtime root missing");
+        assert!(
+            mac_mc_runtime.2 + 2 >= 8,
+            "macOS jre.bundle/Contents/Home/bin/java requires walk depth >= 8"
+        );
 
         let lhome = Path::new("/home/player");
         let ldata = Path::new("/home/player/.local/share");

@@ -68,7 +68,9 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            libsecret-tools
+            libsecret-tools \
+            patchelf \
+            libfuse2
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -103,6 +105,7 @@ jobs:
           } else {
             pwsh -NoProfile -File scripts/check-version.ps1
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install frontend dependencies
         run: npm ci
@@ -136,6 +139,7 @@ jobs:
 
       - name: Build Tauri application and verify packaging
         env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
         run: |

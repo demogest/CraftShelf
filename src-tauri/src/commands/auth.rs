@@ -83,6 +83,12 @@ pub fn delete_account(
     if let Some(removed) = state.db.delete_account(account_id.trim())? {
         if removed.account_type == "microsoft" {
             state.storage.remove_avatar(&removed.uuid);
+            if let Some(enc) = removed.ms_refresh_token_enc.as_deref() {
+                let _ = crate::core::auth_crypto::delete_secret(enc);
+            }
+            if let Some(enc) = removed.mc_access_token_enc.as_deref() {
+                let _ = crate::core::auth_crypto::delete_secret(enc);
+            }
         }
     }
     build_summaries(&state)

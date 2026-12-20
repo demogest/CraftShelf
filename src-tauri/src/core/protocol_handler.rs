@@ -26,19 +26,58 @@ pub fn is_mrpack_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mrpack"))
 }
 
-fn resolve_mrpack_arg(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let trimmed = arg.trim();
-    if trimmed.is_empty() || trimmed.contains("://") {
+fn decode_local_file_url(arg: &str) -> Option<PathBuf> {
+    if arg.len() < 7 || !arg[..7].eq_ignore_ascii_case("file://") {
         return None;
     }
-    let raw = PathBuf::from(trimmed);
-    let candidate = if raw.is_relative() {
-        match cwd {
-            Some(base) => base.join(&raw),
-            None => raw,
-        }
+    let rest = &arg[7..];
+    // Accept only empty host (`file:///...`) or `localhost` (`file://localhost/...`).
+    let encoded_path = if rest.starts_with('/') {
+        rest
+    } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        &rest[9..]
     } else {
-        raw
+        return None;
+    };
+    let decoded = percent_encoding::percent_decode_str(encoded_path)
+        .decode_utf8()
+        .ok()?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    #[cfg(windows)]
+    let path_str = {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            &decoded[1..]
+        } else {
+            &decoded
+        }
+    };
+    #[cfg(not(windows))]
+    let path_str = decoded.as_ref();
+    Some(PathBuf::from(path_str))
+}
+
+fn resolve_mrpack_arg(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(file_path) = decode_local_file_url(trimmed) {
+        file_path
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        let raw = PathBuf::from(trimmed);
+        if raw.is_relative() {
+            match cwd {
+                Some(base) => base.join(&raw),
+                None => raw,
+            }
+        } else {
+            raw
+        }
     };
     if !is_mrpack_extension(&candidate) || !candidate.is_file() {
         return None;
@@ -468,7 +507,11 @@ mod registry {
             Action::Unregister => {
                 if matches!(state, "registered_current" | "registered_stale") {
                     let backup = MrpackBackup::load(db)?;
-                    if let Some(prev_pid) = backup.progid.as_deref() {
+                    if let Some(prev_pid) = backup
+                        .progid
+                        .as_deref()
+                        .filter(|pid| !pid.eq_ignore_ascii_case(MRPACK_PROGID))
+                    {
                         let (ext_key, _) = root.create_subkey(MRPACK_EXT_KEY)?;
                         ext_key.set_value("", &prev_pid)?;
                         if let Some(ct) = backup.content_type.as_deref() {
@@ -851,7 +894,9 @@ MimeType={mime_line}\n",
                 } else {
                     fs::write(&desktop_path, render_desktop_entry(&exe, &mime_types))?;
                 }
-                if target == MRPACK_SCHEME {
+                if target == MRPACK_SCHEME
+                    && matches!(state, "registered_current" | "registered_stale")
+                {
                     let _ = fs::remove_file(&mime_pkg_path);
                     if let Some(mime_root) = mime_pkg_path.parent().and_then(|p| p.parent()) {
                         let _ = Command::new("update-mime-database").arg(mime_root).output();
@@ -860,7 +905,10 @@ MimeType={mime_line}\n",
                 let _ = Command::new("update-desktop-database").arg(&apps_dir).output();
                 if matches!(state, "registered_current" | "registered_stale") {
                     if let Some(prev) = db.get_setting(&backup_key)? {
-                        let _ = set_default_desktop(&prev, mime);
+                        let prev = prev.trim();
+                        if !prev.is_empty() && prev != DESKTOP_ID {
+                            set_default_desktop(prev, mime)?;
+                        }
                     }
                 }
                 db.set_setting(&backup_key, None)?;
@@ -962,6 +1010,34 @@ mod tests {
             deep_payload,
             Some(LaunchPayload::DeepLink("modrinth://version/abc".into()))
         );
+
+        // Local file:// URIs (passed by Linux desktop environments via `%u`) must resolve cleanly.
+        let spaced = tmp.path().join("my cool pack.mrpack");
+        std::fs::write(&spaced, b"dummy").unwrap();
+        let spaced_raw = display_path(&spaced).replace('\\', "/");
+        let url_path = if spaced_raw.starts_with('/') {
+            spaced_raw
+        } else {
+            format!("/{spaced_raw}")
+        };
+        let encoded_url = format!("file://{url_path}", url_path = url_path.replace(' ', "%20"));
+        let from_url = extract_modpack_file_from_args([encoded_url])
+            .expect("should resolve percent-encoded local file:// .mrpack URL");
+        assert!(is_mrpack_extension(&from_url));
+        let localhost_url = format!(
+            "file://localhost{}",
+            url_path.replace(' ', "%20")
+        );
+        assert!(extract_modpack_file_from_args([localhost_url]).is_some());
+        assert!(decode_local_file_url("file://remote.example/share/pack.mrpack").is_none());
+        assert!(decode_local_file_url("file:///tmp/%00bad.mrpack").is_none());
+        let zip_raw = display_path(&zip).replace('\\', "/");
+        let zip_url_path = if zip_raw.starts_with('/') {
+            zip_raw
+        } else {
+            format!("/{zip_raw}")
+        };
+        assert!(extract_modpack_file_from_args([format!("file://{zip_url_path}")]).is_none());
     }
 
     #[test]
