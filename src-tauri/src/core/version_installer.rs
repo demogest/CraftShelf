@@ -869,7 +869,9 @@ pub(crate) async fn fetch_single_addon_options(
         normalized.as_str(),
         "fabric" | "quilt" | "forge" | "neoforge" | "optifine"
     ) {
-        return Err(AppError::InvalidInput(format!("不支持的加载器类型：{kind}")));
+        return Err(AppError::InvalidInput(format!(
+            "不支持的加载器类型：{kind}"
+        )));
     }
     let client = catalog_client(scheduler)?;
     validate_version_id(mc_version)?;
@@ -4209,7 +4211,10 @@ mod installer_regressions {
             "neoforge: neoforge 503",
             "optifine: optifine reset",
         ] {
-            assert!(detail.contains(expected), "missing `{expected}` in {detail}");
+            assert!(
+                detail.contains(expected),
+                "missing `{expected}` in {detail}"
+            );
         }
 
         // Single-loader helper validates kind early

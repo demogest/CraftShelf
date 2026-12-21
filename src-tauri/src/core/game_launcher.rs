@@ -1486,13 +1486,12 @@ where
         Some(doc) => doc,
         None => {
             ctx.checkpoint().await?;
-            let versions = match installer::fetch_mc_versions(&client, mirror, Some((ctx, root)))
-                .await
-            {
-                Ok(v) => v,
-                Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
-                Err(_) => return Ok(false),
-            };
+            let versions =
+                match installer::fetch_mc_versions(&client, mirror, Some((ctx, root))).await {
+                    Ok(v) => v,
+                    Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
+                    Err(_) => return Ok(false),
+                };
             let Some(entry) = versions.into_iter().find(|v| v.id == mc_ver) else {
                 return Ok(false);
             };
@@ -3800,7 +3799,11 @@ mod launcher_regressions {
 
         let bmcl_urls = candidate_library_urls(&lib, rel, "bmclapi");
         let unique_bmcl: HashSet<&String> = bmcl_urls.iter().collect();
-        assert_eq!(unique_bmcl.len(), bmcl_urls.len(), "bmclapi urls must be deduplicated");
+        assert_eq!(
+            unique_bmcl.len(),
+            bmcl_urls.len(),
+            "bmclapi urls must be deduplicated"
+        );
         assert_eq!(
             bmcl_urls[..4],
             [

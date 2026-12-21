@@ -9,9 +9,9 @@ use crate::core::java_config::{
     adoptium_latest_assets_url, candidate_arches_for_host, domestic_zip_urls_for_release,
     find_java_version_spec, managed_subdir_name, mc_hint_for_java, normalize_adoptium_arch_label,
     trusted_java_download_host, ustc_releases_dir_url, validate_image_type, validate_major_version,
-    DEFAULT_RUNTIMES_SUBDIR, HTTP_USER_AGENT, JAVA_VENDOR_ADOPTIUM,
-    MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE, METADATA_CONNECT_TIMEOUT, METADATA_REQUEST_TIMEOUT,
-    MIRROR_BMCLAPI, PROGRESS_THROTTLE_MS, SETTING_DEFAULT_JAVA_PATH, SETTING_JAVA_INSTALL_DIR,
+    DEFAULT_RUNTIMES_SUBDIR, HTTP_USER_AGENT, JAVA_VENDOR_ADOPTIUM, MANAGED_JAVA_MARKER,
+    MANAGED_JAVA_SOURCE, METADATA_CONNECT_TIMEOUT, METADATA_REQUEST_TIMEOUT, MIRROR_BMCLAPI,
+    PROGRESS_THROTTLE_MS, SETTING_DEFAULT_JAVA_PATH, SETTING_JAVA_INSTALL_DIR,
     SOURCE_LABEL_ADOPTIUM, SOURCE_LABEL_CHINA_MIRRORS, SOURCE_LABEL_TUNA, SOURCE_LABEL_USTC,
     SUPPORTED_JAVA_SPECS, TASK_INSTALL_JAVA,
 };
@@ -570,9 +570,7 @@ pub async fn fetch_remote_java_releases(
         mirror,
     )
     .await;
-    let api_available = probes
-        .iter()
-        .any(|p| p.id == "adoptium_api" && p.reachable);
+    let api_available = probes.iter().any(|p| p.id == "adoptium_api" && p.reachable);
     let order: &[JavaSourceKind] = if api_available {
         &JAVA_SOURCES
     } else {
@@ -976,9 +974,7 @@ where
     )
     .await;
     ctx.checkpoint().await?;
-    let api_available = probes
-        .iter()
-        .any(|p| p.id == "adoptium_api" && p.reachable);
+    let api_available = probes.iter().any(|p| p.id == "adoptium_api" && p.reachable);
     let source_order: [JavaSourceKind; 2] = if api_available {
         JAVA_SOURCES
     } else {
