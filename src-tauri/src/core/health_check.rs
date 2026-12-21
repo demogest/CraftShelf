@@ -803,7 +803,7 @@ mod tests {
             .join("bin")
             .join(if cfg!(windows) { "java.exe" } else { "java" });
         fs::write(&exe, []).unwrap();
-        env_detector::display_path(&exe)
+        env_detector::display_path(&fs::canonicalize(&exe).unwrap())
     }
 
     impl Fixture {
