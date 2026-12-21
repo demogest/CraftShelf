@@ -129,7 +129,10 @@ impl StagedInstall {
                     &req.project_id,
                     &req.version_id,
                 ) {
-                    eprintln!("记录非模组资源来源失败 ({}): {err}", installed_path.display());
+                    eprintln!(
+                        "记录非模组资源来源失败 ({}): {err}",
+                        installed_path.display()
+                    );
                 }
             }
             return Ok(None);
