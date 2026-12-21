@@ -1,6 +1,6 @@
 use crate::core::dep_resolver::exact_manifest_aliases;
 use crate::models::{ModDependency, ModInfo, ModLoader, PresetIssue, PresetModItem};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const BUILTIN_DEP_IDS: &[&str] = &[
     "minecraft",
@@ -398,7 +398,7 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
     }
 
     // 3. Detect missing mandatory dependencies among enabled mods
-    let mut providers: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+    let mut providers: HashMap<String, Vec<(&str, &PresetModItem)>> = HashMap::new();
     for m in &enabled_mods {
         let info = &m.mod_info;
         if info.loader == ModLoader::Unknown
@@ -409,14 +409,14 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
         providers
             .entry(info.mod_id.to_ascii_lowercase())
             .or_default()
-            .push((&info.version, &m.mod_hash));
+            .push((&info.version, m));
         for dep in info.dependencies.iter().filter(|d| {
             d.kind == "provides" && dep_applies_to_target(info, d, preset_loader, has_connector)
         }) {
             providers
                 .entry(dep.mod_id.to_ascii_lowercase())
                 .or_default()
-                .push((&dep.version_range, &m.mod_hash));
+                .push((&dep.version_range, m));
         }
     }
     let mut missing_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -459,7 +459,7 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
                             item.mod_info.name, dep.mod_id, dep.version_range, versions
                         ),
                         mod_hashes: std::iter::once(item.mod_hash.clone())
-                            .chain(found.iter().map(|p| p.1.to_owned()))
+                            .chain(found.iter().map(|p| p.1.mod_hash.clone()))
                             .collect(),
                     });
                 }
@@ -492,5 +492,203 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
         }
     }
 
+    // 4. Check explicit incompatibilities against actual providers only. An aggregate
+    // Fabric API jar alone isn't evidence that a particular component is present.
+    let mut reported = HashSet::new();
+    for item in &enabled_mods {
+        let info = &item.mod_info;
+        if info.loader != ModLoader::Unknown
+            && !mod_compatible_with_target(info, preset_loader, has_connector)
+        {
+            continue;
+        }
+        for dep in &info.dependencies {
+            let (severity, kind, relation) = match dep.kind.as_str() {
+                "breaks" | "incompatible" => ("error", "mod_conflict", "声明不兼容"),
+                "conflicts" | "discouraged" => ("warning", "mod_discouraged", "不建议同时使用"),
+                _ => continue,
+            };
+            let id = dep.mod_id.trim();
+            if id.is_empty()
+                || runtime_id(id)
+                || !dep_applies_to_target(info, dep, preset_loader, has_connector)
+            {
+                continue;
+            }
+            let range = dep.version_range.trim();
+            let targets = exact_manifest_aliases(id)
+                .into_iter()
+                .filter_map(|alias| providers.get(&alias))
+                .flatten();
+            for &(ver, target) in targets {
+                let source_hash = item.mod_hash.as_str();
+                let target_hash = target.mod_hash.as_str();
+                // Bare Maven versions are exact here. The soft requirement rule
+                // for positive dependencies would incorrectly match every version.
+                if source_hash == target_hash
+                    || (!matches!(range, "" | "*") && version_matches(ver, range) != Some(true))
+                {
+                    continue;
+                }
+                let pair = (
+                    source_hash.min(target_hash),
+                    source_hash.max(target_hash),
+                    kind,
+                );
+                if !reported.insert(pair) {
+                    continue;
+                }
+                let constraint = if range.is_empty() { "*" } else { range };
+                issues.push(PresetIssue {
+                    severity: severity.into(),
+                    kind: kind.into(),
+                    message: format!(
+                        "{} 与 {}（`{id}` {ver}）{relation}（约束：{constraint}）",
+                        info.name, target.mod_info.name
+                    ),
+                    mod_hashes: vec![item.mod_hash.clone(), target.mod_hash.clone()],
+                });
+            }
+        }
+    }
+
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, version: &str, loader: ModLoader) -> PresetModItem {
+        let mut info =
+            crate::core::mod_parser::parse_mod_from_bytes(&[], id.into(), "test.jar").info;
+        info.mod_id = id.into();
+        info.name = format!("Mod {id}");
+        info.version = version.into();
+        info.loader = loader;
+        PresetModItem {
+            preset_id: "test".into(),
+            mod_hash: id.into(),
+            file_name: format!("{id}.jar"),
+            enabled: true,
+            added_at: String::new(),
+            mod_info: info,
+        }
+    }
+
+    fn dep(id: &str, kind: &str, range: &str) -> ModDependency {
+        ModDependency {
+            mod_id: id.into(),
+            kind: kind.into(),
+            version_range: range.into(),
+            mandatory: matches!(kind, "breaks" | "incompatible"),
+            loader: None,
+        }
+    }
+
+    #[test]
+    fn fabric_breaks_only_flags_matching_enabled_versions() {
+        let mut a = item("alpha", "1", ModLoader::Fabric);
+        a.mod_info
+            .dependencies
+            .push(dep("beta", "breaks", ">=2 <3 || 4"));
+        let mut mods = [a, item("beta", "2.5", ModLoader::Fabric)];
+        let issues = analyze_preset("fabric", &mods);
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.kind, "mod_conflict");
+        assert_eq!(issue.severity, "error");
+        assert_eq!(issue.mod_hashes, ["alpha", "beta"]);
+        for part in ["Mod alpha", "Mod beta", "`beta`", "2.5", ">=2 <3 || 4"] {
+            assert!(issue.message.contains(part));
+        }
+        mods[1].enabled = false;
+        assert!(analyze_preset("fabric", &mods).is_empty());
+        mods[1].enabled = true;
+        for ver in ["3", "unparseable"] {
+            mods[1].mod_info.version = ver.into();
+            assert!(analyze_preset("fabric", &mods).is_empty());
+        }
+    }
+
+    #[test]
+    fn reciprocal_declarations_deduplicate_per_severity() {
+        let mut a = item("a", "1", ModLoader::Fabric);
+        let mut b = item("b", "2", ModLoader::Fabric);
+        a.mod_info.dependencies = vec![dep("b", "breaks", "*"), dep("b", "conflicts", "*")];
+        b.mod_info.dependencies = vec![dep("a", "breaks", "*"), dep("a", "conflicts", "*")];
+        let issues = analyze_preset("fabric", &[b, a]);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].kind, "mod_conflict");
+        assert_eq!(issues[1].kind, "mod_discouraged");
+        assert_eq!(issues[1].severity, "warning");
+    }
+
+    #[test]
+    fn neoforge_conflicts_use_exact_bare_versions_and_maven_intervals() {
+        let mut a = item("a", "1", ModLoader::Neoforge);
+        a.mod_info.dependencies = vec![
+            dep("b", "incompatible", "1.0.0"),
+            dep("b", "discouraged", "[1.0,2.0)"),
+        ];
+        let mut mods = [a, item("b", "1.5", ModLoader::Neoforge)];
+        let issues = analyze_preset("neoforge", &mods);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "mod_discouraged");
+        assert_eq!(issues[0].severity, "warning");
+        mods[1].mod_info.version = "2.0".into();
+        assert!(analyze_preset("neoforge", &mods).is_empty());
+        for (ver, range) in [("1.0.0", "1.0.0"), ("unknown", " "), ("unknown", "*")] {
+            mods[1].mod_info.version = ver.into();
+            mods[0].mod_info.dependencies[0].version_range = range.into();
+            let issues = analyze_preset("neoforge", &mods);
+            assert_eq!(issues[0].kind, "mod_conflict");
+            assert_eq!(issues[0].severity, "error");
+        }
+    }
+
+    #[test]
+    fn conflicts_check_provided_versions_but_ignore_self_runtime_and_aggregate_fallback() {
+        let mut a = item("a", "1", ModLoader::Fabric);
+        a.mod_info.dependencies = vec![
+            dep("lib-name", "provides", "2"),
+            dep("lib-name", "breaks", "2"),
+            dep("minecraft", "breaks", "*"),
+            dep("fabric-api-base", "breaks", "*"),
+        ];
+        let mut mods = [a, item("fabric-api", "1", ModLoader::Fabric)];
+        mods[1]
+            .mod_info
+            .dependencies
+            .push(dep("minecraft", "provides", "1"));
+        assert!(analyze_preset("fabric", &mods).is_empty());
+        mods[1]
+            .mod_info
+            .dependencies
+            .push(dep("lib_name", "provides", "2"));
+        let issues = analyze_preset("fabric", &mods);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].mod_hashes, ["a", "fabric-api"]);
+    }
+
+    #[test]
+    fn connector_uses_bridged_fabric_conflicts_but_prefers_native_manifest() {
+        let mut a = item("a", "1", ModLoader::Fabric);
+        let mut conflict = dep("b", "breaks", "*");
+        conflict.loader = Some("fabric".into());
+        a.mod_info.dependencies.push(conflict);
+        let mut mods = [
+            a,
+            item("b", "1", ModLoader::Neoforge),
+            item("connector", "1", ModLoader::Neoforge),
+        ];
+        let issues = analyze_preset("neoforge", &mods);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "mod_conflict");
+        let without = analyze_preset("neoforge", &mods[..2]);
+        assert_eq!(without.len(), 1);
+        assert_eq!(without[0].kind, "loader_mismatch");
+        mods[0].mod_info.supported_loaders.push(ModLoader::Neoforge);
+        assert!(analyze_preset("neoforge", &mods).is_empty());
+    }
 }

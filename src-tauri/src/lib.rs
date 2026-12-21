@@ -174,6 +174,21 @@ pub fn run() {
             let tasks_state_path = storage_arc.data_dir().join("tasks_state.json");
             let _ = task_manager.load_resumable_state(&tasks_state_path, 7 * 86_400);
             crate::core::marketplace::cleanup_stale_tmp_modpacks(&storage_arc);
+            // Recover any modpack 3-way upgrade interrupted by power loss or process termination
+            match crate::core::modpack::upgrade::recover_interrupted_modpack_upgrades(
+                storage_arc.data_dir(),
+            ) {
+                Ok(recovered) if !recovered.is_empty() => {
+                    eprintln!(
+                        "[CraftShelf] 启动时已自动恢复 {} 个未完成的整合包升级事务",
+                        recovered.len()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[CraftShelf] 恢复未完成的整合包升级日志失败: {err}");
+                }
+                _ => {}
+            }
             // Clean up any leftover portable self-update temporary / backup binaries from a prior update
             crate::core::app_updater::cleanup_stale_update_artifacts();
 
@@ -262,6 +277,12 @@ pub fn run() {
             commands::assets::import_instance_assets,
             commands::assets::list_world_saves_detailed,
             commands::assets::backup_world_save,
+            commands::assets::get_world_backup_vault_config,
+            commands::assets::set_world_backup_vault_dir,
+            commands::assets::list_vault_world_backups,
+            commands::assets::backup_world_to_vault,
+            commands::assets::restore_vault_world_backup,
+            commands::assets::delete_vault_world_backup,
             commands::assets::list_world_save_backups,
             commands::assets::restore_world_save_backup,
             commands::assets::delete_world_save,
@@ -309,6 +330,17 @@ pub fn run() {
             commands::tasks::dismiss_task,
             commands::tasks::clear_completed_tasks,
             commands::tasks::retry_task_failed_item,
+            commands::health::check_instance_health,
+            commands::health::apply_health_fix_plan,
+            commands::health::repair_version_assets,
+            commands::bisect::start_mod_bisect,
+            commands::bisect::get_mod_bisect_session,
+            commands::bisect::record_mod_bisect_verdict,
+            commands::bisect::undo_mod_bisect_step,
+            commands::bisect::finish_mod_bisect_session,
+            commands::bisect::disable_bisect_culprits,
+            commands::asset_updates::check_instance_asset_updates,
+            commands::asset_updates::apply_instance_asset_updates,
             commands::launch::get_launch_profile,
             commands::launch::save_launch_profile,
             commands::launch::launch_game,
@@ -320,6 +352,14 @@ pub fn run() {
             commands::mods::import_jar_files,
             commands::mods::delete_library_mods,
             commands::mods::gc_orphan_mods,
+            commands::cas::audit_cas_integrity,
+            commands::cas::quarantine_corrupted_blobs,
+            commands::cas::repair_corrupted_blobs,
+            commands::cas::preview_cas_gc,
+            commands::cas::execute_cas_gc,
+            commands::cas::retry_failed_cas_deletions,
+            commands::cas::get_preset_sync_mode,
+            commands::cas::set_preset_sync_mode,
             commands::presets::list_presets,
             commands::presets::get_preset_detail,
             commands::presets::create_preset,
@@ -370,6 +410,7 @@ pub fn run() {
             commands::versions::list_installed_versions,
             commands::versions::rename_game_version,
             commands::versions::delete_game_version,
+            commands::versions::delete_game_version_safe,
             commands::versions::fetch_remote_mc_versions,
             commands::versions::fetch_remote_addons,
             commands::versions::install_game_version,

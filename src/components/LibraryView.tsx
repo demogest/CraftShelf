@@ -1,5 +1,5 @@
 import {
-  AlertTriangle,
+  Activity,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -8,13 +8,11 @@ import {
   FolderPlus,
   Info,
   Layers,
-  Loader2,
   Package,
   Plus,
   Search,
   Trash2,
   Unlink,
-  X,
 } from "lucide-react";
 import {
   useCallback,
@@ -28,12 +26,15 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/tauri";
-import { useEscapeKey } from "../hooks/useEscapeKey";
+import { tCas } from "../i18n/domains/cas";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { ModInfo } from "../types";
+import { getErrorMessage } from "../utils/errors";
 import { formatBytes, getLoaderStyle } from "../utils/format";
 import { ModIcon } from "./ModIcon";
 import { PageHeader } from "./layout/PageHeader";
+import { CasGovernanceModal } from "./modals/CasGovernanceModal";
 import { openContextMenu } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 import { VirtualList, type VirtualListHandle } from "./ui/VirtualList";
@@ -56,17 +57,16 @@ export function LibraryView() {
   const setSelectedMod = useAppStore((s) => s.setSelectedMod);
   const setVisibleModHashes = useAppStore((s) => s.setVisibleModHashes);
   const importJars = useAppStore((s) => s.importJars);
-  const gcOrphans = useAppStore((s) => s.gcOrphans);
+  const refreshAll = useAppStore((s) => s.refreshAll);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const { locale } = useTranslation();
+  const [casTab, setCasTab] = useState<"audit" | "gc" | null>(null);
 
   const [query, setQuery] = useState("");
   const [loaderFilter, setLoaderFilter] = useState("all");
   const [onlyOrphans, setOnlyOrphans] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
-  const [showGcModal, setShowGcModal] = useState(false);
-  const [cleaningOrphans, setCleaningOrphans] = useState(false);
-  const gcCancelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const gcPrevFocusRef = useRef<HTMLElement | null>(null);
 
   // Reference presets popover state
   const [refPopover, setRefPopover] = useState<RefPopoverState | null>(null);
@@ -75,39 +75,14 @@ export function LibraryView() {
   const refTriggerEl = useRef<HTMLButtonElement | null>(null);
   const virtualListRef = useRef<VirtualListHandle | null>(null);
 
-  const orphanMods = useMemo(
-    () => libraryMods.filter((m) => m.presetCount === 0),
+  const orphanCount = useMemo(
+    () => libraryMods.filter((m) => m.presetCount === 0).length,
     [libraryMods],
-  );
-  const orphanCount = orphanMods.length;
-  const orphanBytes = useMemo(
-    () => orphanMods.reduce((sum, m) => sum + m.fileSize, 0),
-    [orphanMods],
   );
   const totalBytes = useMemo(
     () => libraryMods.reduce((sum, m) => sum + m.fileSize, 0),
     [libraryMods],
   );
-
-  useEscapeKey(() => setShowGcModal(false), !showGcModal || cleaningOrphans);
-
-  // Auto-focus Cancel button when GC modal opens and restore previous focus on close
-  useEffect(() => {
-    if (!showGcModal) return;
-    gcPrevFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const rafId = window.requestAnimationFrame(() => {
-      gcCancelBtnRef.current?.focus();
-    });
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      const prev = gcPrevFocusRef.current;
-      gcPrevFocusRef.current = null;
-      if (prev && prev.isConnected) {
-        window.requestAnimationFrame(() => prev.focus());
-      }
-    };
-  }, [showGcModal]);
 
   // Close reference popover on outside click, Escape, scroll, or resize
   useEffect(() => {
@@ -232,18 +207,6 @@ export function LibraryView() {
     return () => setVisibleModHashes([]);
   }, [setVisibleModHashes]);
 
-  const handleConfirmGcOrphans = async () => {
-    setCleaningOrphans(true);
-    try {
-      const ok = await gcOrphans();
-      if (ok) {
-        setShowGcModal(false);
-      }
-    } finally {
-      setCleaningOrphans(false);
-    }
-  };
-
   const handleImportToLibrary = async () => {
     const paths = await api.pickJarFiles();
     if (paths.length > 0) {
@@ -318,26 +281,14 @@ export function LibraryView() {
         }
         actions={
           <>
-            <Tooltip
-              content={
-                orphanCount === 0
-                  ? "没有未被任何预设引用的文件"
-                  : `预览并清理 ${orphanCount} 个未引用缓存文件（预计释放 ${formatBytes(orphanBytes)}）`
-              }
-            >
-              <span className="inline-flex">
-                <button
-                  type="button"
-                  onClick={() => setShowGcModal(true)}
-                  disabled={orphanCount === 0}
-                  className="btn btn-secondary enabled:hover:bg-rose-500/10 enabled:hover:border-rose-500/30 enabled:hover:text-[var(--danger)]"
-                >
-                  <Trash2 />
-                  预览清理
-                  <span className="tabular-nums opacity-75">({orphanCount})</span>
-                </button>
-              </span>
-            </Tooltip>
+            <button type="button" onClick={() => setCasTab("audit")} className="btn btn-secondary">
+              <Activity />
+              {tCas(locale, "title")}
+            </button>
+            <button type="button" onClick={() => setCasTab("gc")} className="btn btn-secondary">
+              <Trash2 />
+              {tCas(locale, "shortcut")}
+            </button>
 
             <Tooltip content="选择本地 .jar 文件导入中央模组库（不加入任何预设）">
               <button
@@ -675,111 +626,16 @@ export function LibraryView() {
           document.body,
         )}
 
-      {/* Safe Orphan Cleanup Preview Modal */}
-      {showGcModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="gc-orphans-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !cleaningOrphans) {
-              setShowGcModal(false);
-            }
+      {casTab && (
+        <CasGovernanceModal
+          initialTab={casTab}
+          onClose={() => setCasTab(null)}
+          onMutated={() => {
+            void refreshAll().catch((error) =>
+              pushToast("error", tCas(locale, "refreshFailed", { error: getErrorMessage(error) })),
+            );
           }}
-          className="modal-backdrop"
-        >
-          <div className="modal-panel max-w-lg">
-            <div className="modal-header">
-              <div className="flex items-start gap-3 min-w-0">
-                <div className="modal-icon bg-rose-500/12 text-[var(--danger)] border-rose-500/25">
-                  <Trash2 />
-                </div>
-                <div className="min-w-0">
-                  <h2 id="gc-orphans-title" className="modal-title">
-                    清理未引用模组
-                  </h2>
-                  <p className="modal-subtitle">
-                    将永久删除 {orphanCount} 个文件，预计释放 {formatBytes(orphanBytes)} 磁盘空间
-                  </p>
-                </div>
-              </div>
-              <Tooltip content="关闭 (Esc)" side="bottom">
-                <button
-                  type="button"
-                  aria-label="关闭"
-                  disabled={cleaningOrphans}
-                  onClick={() => setShowGcModal(false)}
-                  className="modal-close"
-                >
-                  <X />
-                </button>
-              </Tooltip>
-            </div>
-
-            <div className="modal-body space-y-3">
-              <div className="callout callout-warning text-xs leading-relaxed">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  将清理整个模组库，忽略当前搜索和筛选条件。以下文件将从磁盘永久删除，无法撤销。
-                </span>
-              </div>
-
-              {orphanMods.length === 0 ? (
-                <p className="py-6 text-center text-xs text-[var(--text-muted)]">
-                  当前没有未引用的模组文件。
-                </p>
-              ) : (
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] divide-y divide-[var(--border-subtle)] max-h-64 overflow-y-auto">
-                  {orphanMods.map((mod) => (
-                    <div
-                      key={mod.hash}
-                      className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <ModIcon hash={mod.hash} name={mod.name} hasIcon={mod.hasIcon} size="xs" />
-                        <div className="min-w-0">
-                          <div className="font-medium text-[var(--text-primary)] truncate" title={mod.name}>
-                            {mod.name}
-                          </div>
-                          <div
-                            className="text-[11px] font-mono text-[var(--text-muted)] truncate"
-                            title={mod.defaultFileName}
-                          >
-                            {mod.defaultFileName}
-                          </div>
-                        </div>
-                      </div>
-                      <span className="shrink-0 text-[11px] text-[var(--text-muted)] tabular-nums">
-                        {formatBytes(mod.fileSize)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="modal-footer flex items-center justify-end gap-2">
-              <button
-                ref={gcCancelBtnRef}
-                type="button"
-                disabled={cleaningOrphans}
-                onClick={() => setShowGcModal(false)}
-                className="btn btn-secondary"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={cleaningOrphans || orphanCount === 0}
-                onClick={() => void handleConfirmGcOrphans()}
-                className="btn btn-danger"
-              >
-                {cleaningOrphans ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                {cleaningOrphans ? "正在清理..." : `确认永久删除 (${orphanCount})`}
-              </button>
-            </div>
-          </div>
-        </div>
+        />
       )}
     </div>
   );

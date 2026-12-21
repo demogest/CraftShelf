@@ -705,13 +705,239 @@ pub(crate) fn preview_modpack_upgrade(
     Ok(plan.preview)
 }
 
-// A file is never written in place (game files may be hard-linked to CAS).
-// Keep the originals until the matching SQLite transaction has committed.
-#[derive(Default)]
-pub(crate) struct Journal {
-    undo: Vec<(PathBuf, Option<PathBuf>)>,
+// Changes are published by rename, never by writing through a possible CAS hard link.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Stage {
+    Applying,
+    Committing,
 }
+
+#[derive(Serialize, Deserialize)]
+struct UndoFile {
+    rel_path: String,
+    backup_file: Option<String>,
+    existed_before: bool,
+    original_hash: Option<String>,
+    target_hash: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    journal_id: String,
+    version_dir: PathBuf,
+    preset_id: String,
+    snapshot_id: String,
+    created_at: String,
+    stage: Stage,
+    installed_id: String,
+    previous_revision: String,
+    target_revision: String,
+    files: Vec<UndoFile>,
+    created_dirs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveredModpackUpgrade {
+    pub journal_id: String,
+    pub version_dir: PathBuf,
+    pub preset_id: String,
+    pub snapshot_id: String,
+    pub rolled_back: bool,
+}
+
+struct Pending {
+    manifest: Manifest,
+    path: PathBuf,
+    backups: PathBuf,
+}
+
+fn sync_dir(dir: &Path) -> AppResult<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir; // Windows does not support FlushFileBuffers on a directory.
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> AppResult<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+fn copy_verified(src: &Path, dest: &Path, expected: &str) -> AppResult<()> {
+    let mut out = fs::File::create_new(dest)?;
+    std::io::copy(&mut fs::File::open(src)?, &mut out)?;
+    out.sync_all()?;
+    drop(out);
+    if file_hash(dest)?.as_deref() != Some(expected) {
+        return Err(AppError::Other("暂存文件校验失败".into()));
+    }
+    Ok(())
+}
+
+impl Pending {
+    fn new(data_dir: &Path, manifest: Manifest) -> AppResult<Self> {
+        let id = &manifest.journal_id;
+        if Uuid::try_parse(id).is_err() {
+            return Err(AppError::InvalidInput("升级日志 ID 无效".into()));
+        }
+        let path = safe_join(data_dir, &format!("journals/modpack_upgrade_{id}.json"))?;
+        let backups = safe_join(data_dir, &format!("journals/backups/{id}"))?;
+        Ok(Self {
+            manifest,
+            path,
+            backups,
+        })
+    }
+
+    fn persist(&self) -> AppResult<()> {
+        use std::io::Write;
+        let tmp = self.path.with_extension("tmp");
+        let mut file = fs::File::create_new(&tmp)?;
+        file.write_all(&serde_json::to_vec(&self.manifest)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, &self.path)?;
+        sync_dir(self.path.parent().unwrap())
+    }
+
+    fn temp_path(&self, path: &Path) -> PathBuf {
+        path.with_file_name(format!(".upgrade-{}.tmp", self.manifest.journal_id))
+    }
+
+    fn cleanup(&self) -> AppResult<()> {
+        remove_if_present(&self.path.with_extension("tmp"))?;
+        remove_if_present(&self.path)?;
+        sync_dir(self.path.parent().unwrap())?;
+        if self.backups.try_exists()? {
+            fs::remove_dir_all(&self.backups)?;
+        }
+        Ok(())
+    }
+
+    // Keep backups intact through the entire replay, including case-only renames.
+    fn rollback(&self) -> AppResult<()> {
+        let root = &self.manifest.version_dir;
+        let dirs = self
+            .manifest
+            .created_dirs
+            .iter()
+            .rev()
+            .map(|rel| safe_join(root, rel))
+            .collect::<AppResult<Vec<_>>>()?;
+        let mut work = Vec::new();
+        for (i, entry) in self.manifest.files.iter().enumerate().rev() {
+            let path = safe_join(root, &entry.rel_path)?;
+            let backup = match (
+                &entry.backup_file,
+                &entry.original_hash,
+                entry.existed_before,
+            ) {
+                (Some(file), Some(hash), true) if *file == format!("{i}.bak") => {
+                    let src = safe_join(&self.backups, file)?;
+                    if file_hash(&src)?.as_ref() != Some(hash) {
+                        return Err(AppError::Other(format!("升级备份缺失或损坏：{file}")));
+                    }
+                    Some((src, hash))
+                }
+                (None, None, false) => None,
+                _ => return Err(AppError::InvalidInput("升级备份记录无效".into())),
+            };
+            work.push((entry, path, backup));
+        }
+        for (entry, path, backup) in work {
+            let tmp = self.temp_path(&path);
+            remove_if_present(&tmp)?;
+            let current = file_hash(&path)?;
+            if current == entry.original_hash {
+                continue;
+            }
+            if current.is_some() && current != entry.target_hash {
+                // A previous replay may already have restored the original spelling.
+                if !entry.existed_before
+                    && self.manifest.files.iter().any(|other| {
+                        other.rel_path.eq_ignore_ascii_case(&entry.rel_path)
+                            && other.original_hash == current
+                    })
+                {
+                    continue;
+                }
+                return Err(AppError::Other(format!(
+                    "升级后文件已变动，保留备份：{}",
+                    path.display()
+                )));
+            }
+            if let Some((src, hash)) = backup {
+                copy_verified(&src, &tmp, hash)?;
+                fs::rename(tmp, &path)?;
+            } else {
+                remove_if_present(&path)?;
+            }
+            sync_dir(path.parent().unwrap())?;
+        }
+        for dir in dirs {
+            if let Err(e) = fs::remove_dir(dir) {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) {
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Journal(Option<Pending>);
+
 impl Journal {
+    fn start(
+        &mut self,
+        storage: &CasStorage,
+        pack: &InstalledModpack,
+        snapshot: &str,
+        previous_revision: &str,
+    ) -> AppResult<()> {
+        let Some(root) = &pack.version_dir else {
+            return Ok(());
+        };
+        let root = Path::new(root);
+        if !root.is_absolute() || !root.symlink_metadata()?.is_dir() {
+            return Err(AppError::InvalidInput("升级实例目录无效".into()));
+        }
+        let pending = Pending::new(
+            storage.data_dir(),
+            Manifest {
+                journal_id: Uuid::new_v4().to_string(),
+                version_dir: PathBuf::from(root),
+                preset_id: pack
+                    .preset_id
+                    .clone()
+                    .ok_or_else(|| AppError::InvalidInput("缺少升级预设".into()))?,
+                snapshot_id: snapshot.into(),
+                created_at: Utc::now().to_rfc3339(),
+                stage: Stage::Applying,
+                installed_id: pack.id.clone(),
+                previous_revision: previous_revision.into(),
+                target_revision: pack.updated_at.clone(),
+                files: Vec::new(),
+                created_dirs: Vec::new(),
+            },
+        )?;
+        let parent = pending.backups.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        fs::create_dir(&pending.backups)?;
+        sync_dir(storage.data_dir())?;
+        sync_dir(parent)?;
+        self.0.insert(pending).persist()
+    }
+
     fn replace(
         &mut self,
         path: &Path,
@@ -719,66 +945,250 @@ impl Journal {
         source: Option<&Path>,
         hash: Option<&str>,
     ) -> AppResult<()> {
-        if file_hash(path)?.as_deref() != expected {
+        let pending = self
+            .0
+            .as_mut()
+            .ok_or_else(|| AppError::Other("升级日志尚未初始化".into()))?;
+        let root = &pending.manifest.version_dir;
+        let rel_path = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| AppError::InvalidInput("升级路径无效".into()))?
+            .replace('\\', "/");
+        if safe_join(root, &rel_path)? != path || file_hash(path)?.as_deref() != expected {
             return Err(AppError::Other(format!("文件已变动：{}", path.display())));
         }
-        let parent = path
-            .parent()
-            .ok_or_else(|| AppError::InvalidInput("路径无效".into()))?;
-        fs::create_dir_all(parent)?;
-        let original = if expected.is_some() {
-            let backup = parent.join(format!(".upgrade-{}.old", Uuid::new_v4()));
-            if source.is_none() {
-                fs::rename(path, &backup)?;
-            } else if fs::hard_link(path, &backup).is_err() {
-                fs::copy(path, &backup)?;
-            }
-            Some(backup)
+        let parent = path.parent().unwrap();
+        let tmp = pending.temp_path(path);
+        if tmp.try_exists()? {
+            return Err(AppError::Other("升级暂存路径已被占用".into()));
+        }
+        let backup_file = if let Some(original) = expected {
+            let name = format!("{}.bak", pending.manifest.files.len());
+            copy_verified(path, &safe_join(&pending.backups, &name)?, original)?;
+            sync_dir(&pending.backups)?;
+            Some(name)
         } else {
             None
         };
-        self.undo.push((path.to_owned(), original));
-        if let Some(src) = source {
-            let tmp = parent.join(format!(".upgrade-{}.tmp", Uuid::new_v4()));
-            let result = (|| {
-                fs::copy(src, &tmp)?;
-                if file_hash(&tmp)?.as_deref() != hash {
-                    return Err(AppError::Other("暂存文件校验失败".into()));
-                }
-                fs::rename(&tmp, path)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(tmp);
+        let mut dirs = Vec::new();
+        for dir in parent.ancestors().take_while(|dir| *dir != root) {
+            if dir.try_exists()? {
+                break;
             }
-            result?;
+            dirs.push(
+                dir.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+        }
+        pending
+            .manifest
+            .created_dirs
+            .extend(dirs.iter().rev().cloned());
+        pending.manifest.files.push(UndoFile {
+            rel_path,
+            backup_file,
+            existed_before: expected.is_some(),
+            original_hash: expected.map(str::to_owned),
+            target_hash: hash.map(str::to_owned),
+        });
+        pending.persist()?;
+        fs::create_dir_all(parent)?;
+        for rel in dirs {
+            sync_dir(root.join(rel).parent().unwrap())?;
+        }
+        if let (Some(src), Some(hash)) = (source, hash) {
+            copy_verified(src, &tmp, hash)?;
+            fs::rename(&tmp, path)?;
+        } else if expected.is_some() {
+            fs::remove_file(path)?;
+        }
+        sync_dir(parent)
+    }
+
+    fn committing(&mut self) -> AppResult<()> {
+        if let Some(pending) = &mut self.0 {
+            pending.manifest.stage = Stage::Committing;
+            pending.persist()?;
         }
         Ok(())
     }
+
     pub(crate) fn commit(mut self) {
-        for (_, old) in self.undo.drain(..) {
-            if let Some(p) = old {
-                let _ = fs::remove_file(p);
+        if let Some(pending) = self.0.take() {
+            if let Err(e) = pending.cleanup() {
+                eprintln!("清理升级日志失败：{e}");
             }
         }
     }
 }
+
 impl Drop for Journal {
     fn drop(&mut self) {
-        for (path, old) in self.undo.drain(..).rev() {
-            if let Some(src) = old {
-                if let Err(e) = fs::rename(&src, &path) {
-                    eprintln!(
-                        "恢复 {} 失败，原文件位于 {}：{e}",
-                        path.display(),
-                        src.display()
-                    );
-                }
-            } else {
-                let _ = fs::remove_file(path);
+        if let Some(pending) = &self.0 {
+            if let Err(e) = pending.rollback().and_then(|_| pending.cleanup()) {
+                eprintln!("恢复升级失败，保留日志 {}：{e}", pending.path.display());
             }
         }
     }
+}
+
+/// Run at startup before writers start, or under the storage write locks.
+pub fn recover_interrupted_modpack_upgrades(
+    data_dir: &Path,
+) -> AppResult<Vec<RecoveredModpackUpgrade>> {
+    let mut ro_conn: Option<rusqlite::Connection> = None;
+    let outcome = recover_with_guard(
+        data_dir,
+        |installed_id| {
+            let conn = match ro_conn.as_ref() {
+                Some(c) => c,
+                None => {
+                    let opened = rusqlite::Connection::open_with_flags(
+                        safe_join(data_dir, "craftshelf.db")?,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    opened.busy_timeout(std::time::Duration::from_millis(5000))?;
+                    ro_conn.insert(opened)
+                }
+            };
+            Ok(conn.query_row(
+                "SELECT version_dir,updated_at FROM installed_modpacks WHERE id=?1",
+                [installed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        },
+        |_| Ok(()),
+    )?;
+    if outcome.recovered.is_empty() {
+        if let Some(first_failure) = outcome.failures.into_iter().next() {
+            return Err(first_failure.error);
+        }
+    }
+    Ok(outcome.recovered)
+}
+
+struct JournalFailure {
+    installed_id: Option<String>,
+    error: AppError,
+}
+
+#[derive(Default)]
+struct RecoveryOutcome {
+    recovered: Vec<RecoveredModpackUpgrade>,
+    failures: Vec<JournalFailure>,
+}
+
+fn recover_journal_entry(
+    data_dir: &Path,
+    entry: &fs::DirEntry,
+    lookup_pack: &mut impl FnMut(&str) -> AppResult<(String, String)>,
+    guard: &impl Fn(&Path) -> AppResult<()>,
+) -> Result<RecoveredModpackUpgrade, Box<JournalFailure>> {
+    let fail = |installed_id: Option<String>, error: AppError| {
+        Box::new(JournalFailure {
+            installed_id,
+            error,
+        })
+    };
+    let file_type = entry
+        .file_type()
+        .map_err(|e| fail(None, AppError::from(e)))?;
+    if !file_type.is_file() {
+        return Err(fail(
+            None,
+            AppError::InvalidInput("升级日志不是普通文件".into()),
+        ));
+    }
+    let file = fs::File::open(entry.path()).map_err(|e| fail(None, AppError::from(e)))?;
+    let manifest: Manifest =
+        serde_json::from_reader(file).map_err(|e| fail(None, AppError::from(e)))?;
+    let installed_id = Some(manifest.installed_id.clone());
+    let pending = Pending::new(data_dir, manifest).map_err(|e| fail(installed_id.clone(), e))?;
+    let m = &pending.manifest;
+    if pending.path != entry.path() || !m.version_dir.is_absolute() {
+        return Err(fail(
+            installed_id,
+            AppError::InvalidInput("升级日志路径无效".into()),
+        ));
+    }
+    // Bind the root to the installed pack, not just the untrusted JSON. Both upgrades
+    // and snapshot restores change updated_at in the same transaction as preset_mods.
+    let (root, revision) =
+        lookup_pack(&m.installed_id).map_err(|e| fail(installed_id.clone(), e))?;
+    let is_dir = m
+        .version_dir
+        .symlink_metadata()
+        .map(|meta| meta.is_dir())
+        .map_err(|e| fail(installed_id.clone(), AppError::from(e)))?;
+    if Path::new(&root) != m.version_dir || !is_dir {
+        return Err(fail(
+            installed_id,
+            AppError::InvalidInput("升级实例目录已变动".into()),
+        ));
+    }
+    let committed = m.stage == Stage::Committing && revision == m.target_revision;
+    if !committed {
+        if revision != m.previous_revision {
+            return Err(fail(
+                installed_id,
+                AppError::InvalidInput("整合包基线已变动，无法自动恢复".into()),
+            ));
+        }
+        guard(&m.version_dir).map_err(|e| fail(installed_id.clone(), e))?;
+        pending
+            .rollback()
+            .map_err(|e| fail(installed_id.clone(), e))?;
+    }
+    pending
+        .cleanup()
+        .map_err(|e| fail(installed_id.clone(), e))?;
+    let m = pending.manifest;
+    Ok(RecoveredModpackUpgrade {
+        journal_id: m.journal_id,
+        version_dir: m.version_dir,
+        snapshot_id: m.snapshot_id,
+        preset_id: m.preset_id,
+        rolled_back: !committed,
+    })
+}
+
+fn recover_with_guard(
+    data_dir: &Path,
+    mut lookup_pack: impl FnMut(&str) -> AppResult<(String, String)>,
+    guard: impl Fn(&Path) -> AppResult<()>,
+) -> AppResult<RecoveryOutcome> {
+    let dir = safe_join(data_dir, "journals")?;
+    let mut outcome = RecoveryOutcome::default();
+    if !dir.try_exists()? {
+        return Ok(outcome);
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("modpack_upgrade_") && name.ends_with(".json") {
+            entries.push((name, entry));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, entry) in entries {
+        match recover_journal_entry(data_dir, &entry, &mut lookup_pack, &guard) {
+            Ok(item) => outcome.recovered.push(item),
+            Err(failure) => {
+                eprintln!(
+                    "[CraftShelf] 跳过无法恢复的整合包升级日志 {name}：{}",
+                    failure.error
+                );
+                outcome.failures.push(*failure);
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 fn store_mod(db: &Database, storage: &CasStorage, m: &PackMod, path: &Path) -> AppResult<()> {
@@ -916,7 +1326,29 @@ pub(crate) fn apply_modpack_upgrade(
         None,
         None,
     );
-    storage.ensure_writable()?;
+    {
+        let _guard = storage.begin_write()?;
+        let outcome = recover_with_guard(
+            storage.data_dir(),
+            |installed_id| {
+                db.with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT version_dir,updated_at FROM installed_modpacks WHERE id=?1",
+                        [installed_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+            },
+            &guard,
+        )?;
+        if let Some(failure) = outcome
+            .failures
+            .into_iter()
+            .find(|f| f.installed_id.as_deref() == Some(req.installed_id.as_str()))
+        {
+            return Err(failure.error);
+        }
+    }
     let mut base = db.get_installed_modpack(&req.installed_id)?;
     let cached = {
         let mut cache = PREVIEW
@@ -1045,6 +1477,7 @@ pub(crate) fn apply_modpack_upgrade(
                 ],
             )?;
             if let Some(root) = root {
+                journal.start(storage, &target.pack, &snapshot, &base.updated_at)?;
                 Deployment {
                     root,
                     snapshot: &snapshot,
@@ -1054,6 +1487,7 @@ pub(crate) fn apply_modpack_upgrade(
             }
             write_mods(&tx, &pid, &plan.desired, &target.pack.updated_at)?;
             write_pack(&tx, &target.pack)?;
+            journal.committing()?;
             tx.commit()?;
             Ok(())
         });
@@ -1119,6 +1553,7 @@ pub(crate) fn restore_files(
         return Err(AppError::NotFound("游戏目录不存在".into()));
     }
     // Remove files introduced by the upgrade before restoring their old spellings.
+    journal.start(storage, &base, id, &revision)?;
     let mut stmt = tx.prepare(
         "SELECT rel_path,target_hash,original_mod,original_data
          FROM modpack_rollback_files WHERE snapshot_id=?
@@ -1132,10 +1567,13 @@ pub(crate) fn restore_files(
         let data: Option<Vec<u8>> = r.get(3)?;
         let path = safe_join(root, &rel)?;
         if let Some(bytes) = data {
-            let dir = root.join(format!(".restore-{}", Uuid::new_v4()));
-            fs::create_dir(&dir)?;
-            let tmp = TempDir(dir);
-            let src = tmp.0.join("original");
+            // Stage outside the instance so an interrupted restore leaves no untracked files.
+            let src = journal
+                .0
+                .as_ref()
+                .unwrap()
+                .backups
+                .join(Uuid::new_v4().to_string());
             fs::write(&src, &bytes)?;
             journal.replace(
                 &path,
@@ -1148,6 +1586,7 @@ pub(crate) fn restore_files(
             journal.replace(&path, expected.as_deref(), src.as_deref(), hash.as_deref())?;
         }
     }
+    journal.committing()?;
     Ok(true)
 }
 
@@ -1321,6 +1760,142 @@ mod tests {
                 "rename_disabled",
             )
         }
+    }
+
+    fn interrupted_change(f: &Fixture) -> Journal {
+        let mut next = f.base.clone();
+        next.updated_at = "next".into();
+        let mut journal = Journal::default();
+        journal
+            .start(&f.storage, &next, "snapshot", &f.base.updated_at)
+            .unwrap();
+        let src = f.root.join("config/edited.txt");
+        journal
+            .replace(
+                &f.root.join("config/safe.txt"),
+                Some(&CasStorage::hash_bytes(b"base")),
+                Some(&src),
+                Some(&CasStorage::hash_bytes(b"personal")),
+            )
+            .unwrap();
+        journal
+    }
+
+    fn contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .map(|e| {
+                let path = e.unwrap().into_path();
+                let data = path.is_file().then(|| fs::read(&path).unwrap());
+                (path, data)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn abrupt_kill_recovers_replacements_deletions_and_new_files_exactly() {
+        let f = Fixture::new();
+        let before = contents(&f.root);
+        let mut journal = interrupted_change(&f);
+        let deleted = f.root.join("mods/gone.jar");
+        journal
+            .replace(
+                &deleted,
+                file_hash(&deleted).unwrap().as_deref(),
+                None,
+                None,
+            )
+            .unwrap();
+        let src = f.root.join("mods/user.jar");
+        journal
+            .replace(
+                &f.root.join("new/nested/added.jar"),
+                None,
+                Some(&src),
+                file_hash(&src).unwrap().as_deref(),
+            )
+            .unwrap();
+        let pending = journal.0.as_ref().unwrap();
+        let path = pending.path.clone();
+        let backups = pending.backups.clone();
+        fs::write(pending.temp_path(&deleted), "unfinished").unwrap();
+        fs::write(path.with_extension("tmp"), "{").unwrap();
+        std::mem::forget(journal);
+        assert!(path.is_file() && backups.is_dir());
+        assert_eq!(f.read("config/safe.txt"), "personal");
+        assert!(!deleted.exists());
+        let data = f.storage.data_dir();
+        let recovered = recover_interrupted_modpack_upgrades(data).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].rolled_back);
+        assert_eq!(contents(&f.root), before);
+        assert!(!path.exists() && !backups.exists() && !path.with_extension("tmp").exists());
+        assert!(recover_interrupted_modpack_upgrades(data)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn committing_recovery_checks_both_sides_of_sqlite_commit() {
+        for committed in [false, true] {
+            let f = Fixture::new();
+            let mut journal = interrupted_change(&f);
+            journal.committing().unwrap();
+            if committed {
+                let mut next = f.base.clone();
+                next.updated_at = "next".into();
+                f.db.upsert_installed_modpack(&next).unwrap();
+            }
+            std::mem::forget(journal);
+            let result = recover_interrupted_modpack_upgrades(f.storage.data_dir()).unwrap();
+            assert_eq!(result[0].rolled_back, !committed);
+            assert_eq!(
+                f.read("config/safe.txt"),
+                if committed { "personal" } else { "base" }
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_manifest_and_damaged_backups_are_retained_for_retry() {
+        let f = Fixture::new();
+        let journal = interrupted_change(&f);
+        let pending = journal.0.as_ref().unwrap();
+        let path = pending.path.clone();
+        let backup = pending.backups.join("0.bak");
+        std::mem::forget(journal);
+        let data = f.storage.data_dir();
+        let original = fs::read(&path).unwrap();
+        let mut manifest: Manifest = serde_json::from_slice(&original).unwrap();
+        manifest.files[0].rel_path = "../escape".into();
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(recover_interrupted_modpack_upgrades(data).is_err());
+        assert!(!data.join("escape").exists());
+        fs::write(&path, original).unwrap();
+        fs::write(&backup, "corrupt").unwrap();
+        assert!(recover_interrupted_modpack_upgrades(data).is_err());
+        assert_eq!(f.read("config/safe.txt"), "personal");
+        assert!(path.exists());
+        fs::write(&backup, "base").unwrap();
+        recover_interrupted_modpack_upgrades(data).unwrap();
+        assert_eq!(f.read("config/safe.txt"), "base");
+    }
+
+    #[test]
+    fn apply_recovers_before_comparing_live_state_and_cleans_up_on_commit() {
+        let f = Fixture::new();
+        let preview = f.preview();
+        std::mem::forget(interrupted_change(&f));
+        f.apply(preview, false).unwrap();
+        assert_eq!(f.read("config/safe.txt"), "target");
+        let data = f.storage.data_dir();
+        assert!(recover_interrupted_modpack_upgrades(data)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fs::read_dir(data.join("journals/backups")).unwrap().count(),
+            0
+        );
     }
 
     #[test]
@@ -1667,5 +2242,91 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn orphaned_and_corrupt_journals_do_not_block_valid_journal_recovery_or_unrelated_upgrades() {
+        let f = Fixture::new();
+        let data = f.storage.data_dir();
+        let journals_dir = data.join("journals");
+        fs::create_dir_all(&journals_dir).unwrap();
+
+        // 1. Corrupt JSON journal sorting alphabetically BEFORE any valid UUID journal
+        let corrupt_path = journals_dir.join("modpack_upgrade_0000_corrupt.json");
+        fs::write(&corrupt_path, "{ not valid json").unwrap();
+
+        // 2. Orphaned journal pointing to a deleted installed_modpacks row (valid UUID sorting before random v4 UUIDs)
+        let orphan_missing_row_id = "00000000-0000-0000-0000-000000000001";
+        let orphan_missing_row_path =
+            journals_dir.join(format!("modpack_upgrade_{orphan_missing_row_id}.json"));
+        let orphan_missing_manifest = Manifest {
+            journal_id: orphan_missing_row_id.into(),
+            installed_id: "deleted-pack-row".into(),
+            preset_id: "deleted-preset".into(),
+            version_dir: f.root.clone(),
+            snapshot_id: "snap-deleted".into(),
+            created_at: Utc::now().to_rfc3339(),
+            previous_revision: "rev-0".into(),
+            target_revision: "rev-1".into(),
+            stage: Stage::Applying,
+            files: Vec::new(),
+            created_dirs: Vec::new(),
+        };
+        fs::write(
+            &orphan_missing_row_path,
+            serde_json::to_vec(&orphan_missing_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Orphaned journal pointing to a moved/missing instance directory
+        let moved_dir = f.root.with_file_name("moved-away-instance");
+        let mut moved_pack = f.base.clone();
+        moved_pack.id = "moved-pack-row".into();
+        moved_pack.preset_id = None;
+        moved_pack.version_dir = Some(moved_dir.to_string_lossy().into_owned());
+        f.db.upsert_installed_modpack(&moved_pack).unwrap();
+        let orphan_moved_dir_id = "00000000-0000-0000-0000-000000000002";
+        let orphan_moved_dir_path =
+            journals_dir.join(format!("modpack_upgrade_{orphan_moved_dir_id}.json"));
+        let orphan_moved_manifest = Manifest {
+            journal_id: orphan_moved_dir_id.into(),
+            installed_id: moved_pack.id.clone(),
+            preset_id: "moved-preset".into(),
+            version_dir: moved_dir,
+            snapshot_id: "snap-moved".into(),
+            created_at: Utc::now().to_rfc3339(),
+            previous_revision: moved_pack.updated_at.clone(),
+            target_revision: "rev-2".into(),
+            stage: Stage::Applying,
+            files: Vec::new(),
+            created_dirs: Vec::new(),
+        };
+        fs::write(
+            &orphan_moved_dir_path,
+            serde_json::to_vec(&orphan_moved_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // 4. Valid interrupted journal for f.base (UUID starts with hex, sorts after "0002_" or we verify it recovers regardless)
+        let valid_journal = interrupted_change(&f);
+        let valid_path = valid_journal.0.as_ref().unwrap().path.clone();
+        std::mem::forget(valid_journal);
+        assert_eq!(f.read("config/safe.txt"), "personal");
+
+        // Startup recovery isolates all 3 bad journals and still recovers the valid journal
+        let recovered = recover_interrupted_modpack_upgrades(data).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].rolled_back);
+        assert_eq!(f.read("config/safe.txt"), "base");
+        assert!(!valid_path.exists());
+        // Corrupt & orphaned journals are retained for diagnosis rather than silently destroyed
+        assert!(corrupt_path.is_file());
+        assert!(orphan_missing_row_path.is_file());
+        assert!(orphan_moved_dir_path.is_file());
+
+        // Subsequent unrelated upgrade for f.base is not bricked by leftover orphaned/corrupt journals
+        let preview = f.preview();
+        f.apply(preview, false).unwrap();
+        assert_eq!(f.read("config/safe.txt"), "target");
     }
 }

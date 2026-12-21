@@ -687,6 +687,14 @@ impl DownloadJob {
     }
 
     #[cfg(test)]
+    pub fn test_with_loopback(data: &Path) -> Self {
+        let mut job = Self::test(data);
+        job.scheduler =
+            Arc::new(DownloadScheduler::new(Default::default()).with_allow_http_loopback(true));
+        job
+    }
+
+    #[cfg(test)]
     pub fn cancel_for_test(&self) {
         self.manager.cancel_task(self.task.task_id()).unwrap();
     }

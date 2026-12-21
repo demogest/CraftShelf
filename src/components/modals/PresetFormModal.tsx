@@ -1,7 +1,13 @@
 import { FolderPlus, Loader2, PencilLine, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { getPresetSyncMode, setPresetSyncMode } from "../../api/cas";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { tCas } from "../../i18n/domains/cas";
+import { useTranslation } from "../../i18n/useTranslation";
+import { useAppStore } from "../../store/useAppStore";
 import type { CreatePresetInput, PresetSummary } from "../../types";
+import type { PresetSyncMode } from "../../types/cas";
+import { getErrorMessage } from "../../utils/errors";
 import { PRESET_ACCENT_COLORS } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
 
@@ -21,6 +27,10 @@ const LOADERS = [
 ];
 
 export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalProps) {
+  const { locale } = useTranslation();
+  const editingId = initial?.id;
+  const [syncMode, setSyncMode] = useState<PresetSyncMode | null>(editingId ? null : "hardlink");
+  const [modeError, setModeError] = useState("");
   const [name, setName] = useState(initial?.name ?? "");
   const [mcVersion, setMcVersion] = useState(initial?.mcVersion ?? "1.21.1");
   const [loader, setLoader] = useState(initial?.loader ?? "fabric");
@@ -30,11 +40,23 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
 
   useEscapeKey(onClose, submitting);
 
+  useEffect(() => {
+    if (!editingId) return;
+    let active = true;
+    setSyncMode(null);
+    setModeError("");
+    getPresetSyncMode(editingId)
+      .then((mode) => { if (active) setSyncMode(mode); })
+      .catch((error) => { if (active) setModeError(getErrorMessage(error)); });
+    return () => { active = false; };
+  }, [editingId]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || submitting) return;
     setSubmitting(true);
     try {
+      const previousPresets = useAppStore.getState().presets;
       const ok = await onSubmit({
         name: name.trim(),
         mcVersion: mcVersion.trim(),
@@ -42,7 +64,26 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
         description: description.trim(),
         accentColor,
       });
-      if (ok) onClose();
+      if (!ok) return;
+      // App returns only a boolean. createPreset selects the new ID during refreshAll.
+      const store = useAppStore.getState();
+      const presetId = editingId ?? store.presets.find((preset) =>
+        preset.id === store.selectedPresetId &&
+        preset.name === name.trim() &&
+        !previousPresets.some((previous) => previous.id === preset.id),
+      )?.id;
+      if (presetId && syncMode) {
+        try {
+          await setPresetSyncMode(presetId, syncMode);
+          if (store.selectedPresetId === presetId) void store.refreshSyncStatus(presetId);
+        } catch (error) {
+          store.pushToast("error", tCas(locale, "modeSaveFailed", { error: getErrorMessage(error) }));
+        }
+      } else if (!presetId && syncMode === "copy") {
+        store.pushToast("error", tCas(locale, "modeIdUnknown"));
+      }
+      // The preset itself was saved. Never submit a second create on mode failure.
+      onClose();
     } finally {
       setSubmitting(false);
     }
@@ -74,7 +115,7 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" aria-label="关闭" onClick={onClose} className="modal-close">
+            <button type="button" aria-label="关闭" disabled={submitting} onClick={onClose} className="modal-close">
               <X />
             </button>
           </Tooltip>
@@ -152,6 +193,39 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
             </div>
           </div>
 
+          <fieldset className="field" disabled={submitting || syncMode === null}>
+            <legend className="field-label mb-1.5">{tCas(locale, "mode")}</legend>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(["hardlink", "copy"] as const).map((mode) => (
+                <label
+                  key={mode}
+                  className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-xs font-medium transition-colors has-[:disabled]:opacity-60 has-[:enabled]:cursor-pointer ${
+                    syncMode === mode
+                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
+                      : "bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="syncMode"
+                    value={mode}
+                    checked={syncMode === mode}
+                    onChange={() => setSyncMode(mode)}
+                    className="shrink-0 accent-[var(--accent)]"
+                  />
+                  {tCas(locale, mode)}
+                </label>
+              ))}
+            </div>
+            {modeError ? (
+              <p className="text-[var(--warning)] break-words" role="alert">
+                {tCas(locale, "modeLoadFailed", { error: modeError })}
+              </p>
+            ) : (
+              <p className="field-hint">{tCas(locale, syncMode ? "modeHint" : "modeLoading")}</p>
+            )}
+          </fieldset>
+
           <div className="field">
             <span id="preset-accent-label" className="field-label">
               标识色
@@ -197,7 +271,7 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
         </div>
 
         <div className="modal-footer">
-          <button type="button" onClick={onClose} className="btn btn-ghost">
+          <button type="button" disabled={submitting} onClick={onClose} className="btn btn-ghost">
             取消
           </button>
           <Tooltip content={!name.trim() ? "请先填写预设名称" : null}>

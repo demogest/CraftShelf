@@ -1,3 +1,4 @@
+use super::launch_history::RecentChangesSummary;
 use crate::models::PresetIssue;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -10,19 +11,23 @@ const MAX_LINE: usize = 4096;
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_EVIDENCE: usize = 6;
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct CrashArtifacts {
     pub crash_report: String,
     pub hs_err: String,
     pub latest_log: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct CrashAnalysisInput {
     pub version_id: Option<String>,
     pub artifacts: CrashArtifacts,
     pub recent_logs: Vec<String>,
     pub preset_issues: Vec<PresetIssue>,
+    #[serde(default)]
+    pub recent_changes: Option<RecentChangesSummary>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,6 +42,8 @@ pub struct CrashAnalysisReport {
     pub suggestions: Vec<String>,
     pub version_id: Option<String>,
     pub sanitized_markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_changes: Option<RecentChangesSummary>,
 }
 
 // Mask everything after a credential label. Values can contain quotes, spaces,
@@ -219,6 +226,7 @@ enum Cause {
     Java(Option<u8>),
     LegacyForge,
     Mixin,
+    Conflict,
     Graphics,
     Duplicate,
     Loader,
@@ -272,6 +280,12 @@ impl Cause {
                     "检查证据中注入配置所属模组的游戏版本和前置依赖。",
                     "在预设副本中逐一停用相关模组，重启验证。",
                 ],
+            ),
+            Self::Conflict => (
+                "mod_conflict",
+                "模组兼容性警告",
+                "预设中的模组明确声明互不兼容或不建议同时使用。".into(),
+                vec!["查看证据中列出的模组，在预设副本中停用其中一个，或换用兼容版本后重试。"],
             ),
             Self::Graphics => (
                 "graphics",
@@ -601,6 +615,7 @@ pub fn analyze_crash(input: CrashAnalysisInput) -> CrashAnalysisReport {
         let cause = match issue.kind.as_str() {
             "missing_dependency" | "version_conflict" => Cause::Dependency,
             "duplicate_mod_id" => Cause::Duplicate,
+            "mod_conflict" | "mod_discouraged" => Cause::Conflict,
             "loader_mismatch" => Cause::Loader,
             _ => continue,
         };
@@ -612,6 +627,56 @@ pub fn analyze_crash(input: CrashAnalysisInput) -> CrashAnalysisReport {
         1..=3 => "medium",
         _ => "high",
     };
+    let mut suggestions: Vec<String> = suggestions.into_iter().map(String::from).collect();
+    if let Some(changes) = &input.recent_changes {
+        let mods = changes
+            .added_mods
+            .iter()
+            .chain(&changes.updated_mods)
+            .take(5)
+            .map(|m| {
+                sanitize_line(if m.name.is_empty() {
+                    &m.mod_id
+                } else {
+                    &m.name
+                })
+            })
+            .collect::<Vec<_>>();
+        if !mods.is_empty() {
+            suggestions.push(format!(
+                "在预设副本中逐一停用上次成功启动后新增或更新的模组（{}），每次重启验证。",
+                mods.join("、")
+            ));
+        }
+        if !changes.changed_configs.is_empty() {
+            let files = changes
+                .changed_configs
+                .iter()
+                .take(3)
+                .map(|s| sanitize_line(s))
+                .collect::<Vec<_>>();
+            suggestions.push(format!(
+                "备份后逐一还原近期变动的配置（{}），重启验证。",
+                files.join("、")
+            ));
+        }
+        if !mods.is_empty()
+            || !changes.changed_configs.is_empty()
+            || !changes.removed_mods.is_empty()
+            || !changes.toggled_mods.is_empty()
+        {
+            if let Some(id) = &changes.recommended_snapshot_id {
+                let label = changes
+                    .recommended_snapshot_label
+                    .as_deref()
+                    .map(sanitize_line)
+                    .unwrap_or_default();
+                suggestions.push(format!(
+                    "核对快照内容并备份当前预设后，尝试回滚到快照「{label}」（{id}）。"
+                ));
+            }
+        }
+    }
     let mut report = CrashAnalysisReport {
         category: category.into(),
         title: title.into(),
@@ -619,7 +684,8 @@ pub fn analyze_crash(input: CrashAnalysisInput) -> CrashAnalysisReport {
         confidence: confidence.into(),
         evidence_lines: finding.evidence,
         suspect_mods: finding.suspects,
-        suggestions: suggestions.into_iter().map(String::from).collect(),
+        suggestions,
+        recent_changes: input.recent_changes,
         version_id,
         sanitized_markdown: String::new(),
     };
@@ -648,6 +714,13 @@ pub fn build_sanitized_report(report: &CrashAnalysisReport) -> String {
         for line in &report.evidence_lines {
             md.push_str(&format!("    {line}\n"));
         }
+    }
+    if let Some(changes) = &report.recent_changes {
+        md.push_str(&format!(
+            "\n## 上次成功启动后的变更\n\n新增模组 {} 个，移除 {} 个，更新 {} 个，切换启用状态 {} 个，配置变动 {} 项。\n",
+            changes.added_mods.len(), changes.removed_mods.len(), changes.updated_mods.len(),
+            changes.toggled_mods.len(), changes.changed_configs.len()
+        ));
     }
     md.push_str("\n## 修复建议\n\n");
     for advice in &report.suggestions {
@@ -892,6 +965,8 @@ mod tests {
             ("missing_dependency", "dependency"),
             ("duplicate_mod_id", "duplicate_mod"),
             ("loader_mismatch", "loader_mismatch"),
+            ("mod_conflict", "mod_conflict"),
+            ("mod_discouraged", "mod_conflict"),
         ] {
             let input = || CrashAnalysisInput {
                 preset_issues: vec![PresetIssue {
@@ -916,6 +991,41 @@ mod tests {
             assert_eq!(r.category, "mixin");
             assert!(r.suspect_mods.is_empty());
         }
+    }
+
+    #[test]
+    fn recent_changes_suggest_checks_without_overriding_runtime_evidence() {
+        let snapshot = uuid::Uuid::new_v4().to_string();
+        let report = analyze_crash(CrashAnalysisInput {
+            recent_logs: vec!["java.lang.OutOfMemoryError: Java heap space".into()],
+            recent_changes: Some(RecentChangesSummary {
+                added_mods: vec![crate::core::launch_history::ModChangeEntry {
+                    name: "Demo Bearer secret".into(),
+                    mod_id: "demo".into(),
+                    old_hash: None,
+                    new_hash: Some("privatehash".into()),
+                    old_version: None,
+                    new_version: Some("2".into()),
+                }],
+                changed_configs: vec!["config/demo.json".into()],
+                recommended_snapshot_id: Some(snapshot.clone()),
+                recommended_snapshot_label: Some("safe".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(report.category, "memory");
+        assert!(report.suggestions.join(" ").contains(&snapshot));
+        let md = &report.sanitized_markdown;
+        assert!(md.contains("Demo") && md.contains("config/demo.json") && md.contains("回滚"));
+        assert!(md.contains("新增模组 1") && !md.contains(&snapshot));
+        assert!(!md.contains("secret") && !md.contains("privatehash"));
+        let input: CrashAnalysisInput = serde_json::from_str("{}").unwrap();
+        assert!(input.recent_changes.is_none());
+        assert!(serde_json::to_value(analyze_crash(input))
+            .unwrap()
+            .get("recentChanges")
+            .is_none());
     }
 
     #[test]

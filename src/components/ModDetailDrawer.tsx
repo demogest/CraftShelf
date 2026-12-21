@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
+import { issueBadge, tConflicts } from "../i18n/domains/conflicts";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import {
   CONNECTOR_BRIDGE_STYLE,
@@ -97,6 +99,7 @@ function isEditableElement(el: Element | null): boolean {
 }
 
 export function ModDetailDrawer() {
+  const { locale } = useTranslation();
   const mod = useAppStore((s) => s.selectedMod);
   const enabledState = useAppStore((s) => s.selectedPresetModEnabled);
   const activeView = useAppStore((s) => s.activeView);
@@ -182,19 +185,23 @@ export function ModDetailDrawer() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [mod, activeView, currentDetail, libraryMods, visibleModHashes, setSelectedMod]);
 
-  const presetProvidedTokens = useMemo(() => {
+  const { presetProvidedTokens, enabledIds } = useMemo(() => {
     const tokens = new Set<string>();
+    // Explicit conflicts match manifest IDs, never fuzzy names or stripped suffixes.
+    const enabledIds = new Set<string>();
     for (const m of currentDetail?.mods ?? []) {
       if (!m.enabled) continue;
+      enabledIds.add(m.modInfo.modId.trim().toLowerCase());
       for (const t of normalizeDepTokens(m.modInfo.modId)) tokens.add(t);
       for (const t of normalizeDepTokens(m.modInfo.name)) tokens.add(t);
       for (const dep of m.modInfo.dependencies) {
         if (dep.kind === "provides") {
+          enabledIds.add(dep.modId.trim().toLowerCase());
           for (const t of normalizeDepTokens(dep.modId)) tokens.add(t);
         }
       }
     }
-    return tokens;
+    return { presetProvidedTokens: tokens, enabledIds };
   }, [currentDetail]);
 
   const hasConnector = useMemo(
@@ -229,11 +236,12 @@ export function ModDetailDrawer() {
     : allModLoaders.length > 1
       ? allModLoaders.map((l) => getLoaderStyle(l).label).join(" / ")
       : getLoaderStyle(mod.loader).label;
-  const declaredDeps = mod.dependencies.filter(
-    (d) => d.kind !== "provides" && depMatchesScope(d.loader),
-  );
-  const bundledProvides = mod.dependencies.filter(
-    (d) => d.kind === "provides" && depMatchesScope(d.loader),
+  const scopedDeps = mod.dependencies.filter((dep) => depMatchesScope(dep.loader));
+  const declaredDeps = scopedDeps.filter((dep) => dep.kind === "depends");
+  const bundledProvides = scopedDeps.filter((dep) => dep.kind === "provides");
+  const declaredConflicts = scopedDeps.filter(
+    (dep) => dep.kind === "breaks" || dep.kind === "incompatible" ||
+      dep.kind === "conflicts" || dep.kind === "discouraged",
   );
 
   const selfProvidedTokens = new Set<string>();
@@ -407,20 +415,20 @@ export function ModDetailDrawer() {
                     hasErrorIssue ? "text-[var(--danger)]" : "text-[var(--warning)]"
                   }`}
                 />
-                当前预设提示（{modIssues.length}）
+                {tConflicts(locale, "presetIssues", { count: modIssues.length })}
               </div>
               <ul className="space-y-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                {modIssues.map((iss, idx) => (
-                  <li key={idx} className="flex items-start gap-1.5">
-                    <span
-                      className={`mt-[5px] w-1.5 h-1.5 rounded-full shrink-0 ${
-                        iss.severity === "error" ? "bg-rose-500" : "bg-amber-500"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span className="min-w-0 break-words">{iss.message}</span>
-                  </li>
-                ))}
+                {modIssues.map((issue, idx) => {
+                  const badge = issueBadge(locale, issue);
+                  return (
+                    <li key={idx} className="flex items-start gap-1.5">
+                      <span className={`badge rounded-full shrink-0 ${badge.danger ? "badge-danger" : "badge-warning"}`}>
+                        {badge.label}
+                      </span>
+                      <span className="min-w-0 break-words">{issue.message}</span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           </section>
@@ -450,6 +458,54 @@ export function ModDetailDrawer() {
                 ))}
               </div>
             )}
+          </section>
+        )}
+
+        {declaredConflicts.length > 0 && (
+          <section className="space-y-2">
+            <h4 className="section-label">
+              <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+              {tConflicts(locale, "declarations")}
+              <span className="tabular-nums">({declaredConflicts.length})</span>
+            </h4>
+            <ul className="well divide-y divide-[var(--border-subtle)]">
+              {declaredConflicts.map((dep, idx) => {
+                const hard = dep.kind === "breaks" || dep.kind === "incompatible";
+                const depIdLower = dep.modId.trim().toLowerCase();
+                const isWildcard = !dep.versionRange || dep.versionRange.trim() === "*";
+                const issueTriggered = modIssues.some(
+                  (iss) =>
+                    (iss.kind === "mod_conflict" || iss.kind === "mod_discouraged") &&
+                    iss.message.toLowerCase().includes(`\`${depIdLower}\``),
+                );
+                const triggered =
+                  activeView === "preset" &&
+                  enabledIds.has(depIdLower) &&
+                  (isWildcard || issueTriggered);
+                const highlight = hard
+                  ? "bg-rose-500/10 text-[var(--danger)]"
+                  : "bg-amber-500/10 text-[var(--warning)]";
+                return (
+                  <li
+                    key={`${dep.modId}-${idx}`}
+                    className={`flex items-center justify-between gap-2 px-3 py-2 ${triggered ? highlight : ""}`}
+                  >
+                    <div className="min-w-0 font-mono break-all">
+                      <div className="font-medium">{dep.modId}</div>
+                      {dep.versionRange && (
+                        <div className="text-[10px] text-[var(--text-muted)]">{dep.versionRange}</div>
+                      )}
+                    </div>
+                    <div className="flex flex-col items-end gap-0.5 shrink-0">
+                      <span className={`badge ${triggered ? hard ? "badge-danger" : "badge-warning" : ""}`}>
+                        {tConflicts(locale, hard ? "mod_conflict" : "mod_discouraged")}
+                      </span>
+                      {triggered && <span className="text-[10px] font-medium">{tConflicts(locale, "enabled")}</span>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         )}
 

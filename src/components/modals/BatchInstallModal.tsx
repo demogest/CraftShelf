@@ -12,9 +12,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { tConflicts } from "../../i18n/domains/conflicts";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
 import type { MarketProject, MarketVersionFile } from "../../types";
 import { canBatchInstall, effectiveMarketLoader, marketProjectModes, matchesMarketFileMode } from "../../types";
+import { analyzeBatchIncompatibilities } from "../../utils/batchConflicts";
 import { formatBytes } from "../../utils/format";
 import type { InstallTargetOption } from "../DiscoverView";
 import { Tooltip } from "../ui/Tooltip";
@@ -54,6 +57,7 @@ export function BatchInstallModal({
   onCompletedKeys,
   onClose,
 }: BatchInstallModalProps) {
+  const { locale } = useTranslation();
   const config = useAppStore((s) => s.config);
   const setProgress = useAppStore((s) => s.setProgress);
   const refreshAll = useAppStore((s) => s.refreshAll);
@@ -234,6 +238,7 @@ export function BatchInstallModal({
       }, 0),
     [installableRows],
   );
+  const incompatibilities = useMemo(() => analyzeBatchIncompatibilities(rows), [rows]);
 
   const handleRemoveRow = (key: string) => {
     if (running) return;
@@ -457,6 +462,21 @@ export function BatchInstallModal({
             </button>
           </div>
 
+          {/* Pre-install incompatibility summary banner */}
+          {incompatibilities.activeConflictRowCount > 0 && (
+            <div
+              role="alert"
+              className="shrink-0 mx-5 mt-3 callout callout-danger ring-1 ring-rose-500/50"
+            >
+              <AlertTriangle aria-hidden="true" />
+              <span>
+                {tConflicts(locale, "batchConflictSummary", {
+                  count: incompatibilities.activeConflictRowCount,
+                })}
+              </span>
+            </div>
+          )}
+
           {/* Queue List */}
           <div className="divide-y divide-[var(--border-subtle)] max-h-[46vh] overflow-y-auto">
             {rows.map((row) => {
@@ -464,6 +484,10 @@ export function BatchInstallModal({
                 row.versions.find((v) => v.versionId === row.selectedVersionId) ??
                 row.versions[0] ??
                 null;
+              const rowConflict = incompatibilities.byRowKey.get(row.key);
+              const hasActiveRowConflict = Boolean(
+                rowConflict && (rowConflict.hasInstalledConflict || rowConflict.hasInBatchConflict),
+              );
               return (
                 <div
                   key={row.key}
@@ -531,6 +555,49 @@ export function BatchInstallModal({
                           </span>
                         )}
                         {row.note && <span className="text-[var(--warning)]">{row.note}</span>}
+                      </div>
+                    )}
+
+                    {rowConflict && rowConflict.entries.length > 0 && (
+                      <div
+                        role={hasActiveRowConflict ? "alert" : "status"}
+                        className={`mt-1.5 rounded-lg border px-2 py-1 text-[11px] space-y-1 ${
+                          hasActiveRowConflict
+                            ? "bg-rose-500/8 border-rose-500/35 text-[var(--danger)]"
+                            : "bg-amber-500/6 border-amber-500/25 text-[var(--warning)]"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1 font-medium">
+                          <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>
+                            {tConflicts(
+                              locale,
+                              rowConflict.hasInstalledConflict
+                                ? "installedConflict"
+                                : "incompatibleMods",
+                            )}
+                          </span>
+                        </div>
+                        <ul className="flex flex-wrap gap-1">
+                          {rowConflict.entries.map((entry, idx) => (
+                            <li
+                              key={`${entry.dep.source}:${entry.dep.projectId}:${idx}`}
+                              className={`badge h-auto py-0.5 whitespace-normal ${
+                                entry.alreadyInstalled || entry.inBatch
+                                  ? "badge-danger ring-1 ring-current"
+                                  : "badge-warning"
+                              }`}
+                            >
+                              <span className="break-all">
+                                {entry.alreadyInstalled
+                                  ? tConflicts(locale, "installedMod", { name: entry.displayName })
+                                  : entry.inBatch
+                                    ? tConflicts(locale, "inBatchMod", { name: entry.displayName })
+                                    : entry.displayName}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
                       </div>
                     )}
                   </div>

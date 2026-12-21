@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Archive,
   Edit3,
   FolderCog,
   FolderOpen,
@@ -16,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Share2,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -24,17 +26,30 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { checkInstanceHealth } from "../api/health";
+import { deleteGameVersionSafe } from "../api/saveVault";
 import { api } from "../api/tauri";
 import { resolveInstallableJavaMajor } from "../config/java";
 import { useEscapeKey } from "../hooks/useEscapeKey";
+import { tHealth } from "../i18n/domains/health";
+import { tSaveVault } from "../i18n/domains/saveVault";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, VersionAddon } from "../types";
+import type { InstanceHealthReport } from "../types/health";
+import { getErrorMessage } from "../utils/errors";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
+import {
+  resolveVersionHealthPresetId,
+  shouldOpenPreLaunchHealthModal,
+} from "../utils/preLaunchGate";
 import { PageHeader } from "./layout/PageHeader";
 import { ExportModal } from "./modals/ExportModal";
+import { HealthCheckModal } from "./modals/HealthCheckModal";
 import { InstallVersionModal } from "./modals/InstallVersionModal";
 import { InstanceWorkspaceModal, type WorkspaceTab } from "./modals/InstanceWorkspaceModal";
 import { ManageAddonsModal } from "./modals/ManageAddonsModal";
+import { WorldVaultModal } from "./modals/WorldVaultModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
@@ -88,6 +103,8 @@ function formatRamLabel(mb: number): string {
 }
 
 export function VersionsView() {
+  const { locale } = useTranslation();
+  const tVault = tSaveVault.bind(null, locale);
   const config = useAppStore((s) => s.config);
   const gameRoots = useAppStore((s) => s.gameRoots);
   const installedVersions = useAppStore((s) => s.installedVersions);
@@ -95,8 +112,11 @@ export function VersionsView() {
   const selectGameRoot = useAppStore((s) => s.selectGameRoot);
   const addGameRoot = useAppStore((s) => s.addGameRoot);
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
+  const refreshAll = useAppStore((s) => s.refreshAll);
+  const selectPreset = useAppStore((s) => s.selectPreset);
   const renameVersion = useAppStore((s) => s.renameVersion);
   const deleteVersion = useAppStore((s) => s.deleteVersion);
+  const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
   const linkVersionModsAsPreset = useAppStore((s) => s.linkVersionModsAsPreset);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
@@ -112,6 +132,15 @@ export function VersionsView() {
 
   const [query, setQuery] = useState("");
   const [showInstallModal, setShowInstallModal] = useState(false);
+  const [showVault, setShowVault] = useState(false);
+  const [healthCheckTarget, setHealthCheckTarget] = useState<{
+    presetId: string;
+    versionId: string;
+    rootPath: string;
+    maxMemoryMb: number;
+    initialReport?: InstanceHealthReport | null;
+  } | null>(null);
+  const [checkingLaunchVersionId, setCheckingLaunchVersionId] = useState<string | null>(null);
   const [managingVersion, setManagingVersion] = useState<InstalledVersion | null>(null);
   const [workspaceTarget, setWorkspaceTarget] = useState<{
     version: InstalledVersion;
@@ -122,6 +151,8 @@ export function VersionsView() {
   const [renameInput, setRenameInput] = useState("");
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<InstalledVersion | null>(null);
   const [ackDeleteSaves, setAckDeleteSaves] = useState(false);
+  const [preserveSaves, setPreserveSaves] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [deleteSaveCheck, setDeleteSaveCheck] = useState<{
     status: "idle" | "loading" | "ok" | "error";
     isIsolated: boolean;
@@ -197,7 +228,7 @@ export function VersionsView() {
           isIsolated: confirmDeleteVersion.isIsolated,
           saveCount: confirmDeleteVersion.saveCount,
           backupCount: 0,
-          error: err instanceof Error ? err.message : String(err),
+          error: getErrorMessage(err),
         });
       });
   }, [confirmDeleteVersion?.versionDir, confirmDeleteVersion?.id, isDeletingVersionBlocked]);
@@ -206,22 +237,66 @@ export function VersionsView() {
     !isDeletingVersionBlocked &&
     (deleteSaveCheck.status === "idle" || deleteSaveCheck.status === "loading");
 
+  const activeRoot =
+    gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
+  const preserving = Boolean(activeRoot?.id && preserveSaves);
   const deleteRequiresSaveAck =
     !isDeletingVersionBlocked &&
     (deleteSaveCheck.status === "error" ||
-      (deleteSaveCheck.status === "ok" &&
+      (!preserving && deleteSaveCheck.status === "ok" &&
         ((deleteSaveCheck.isIsolated && deleteSaveCheck.saveCount > 0) ||
           deleteSaveCheck.backupCount > 0)));
 
-  useEscapeKey(() => setConfirmDeleteVersion(null), !confirmDeleteVersion);
+  const deleteDisabled = deleting || isDeletingVersionBlocked || deleteCheckPending ||
+    (deleteRequiresSaveAck && !ackDeleteSaves);
+  useEscapeKey(() => setConfirmDeleteVersion(null), !confirmDeleteVersion || deleting);
+
+  async function handleDeleteVersion(target: InstalledVersion) {
+    if (deleteDisabled) return;
+    const liveState = useAppStore.getState();
+    const rootPath = normalizePathForCompare(target.rootPath);
+    const versionDir = normalizePathForCompare(target.versionDir);
+    if (liveState.launchingVersionId === target.id || liveState.runningGames.some(
+      (g) => (g.versionId === target.id && normalizePathForCompare(g.rootPath) === rootPath) ||
+        normalizePathForCompare(g.gameDir) === versionDir,
+    )) return;
+
+    // Never silently drop preservation if a rescan removed the selected root.
+    if ((preserveSaves && !activeRoot?.id) ||
+        (activeRoot && normalizePathForCompare(activeRoot.path) !== rootPath)) {
+      pushToast("error", tVault("rootChanged"));
+      setConfirmDeleteVersion(null);
+      return;
+    }
+    setDeleting(true);
+    try {
+      if (!activeRoot?.id) {
+        // The legacy store action calls deleteGameVersion and refreshes the environment.
+        if (await deleteVersion(target.rootPath, target.id)) setConfirmDeleteVersion(null);
+        return;
+      }
+      const { deletedVersionId, preservedSaves } =
+        await deleteGameVersionSafe(activeRoot.id, target.id, preserveSaves);
+      setConfirmDeleteVersion(null);
+      pushToast("success", preservedSaves
+        ? tVault("preserved", {
+            version: deletedVersionId,
+            worlds: preservedSaves.worldsBackedUp,
+            backups: preservedSaves.existingBackupsCopied,
+          })
+        : tVault("versionDeleted", { version: deletedVersionId }));
+      await refreshEnvironment();
+    } catch (error) {
+      pushToast("error", tVault("deleteFailed", { error: getErrorMessage(error) }));
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.isActive) ?? accounts[0] ?? null,
     [accounts],
   );
-
-  const activeRoot =
-    gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -324,6 +399,54 @@ export function VersionsView() {
 
   const maxMemoryMb = launchProfile?.maxMemoryMb ?? 4096;
 
+  const handleLaunchVersion = async (ver: InstalledVersion) => {
+    if (launchingVersionId || checkingLaunchVersionId) return;
+    if (!launchProfile?.preLaunchHealthCheck) {
+      void launchGameVersion({
+        rootPath: ver.rootPath,
+        versionId: ver.id,
+        accountId: activeAccount?.id ?? null,
+        maxMemoryMb,
+      });
+      return;
+    }
+    setCheckingLaunchVersionId(ver.id);
+    const boundPresetId = resolveVersionHealthPresetId(
+      ver.modsDir,
+      config?.activePresetId,
+      config?.gameModsDir,
+    );
+    try {
+      const report = await checkInstanceHealth(boundPresetId, activeRoot?.id ?? null, ver.id);
+      if (shouldOpenPreLaunchHealthModal(report, { autoSyncPreset: false })) {
+        setHealthCheckTarget({
+          presetId: boundPresetId,
+          versionId: ver.id,
+          rootPath: ver.rootPath,
+          maxMemoryMb,
+          initialReport: report,
+        });
+        return;
+      }
+      void launchGameVersion({
+        rootPath: ver.rootPath,
+        versionId: ver.id,
+        accountId: activeAccount?.id ?? null,
+        maxMemoryMb,
+      });
+    } catch {
+      pushToast("info", tHealth(locale, "preLaunchCheckFailed"));
+      setHealthCheckTarget({
+        presetId: boundPresetId,
+        versionId: ver.id,
+        rootPath: ver.rootPath,
+        maxMemoryMb,
+      });
+    } finally {
+      setCheckingLaunchVersionId(null);
+    }
+  };
+
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Compact 64px PageHeader */}
@@ -375,6 +498,17 @@ export function VersionsView() {
               triggerClassName="btn btn-secondary w-8 px-0 text-[var(--text-secondary)]"
               items={headerOverflowItems}
             />
+            <Tooltip content={tVault("title")} side="bottom">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                aria-label={tVault("title")}
+                onClick={() => setShowVault(true)}
+              >
+                <Archive />
+                <span className="hidden lg:inline">{tVault("title")}</span>
+              </button>
+            </Tooltip>
             <Tooltip
               content="导入 Modrinth (.mrpack) / CurseForge / MCBBS (HMCL/PCL2) / MultiMC / 通用整合包并一键部署游玩"
               side="bottom"
@@ -609,11 +743,12 @@ export function VersionsView() {
                 },
                 {
                   id: "delete",
-                  label: "删除版本",
+                  label: tVault("deleteVersion"),
                   icon: <Trash2 className="w-3.5 h-3.5" />,
                   danger: true,
                   onSelect: () => {
                     setAckDeleteSaves(false);
+                    setPreserveSaves(Boolean(activeRoot?.id));
                     setConfirmDeleteVersion(ver);
                   },
                 },
@@ -643,14 +778,8 @@ export function VersionsView() {
                             id: "ver-launch",
                             label: "启动此版本",
                             icon: <Play className="w-3.5 h-3.5" />,
-                            disabled: Boolean(launchingVersionId),
-                            onSelect: () =>
-                              void launchGameVersion({
-                                rootPath: ver.rootPath,
-                                versionId: ver.id,
-                                accountId: activeAccount?.id ?? null,
-                                maxMemoryMb: launchProfile?.maxMemoryMb ?? 4096,
-                              }),
+                            disabled: Boolean(launchingVersionId || checkingLaunchVersionId),
+                            onSelect: () => void handleLaunchVersion(ver),
                           };
                     openContextMenu(
                       e,
@@ -814,29 +943,24 @@ export function VersionsView() {
                     ) : (
                       <Tooltip
                         content={
-                          isLaunching
-                            ? `正在启动 ${ver.id}...`
-                            : launchingVersionId
-                              ? "另一个版本正在启动中，请稍候"
-                              : `启动游戏版本 ${ver.id}`
+                          checkingLaunchVersionId === ver.id
+                            ? tHealth(locale, "checking")
+                            : isLaunching
+                              ? `正在启动 ${ver.id}...`
+                              : launchingVersionId || checkingLaunchVersionId
+                                ? "另一个版本正在启动中，请稍候"
+                                : `启动游戏版本 ${ver.id}`
                         }
                       >
                         <span className="inline-flex">
                           <button
                             type="button"
                             aria-label={`启动 ${ver.id}`}
-                            disabled={Boolean(launchingVersionId)}
-                            onClick={() =>
-                              void launchGameVersion({
-                                rootPath: ver.rootPath,
-                                versionId: ver.id,
-                                accountId: activeAccount?.id ?? null,
-                                maxMemoryMb,
-                              })
-                            }
+                            disabled={Boolean(launchingVersionId || checkingLaunchVersionId)}
+                            onClick={() => void handleLaunchVersion(ver)}
                             className="btn btn-secondary w-8 px-0 text-[var(--text-primary)]"
                           >
-                            {isLaunching ? (
+                            {isLaunching || checkingLaunchVersionId === ver.id ? (
                               <Loader2 className="animate-spin text-[var(--accent)]" />
                             ) : (
                               <Play className="fill-current !w-3.5 !h-3.5" />
@@ -845,6 +969,28 @@ export function VersionsView() {
                         </span>
                       </Tooltip>
                     )}
+
+                    <Tooltip content={tHealth(locale, "title")}>
+                      <button
+                        type="button"
+                        aria-label={`${tHealth(locale, "title")}: ${ver.id}`}
+                        onClick={() =>
+                          setHealthCheckTarget({
+                            presetId: resolveVersionHealthPresetId(
+                              ver.modsDir,
+                              config?.activePresetId,
+                              config?.gameModsDir,
+                            ),
+                            versionId: ver.id,
+                            rootPath: ver.rootPath,
+                            maxMemoryMb,
+                          })
+                        }
+                        className="btn-icon"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                      </button>
+                    </Tooltip>
 
                     <Tooltip content="实例工作台：管理光影、材质、数据包、存档、配置与截图">
                       <button
@@ -875,6 +1021,19 @@ export function VersionsView() {
         )}
       </div>
 
+      {showVault && (
+        <WorldVaultModal
+          key={activeRoot?.id}
+          open={showVault}
+          onClose={() => setShowVault(false)}
+          versions={installedVersions
+            .filter((v) => activeRoot &&
+              normalizePathForCompare(v.rootPath) === normalizePathForCompare(activeRoot.path))
+            .map(({ id, versionDir }) => ({ id, gameDir: versionDir }))}
+          onRestored={() => void refreshInstalledVersions()}
+        />
+      )}
+
       {/* Delete Confirmation Modal */}
       {confirmDeleteVersion && (
         <div
@@ -882,142 +1041,107 @@ export function VersionsView() {
           aria-modal="true"
           aria-labelledby="delete-version-confirm-title"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setConfirmDeleteVersion(null);
+            if (!deleting && e.target === e.currentTarget) setConfirmDeleteVersion(null);
           }}
           className="modal-backdrop"
         >
-          <div className="modal-panel max-w-sm">
+          <div className="modal-panel max-w-md">
             <div className="modal-header">
-              <div className="min-w-0">
-                <h2 id="delete-version-confirm-title" className="modal-title">
-                  <Trash2 className="text-[var(--danger)]" />
-                  删除版本「{confirmDeleteVersion.id}」
-                </h2>
-              </div>
+              <h2 id="delete-version-confirm-title" className="modal-title wrap-anywhere">
+                <Trash2 className="text-[var(--danger)]" />
+                {tVault("deleteTitle", { version: confirmDeleteVersion.id })}
+              </h2>
               <button
                 type="button"
-                aria-label="关闭"
+                aria-label={tVault("close")}
+                disabled={deleting}
                 onClick={() => setConfirmDeleteVersion(null)}
                 className="modal-close"
               >
                 <X />
               </button>
             </div>
-            <div className="modal-body text-[var(--text-secondary)] space-y-2.5 text-xs">
+            <div className="modal-body text-[var(--text-secondary)] space-y-3">
               {isDeletingVersionBlocked ? (
-                <div
-                  role="alert"
-                  className="rounded-lg border border-rose-500/40 bg-rose-500/12 p-3 flex items-start gap-2 text-rose-700 dark:text-rose-300"
-                >
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <div>
-                    <strong>
-                      {isDeletingVersionRunning
-                        ? "该版本正在运行中，无法删除！"
-                        : "该版本正在启动中，无法删除！"}
-                    </strong>
-                    <p className="mt-1">
-                      {isDeletingVersionRunning
-                        ? "请先在控制台或版本列表中强制停止运行中的游戏进程，再执行删除操作。"
-                        : "请等待启动完成并关闭游戏后，再执行删除操作。"}
-                    </p>
-                  </div>
+                <div role="alert" className="flex items-start gap-2 text-[var(--danger)]">
+                  <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                  {tVault(isDeletingVersionRunning ? "running" : "launching")}
                 </div>
               ) : (
                 <>
-                  <p>
-                    确认从磁盘永久删除游戏版本{" "}
-                    <strong className="text-[var(--text-primary)]">{confirmDeleteVersion.id}</strong>{" "}
-                    吗？此操作不可撤销。
-                  </p>
-
-                  <div
-                    role="alert"
-                    className="rounded-lg border border-amber-500/45 bg-amber-500/12 p-3 space-y-2 text-amber-800 dark:text-amber-200"
-                  >
+                  <p>{tVault("deleteQuestion")}</p>
+                  {activeRoot?.id && (
+                    <label className="flex items-start gap-2 cursor-pointer font-medium text-[var(--text-primary)]">
+                      <input
+                        type="checkbox"
+                        checked={preserveSaves}
+                        disabled={deleting}
+                        onChange={(e) => {
+                          setPreserveSaves(e.target.checked);
+                          setAckDeleteSaves(false);
+                        }}
+                        className="mt-1 accent-[var(--accent)]"
+                      />
+                      {tVault("preserve")}
+                    </label>
+                  )}
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 space-y-2">
                     <div className="flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
-                      <div className="space-y-1 text-[11px]">
-                        <strong>重要提示：内置备份也会一并删除</strong>
-                        <p>
-                          删除版本将同时永久删除该版本目录内的所有存档及内置备份 ZIP（
-                          <code className="text-[10px]">craftshelf_backups/saves/</code>
-                          ），请先将重要存档/备份复制到版本目录之外。
-                        </p>
-                      </div>
+                      {preserving
+                        ? <Archive className="size-4 shrink-0 mt-0.5 text-[var(--accent)]" />
+                        : <AlertTriangle className="size-4 shrink-0 mt-0.5 text-amber-500" />}
+                      <p>{tVault(preserving ? "preserveHint" : "discardHint")}</p>
                     </div>
-
                     {deleteCheckPending ? (
-                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-primary)]">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
-                        <span>正在实时复核该版本的存档与备份...</span>
+                      <div role="status" className="flex items-center gap-1.5">
+                        <Loader2 className="size-3.5 animate-spin text-[var(--accent)]" />
+                        {tVault("checking")}
                       </div>
                     ) : deleteSaveCheck.status === "error" ? (
-                      <p className="text-[11px] text-[var(--danger)]">
-                        实时复核存档失败：{deleteSaveCheck.error || "未知错误"}。为防止误删，请手动检查版本目录并勾选下方确认。
-                      </p>
-                    ) : deleteSaveCheck.isIsolated && deleteSaveCheck.saveCount > 0 ? (
-                      <p className="text-[11px] font-medium text-[var(--text-primary)]">
-                        实时检测到 {deleteSaveCheck.saveCount} 个独立目录世界存档
-                        {deleteSaveCheck.backupCount > 0
-                          ? `及 ${deleteSaveCheck.backupCount} 个内置备份 ZIP`
-                          : ""}
-                        ，均会随版本目录一并永久删除。
-                      </p>
-                    ) : deleteSaveCheck.backupCount > 0 ? (
-                      <p className="text-[11px] font-medium text-[var(--text-primary)]">
-                        实时检测到 {deleteSaveCheck.backupCount} 个位于该版本目录内的内置备份 ZIP，将随版本目录一并永久删除。
-                      </p>
-                    ) : !deleteSaveCheck.isIsolated && deleteSaveCheck.saveCount > 0 ? (
-                      <p className="text-[11px] text-[var(--text-muted)]">
-                        该版本使用共享目录，根目录 <code className="text-[10px]">saves/</code> 下的 {deleteSaveCheck.saveCount} 个世界存档不会随此版本文件夹被删除，但版本目录内的内置备份仍会被永久删除。
-                      </p>
-                    ) : deleteSaveCheck.isIsolated ? (
-                      <p className="text-[11px] text-[var(--text-muted)]">
-                        当前未检测到世界存档；该版本开启了独立目录，其文件夹内的光影、材质、配置、本地 mods 与内置备份目录仍会一并移除。
+                      <p role="alert" className="text-[var(--danger)] wrap-anywhere">
+                        {tVault("checkFailed", { error: deleteSaveCheck.error })}
                       </p>
                     ) : (
-                      <p className="text-[11px] text-[var(--text-muted)]">
-                        当前未检测到独立存档；若版本目录内存在手动存放的备份 ZIP，请先移出版本目录。
+                      <p className="text-[var(--text-primary)]">
+                        {tVault(deleteSaveCheck.isIsolated ? "isolated" : "shared", {
+                          worlds: deleteSaveCheck.saveCount,
+                          backups: deleteSaveCheck.backupCount,
+                        })}
                       </p>
                     )}
-
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
+                        disabled={deleting}
                         onClick={() => void handleOpenSubDir(confirmDeleteVersion.versionDir)}
                         className="btn btn-sm btn-secondary"
                       >
                         <FolderOpen />
-                        打开版本目录
+                        {tVault("openDir")}
                       </button>
                       <button
                         type="button"
+                        disabled={deleting}
                         onClick={() => {
-                          const target = confirmDeleteVersion;
                           setConfirmDeleteVersion(null);
-                          setWorkspaceTarget({ version: target, initialTab: "saves" });
+                          setWorkspaceTarget({ version: confirmDeleteVersion, initialTab: "saves" });
                         }}
                         className="btn btn-sm btn-ghost"
                       >
                         <FolderCog />
-                        前往工作台查看存档
+                        {tVault("viewSaves")}
                       </button>
                     </div>
-
                     {deleteRequiresSaveAck && (
-                      <label className="flex items-start gap-2 pt-1 cursor-pointer text-[var(--text-primary)]">
+                      <label className="flex items-start gap-2 cursor-pointer text-[var(--text-primary)]">
                         <input
                           type="checkbox"
                           checked={ackDeleteSaves}
+                          disabled={deleting}
                           onChange={(e) => setAckDeleteSaves(e.target.checked)}
-                          className="mt-0.5 accent-rose-500"
+                          className="mt-1 accent-rose-500"
                         />
-                        <span className="text-[11px]">
-                          {deleteSaveCheck.status === "error"
-                            ? "我已知晓存档复核失败，仍确认永久删除该版本目录内的所有内容及内置备份 ZIP"
-                            : "我已将重要存档/备份复制到版本目录之外，或确认不再需要这些存档与内置备份 ZIP"}
-                        </span>
+                        {tVault(deleteSaveCheck.status === "error" ? "acknowledgeError" : "acknowledgeLoss")}
                       </label>
                     )}
                   </div>
@@ -1027,52 +1151,20 @@ export function VersionsView() {
             <div className="modal-footer">
               <button
                 type="button"
+                disabled={deleting}
                 onClick={() => setConfirmDeleteVersion(null)}
                 className="btn btn-ghost"
               >
-                取消
+                {tVault("cancel")}
               </button>
               <button
                 type="button"
-                disabled={
-                  isDeletingVersionBlocked ||
-                  deleteCheckPending ||
-                  (deleteRequiresSaveAck && !ackDeleteSaves)
-                }
-                onClick={() => {
-                  const target = confirmDeleteVersion;
-                  const liveState = useAppStore.getState();
-                  const liveRoot = normalizePathForCompare(target.rootPath);
-                  const liveVersionDir = normalizePathForCompare(target.versionDir);
-                  const liveRunning = liveState.runningGames.some(
-                    (g) =>
-                      (g.versionId === target.id &&
-                        normalizePathForCompare(g.rootPath) === liveRoot) ||
-                      normalizePathForCompare(g.gameDir) === liveVersionDir,
-                  );
-                  const liveLaunching = liveState.launchingVersionId === target.id;
-                  if (
-                    isDeletingVersionBlocked ||
-                    liveRunning ||
-                    liveLaunching ||
-                    deleteCheckPending ||
-                    (deleteRequiresSaveAck && !ackDeleteSaves)
-                  ) {
-                    return;
-                  }
-                  setConfirmDeleteVersion(null);
-                  void deleteVersion(target.rootPath, target.id);
-                }}
+                disabled={deleteDisabled}
+                onClick={() => void handleDeleteVersion(confirmDeleteVersion)}
                 className="btn btn-danger"
               >
-                {deleteCheckPending ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                {isDeletingVersionRunning
-                  ? "运行中不可删除"
-                  : isDeletingVersionLaunching
-                    ? "启动中不可删除"
-                    : deleteCheckPending
-                      ? "正在复核存档..."
-                      : "确认删除"}
+                {deleting || deleteCheckPending ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                {deleting ? tVault(preserving ? "preserving" : "deleting") : tVault("confirmDelete")}
               </button>
             </div>
           </div>
@@ -1101,6 +1193,54 @@ export function VersionsView() {
             installedVersions.find((v) => v.id === exportingVersion.id) ?? exportingVersion
           }
           onClose={() => setExportingVersion(null)}
+        />
+      )}
+
+      {healthCheckTarget && (
+        <HealthCheckModal
+          open={Boolean(healthCheckTarget)}
+          presetId={healthCheckTarget.presetId}
+          gameRootId={activeRoot?.id ?? null}
+          versionId={healthCheckTarget.versionId}
+          versionLabel={healthCheckTarget.versionId}
+          initialReport={healthCheckTarget.initialReport ?? null}
+          onClose={() => setHealthCheckTarget(null)}
+          onOpenMissingDeps={(pid) => {
+            setHealthCheckTarget(null);
+            void selectPreset(pid);
+            setActiveView("preset");
+          }}
+          onOpenInstallJava={(major) => {
+            setHealthCheckTarget(null);
+            openInstallJavaModal(major);
+          }}
+          onOpenInstallVersion={
+            activeRoot
+              ? () => {
+                  setHealthCheckTarget(null);
+                  setShowInstallModal(true);
+                }
+              : undefined
+          }
+          onProceedLaunch={() => {
+            const target = healthCheckTarget;
+            setHealthCheckTarget(null);
+            if (target) {
+              void launchGameVersion({
+                rootPath: target.rootPath,
+                versionId: target.versionId,
+                accountId: activeAccount?.id ?? null,
+                maxMemoryMb: target.maxMemoryMb,
+              });
+            }
+          }}
+          onRefreshAfterFix={() => {
+            void refreshAll();
+            void refreshEnvironment();
+            if (activeRoot) {
+              void refreshInstalledVersions(activeRoot.path);
+            }
+          }}
         />
       )}
 

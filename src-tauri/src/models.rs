@@ -853,6 +853,8 @@ pub struct LaunchProfileConfig {
     pub window_width: u32,
     pub window_height: u32,
     pub extra_jvm_args: String,
+    #[serde(default)]
+    pub pre_launch_health_check: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

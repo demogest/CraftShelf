@@ -33,6 +33,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { resolveLocale, type LocalePreference, type TranslationKey } from "../../i18n";
+import { tHealth } from "../../i18n/domains/health";
 import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
 import { useTaskStore } from "../../store/useTaskStore";
@@ -87,7 +88,7 @@ function normalizeThemePref(t?: string): ThemePreference {
 }
 
 export function SettingsModal({ initialTab = "appearance", onClose }: SettingsModalProps) {
-  const { t, preference: localePreference, setLocalePreference } = useTranslation();
+  const { t, locale, preference: localePreference, setLocalePreference } = useTranslation();
   const config = useAppStore((s) => s.config);
   const systemEnv = useAppStore((s) => s.systemEnv);
   const runningGames = useAppStore((s) => s.runningGames);
@@ -130,6 +131,9 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
   const [windowWidth, setWindowWidth] = useState(launchProfile?.windowWidth ?? 854);
   const [windowHeight, setWindowHeight] = useState(launchProfile?.windowHeight ?? 480);
   const [extraJvmArgs, setExtraJvmArgs] = useState(launchProfile?.extraJvmArgs ?? "");
+  const [preLaunchHealthCheck, setPreLaunchHealthCheck] = useState(
+    Boolean(launchProfile?.preLaunchHealthCheck),
+  );
   const [savingLaunch, setSavingLaunch] = useState(false);
 
   // Storage tab state
@@ -168,6 +172,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     setWindowWidth(launchProfile.windowWidth);
     setWindowHeight(launchProfile.windowHeight);
     setExtraJvmArgs(launchProfile.extraJvmArgs);
+    setPreLaunchHealthCheck(Boolean(launchProfile.preLaunchHealthCheck));
   }, [launchProfile]);
 
   useEffect(() => {
@@ -263,6 +268,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
         windowWidth: clampedWidth,
         windowHeight: clampedHeight,
         extraJvmArgs: extraJvmArgs.trim(),
+        preLaunchHealthCheck,
       });
     } finally {
       setSavingLaunch(false);
@@ -275,6 +281,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     setWindowWidth(854);
     setWindowHeight(480);
     setExtraJvmArgs("");
+    setPreLaunchHealthCheck(false);
   };
 
   const handleRestartApp = async () => {
@@ -443,7 +450,8 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
       minMemoryMb !== launchProfile.minMemoryMb ||
       windowWidth !== launchProfile.windowWidth ||
       windowHeight !== launchProfile.windowHeight ||
-      extraJvmArgs.trim() !== (launchProfile.extraJvmArgs ?? "").trim());
+      extraJvmArgs.trim() !== (launchProfile.extraJvmArgs ?? "").trim() ||
+      preLaunchHealthCheck !== Boolean(launchProfile.preLaunchHealthCheck));
 
   return (
     <div
@@ -934,6 +942,27 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                     <p className="field-hint">
                       按空格分隔，将追加至 Java 启动命令行（留空则使用默认优化参数）。
                     </p>
+                  </div>
+
+                  <div className="pt-2">
+                    <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                      <input
+                        id="settings-pre-launch-health-check"
+                        type="checkbox"
+                        checked={preLaunchHealthCheck}
+                        disabled={savingLaunch || migrationLocked}
+                        onChange={(e) => setPreLaunchHealthCheck(e.target.checked)}
+                        className="mt-0.5 size-4 shrink-0 accent-[var(--accent)]"
+                      />
+                      <span className="min-w-0 space-y-0.5">
+                        <span className="block text-xs font-medium text-[var(--text-primary)]">
+                          {tHealth(locale, "preLaunchGateLabel")}
+                        </span>
+                        <span className="block text-[11px] leading-relaxed text-[var(--text-muted)]">
+                          {tHealth(locale, "preLaunchGateHint")}
+                        </span>
+                      </span>
+                    </label>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1">

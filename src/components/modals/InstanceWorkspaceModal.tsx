@@ -25,8 +25,11 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { backupWorldToVault } from "../../api/saveVault";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { tSaveVault } from "../../i18n/domains/saveVault";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
 import type {
   InstalledVersion,
@@ -43,6 +46,7 @@ import {
   normalizePathForCompare,
 } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
+import { AssetUpdatesPanel } from "./AssetUpdatesPanel";
 
 export type WorkspaceTab =
   | "shaderpacks"
@@ -101,6 +105,7 @@ export function InstanceWorkspaceModal({
   onAssetsChanged,
 }: InstanceWorkspaceModalProps) {
   const runningGames = useAppStore((s) => s.runningGames);
+  const { locale } = useTranslation();
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [tab, setTab] = useState<WorkspaceTab>(initialTab);
@@ -546,6 +551,27 @@ export function InstanceWorkspaceModal({
     }
   };
 
+  const handleBackupWorldToVault = async (saveName: string) => {
+    setBusyKey(`vault:${saveName}`);
+    try {
+      const backup = await backupWorldToVault(version.versionDir, saveName, version.id, null);
+      pushToast(
+        "success",
+        tSaveVault(locale, "backedUpToVault", {
+          world: saveName,
+          size: formatBytes(backup.size),
+        }),
+      );
+    } catch (e) {
+      pushToast(
+        "error",
+        tSaveVault(locale, "backupToVaultFailed", { error: formatError(e) }),
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleToggleExpandWorld = (saveName: string) => {
     if (expandedWorld === saveName) {
       setExpandedWorld(null);
@@ -778,6 +804,18 @@ export function InstanceWorkspaceModal({
           </div>
         </div>
 
+        <AssetUpdatesPanel
+          gameDir={resolvedGameDir}
+          kind={kind}
+          saveName={expectedSaveName}
+          mcVersion={version.mcVersion || null}
+          isGameRunning={isGameDirRunning}
+          onUpdated={() => {
+            void loadAssets(kind, expectedSaveName);
+            onAssetsChanged?.();
+          }}
+        />
+
         <div className="flex-1 min-h-0 overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           {assetsLoading || !contextMatches ? (
             <div className="h-full min-h-[180px] flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
@@ -989,6 +1027,7 @@ export function InstanceWorkspaceModal({
               const backups = worldBackups[world.saveName] ?? [];
               const loadingThisBackups = backupsLoadingWorld === world.saveName;
               const backingUpThis = busyKey === `backup:${world.saveName}`;
+              const backingUpVaultThis = busyKey === `vault:${world.saveName}`;
 
               return (
                 <div key={world.saveName} className="bg-[var(--bg-surface)]">
@@ -1019,6 +1058,15 @@ export function InstanceWorkspaceModal({
                       >
                         {backingUpThis ? <Loader2 className="animate-spin" /> : <Archive />}
                         ZIP 备份
+                      </button>
+                      <button
+                        type="button"
+                        disabled={anyBusy}
+                        onClick={() => void handleBackupWorldToVault(world.saveName)}
+                        className="btn btn-sm btn-secondary"
+                      >
+                        {backingUpVaultThis ? <Loader2 className="animate-spin" /> : <Database />}
+                        {tSaveVault(locale, "backupToVault")}
                       </button>
                       <button
                         type="button"

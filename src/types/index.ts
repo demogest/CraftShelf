@@ -896,6 +896,7 @@ export interface LaunchProfileConfig {
   windowWidth: number;
   windowHeight: number;
   extraJvmArgs: string;
+  preLaunchHealthCheck?: boolean;
 }
 
 export interface LaunchGameRequest {

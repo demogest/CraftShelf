@@ -10,7 +10,7 @@ import { GameConsoleDrawer } from "./components/GameConsoleDrawer";
 import { LibraryView } from "./components/LibraryView";
 import { ModDetailDrawer } from "./components/ModDetailDrawer";
 import { ModList } from "./components/ModList";
-import { PresetHeader } from "./components/PresetHeader";
+import { PresetHeader, type PresetHealthCheckOpenOptions } from "./components/PresetHeader";
 import { ProgressToast } from "./components/ProgressToast";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
@@ -22,6 +22,7 @@ import { CrashReportModal } from "./components/modals/CrashReportModal";
 import { DataDirRecoveryModal } from "./components/modals/DataDirRecoveryModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ExternalLinkModal } from "./components/modals/ExternalLinkModal";
+import { HealthCheckModal } from "./components/modals/HealthCheckModal";
 import { ImportModal } from "./components/modals/ImportModal";
 import { LinkImportModal } from "./components/modals/LinkImportModal";
 import { ProtocolPromptModal } from "./components/modals/ProtocolPromptModal";
@@ -44,6 +45,9 @@ export default function App() {
   const { t } = useTranslation();
   const init = useAppStore((s) => s.init);
   const refreshAll = useAppStore((s) => s.refreshAll);
+  const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
+  const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
+  const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const initialized = useAppStore((s) => s.initialized);
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
@@ -60,6 +64,7 @@ export default function App() {
   const handleGameExit = useAppStore((s) => s.handleGameExit);
   const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
   const installJavaInitialMajor = useAppStore((s) => s.installJavaInitialMajor);
+  const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
   const closeInstallJavaModal = useAppStore((s) => s.closeInstallJavaModal);
   const missingJavaPrompt = useAppStore((s) => s.missingJavaPrompt);
   const dismissMissingJavaPrompt = useAppStore((s) => s.dismissMissingJavaPrompt);
@@ -102,6 +107,9 @@ export default function App() {
   const [showAddFromLib, setShowAddFromLib] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showMissingDepsModal, setShowMissingDepsModal] = useState(false);
+  const [healthCheckContext, setHealthCheckContext] = useState<PresetHealthCheckOpenOptions | null>(
+    null,
+  );
 
   useEffect(() => {
     void init();
@@ -443,6 +451,7 @@ export default function App() {
                 onOpenSettings={() => openSettings("sync")}
                 onOpenUpdateModal={() => setShowUpdateModal(true)}
                 onOpenMissingDepsModal={() => setShowMissingDepsModal(true)}
+                onOpenHealthCheck={(opts) => setHealthCheckContext(opts ?? {})}
               />
               <ModList
                 detail={currentDetail}
@@ -599,6 +608,51 @@ export default function App() {
         <MissingDepsModal
           preset={currentDetail.preset}
           onClose={() => setShowMissingDepsModal(false)}
+        />
+      )}
+
+      {healthCheckContext && currentDetail && (
+        <HealthCheckModal
+          open={Boolean(healthCheckContext)}
+          presetId={currentDetail.preset.id}
+          gameRootId={healthCheckContext.gameRootId ?? null}
+          versionId={healthCheckContext.version?.id ?? null}
+          versionLabel={healthCheckContext.version?.id}
+          initialReport={healthCheckContext.initialReport ?? null}
+          onClose={() => setHealthCheckContext(null)}
+          onOpenMissingDeps={() => {
+            setHealthCheckContext(null);
+            setShowMissingDepsModal(true);
+          }}
+          onOpenInstallJava={(major) => {
+            setHealthCheckContext(null);
+            openInstallJavaModal(major);
+          }}
+          onOpenInstallVersion={() => {
+            setHealthCheckContext(null);
+            setActiveView("versions");
+          }}
+          onProceedLaunch={
+            healthCheckContext.launchOnProceed && healthCheckContext.version
+              ? () => {
+                  const targetVersion = healthCheckContext.version!;
+                  const pid = currentDetail.preset.id;
+                  setHealthCheckContext(null);
+                  void launchGameVersion({
+                    rootPath: targetVersion.rootPath,
+                    versionId: targetVersion.id,
+                    syncPresetId: pid,
+                  });
+                }
+              : undefined
+          }
+          onRefreshAfterFix={() => {
+            void refreshAll();
+            void refreshEnvironment();
+            if (healthCheckContext.version) {
+              void refreshInstalledVersions(healthCheckContext.version.rootPath);
+            }
+          }}
         />
       )}
 

@@ -11,7 +11,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 /// Bump whenever metadata/JiJ/icon parsing improves so existing cached mods in SQLite auto-refresh once on startup.
-pub const MOD_PARSER_VERSION: &str = "6";
+pub const MOD_PARSER_VERSION: &str = "7";
 
 #[derive(Debug, Clone)]
 pub struct ParsedMod {
@@ -804,6 +804,24 @@ fn clean_mc_text(input: &str) -> String {
     out.trim().to_string()
 }
 
+fn json_version_range(value: &JsonValue) -> String {
+    let range = match value {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(values) => values
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" || "),
+        _ => String::new(),
+    };
+    if range.trim().is_empty() {
+        "*".into()
+    } else {
+        range
+    }
+}
+
 fn parse_fabric<R: Read + std::io::Seek>(
     v: &JsonValue,
     archive: &mut ZipArchive<R>,
@@ -879,25 +897,20 @@ fn parse_fabric<R: Read + std::io::Seek>(
 
     let mut mc_version = None;
     let mut dependencies = Vec::new();
-    if let Some(deps) = v.get("depends").and_then(|x| x.as_object()) {
+    for kind in ["depends", "breaks", "conflicts"] {
+        let Some(deps) = v.get(kind).and_then(JsonValue::as_object) else {
+            continue;
+        };
         for (dep_id, range_val) in deps {
-            let range = match range_val {
-                JsonValue::String(s) => s.clone(),
-                JsonValue::Array(arr) => arr
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" || "),
-                _ => "*".to_string(),
-            };
-            if dep_id == "minecraft" {
+            let range = json_version_range(range_val);
+            if kind == "depends" && dep_id == "minecraft" {
                 mc_version = Some(range.clone());
             }
             dependencies.push(ModDependency {
                 mod_id: dep_id.clone(),
                 version_range: range,
-                mandatory: true,
-                kind: "depends".to_string(),
+                mandatory: kind != "conflicts",
+                kind: kind.into(),
                 loader: None,
             });
         }
@@ -991,40 +1004,40 @@ fn parse_quilt<R: Read + std::io::Seek>(
 
     let mut mc_version = None;
     let mut dependencies = Vec::new();
-    if let Some(arr) = ql.get("depends").and_then(|x| x.as_array()) {
+    for kind in ["depends", "breaks"] {
+        let Some(arr) = ql.get(kind).and_then(JsonValue::as_array) else {
+            continue;
+        };
         for dep in arr {
-            if let Some(s) = dep.as_str() {
-                dependencies.push(ModDependency {
-                    mod_id: s.to_string(),
-                    version_range: "*".to_string(),
-                    mandatory: true,
-                    kind: "depends".to_string(),
-                    loader: None,
-                });
-            } else if let Some(dep_id) = dep.get("id").and_then(|x| x.as_str()) {
-                let versions = match &dep["versions"] {
-                    JsonValue::Array(v) => v
-                        .iter()
-                        .filter_map(JsonValue::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" || "),
-                    v => v.as_str().unwrap_or("*").to_owned(),
-                };
-                let optional = dep
-                    .get("optional")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-                if dep_id == "minecraft" {
-                    mc_version = Some(versions.clone());
-                }
-                dependencies.push(ModDependency {
-                    mod_id: dep_id.to_string(),
-                    version_range: versions,
-                    mandatory: !optional,
-                    kind: "depends".to_string(),
-                    loader: None,
-                });
+            let Some(id) = dep.as_str().or_else(|| dep["id"].as_str()) else {
+                continue;
+            };
+            let range = json_version_range(&dep["versions"]);
+            if kind == "depends" && id == "minecraft" && dep.is_object() {
+                mc_version = Some(range.clone());
             }
+            // The flat dependency model cannot evaluate Quilt's unless requirement.
+            // Warn about conditional breaks instead of blocking a valid combination.
+            let conditional = kind == "breaks"
+                && match &dep["unless"] {
+                    JsonValue::String(s) => !s.trim().is_empty(),
+                    JsonValue::Array(a) => !a.is_empty(),
+                    JsonValue::Object(o) => !o.is_empty(),
+                    _ => false,
+                };
+            let mandatory = !conditional && !dep["optional"].as_bool().unwrap_or(false);
+            dependencies.push(ModDependency {
+                mod_id: id.to_string(),
+                version_range: range,
+                mandatory,
+                kind: if kind == "breaks" && !mandatory {
+                    "conflicts"
+                } else {
+                    kind
+                }
+                .into(),
+                loader: None,
+            });
         }
     }
 
@@ -1192,23 +1205,30 @@ fn parse_forge_toml<R: Read + std::io::Seek>(
                     .and_then(|x| x.as_str())
                     .unwrap_or("*")
                     .to_string();
-                let mandatory = dep
-                    .get("mandatory")
-                    .and_then(|x| x.as_bool())
-                    .or_else(|| {
-                        dep.get("type")
-                            .and_then(|x| x.as_str())
-                            .map(|t| t.eq_ignore_ascii_case("required"))
-                    })
-                    .unwrap_or(true);
-                if dep_id == "minecraft" {
+                let dep_type = dep
+                    .get("type")
+                    .and_then(toml::Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let (kind, mandatory) = match dep_type.as_deref() {
+                    Some("incompatible") => ("incompatible", true),
+                    Some("discouraged") => ("discouraged", false),
+                    Some("required") => ("depends", true),
+                    Some("optional") => ("depends", false),
+                    _ => (
+                        "depends",
+                        dep.get("mandatory")
+                            .and_then(toml::Value::as_bool)
+                            .unwrap_or(dep_type.is_none()),
+                    ),
+                };
+                if kind == "depends" && dep_id == "minecraft" {
                     mc_version = Some(range.clone());
                 }
                 dependencies.push(ModDependency {
                     mod_id: dep_id.to_string(),
                     version_range: range,
                     mandatory,
-                    kind: "depends".to_string(),
+                    kind: kind.into(),
                     loader: None,
                 });
             }
@@ -1464,5 +1484,141 @@ fn fallback_parsed_mod(
             preset_names: Vec::new(),
         },
         icon_bytes: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    fn parse_jar(files: &[(&str, &str)]) -> ModInfo {
+        let mut jar = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(path, body) in files {
+            jar.start_file(path, SimpleFileOptions::default()).unwrap();
+            jar.write_all(body.as_bytes()).unwrap();
+        }
+        let bytes = jar.finish().unwrap().into_inner();
+        parse_mod_from_bytes(&bytes, "hash".into(), "example.jar").info
+    }
+
+    fn check(
+        info: &ModInfo,
+        id: &str,
+        kind: &str,
+        range: &str,
+        mandatory: bool,
+        loader: Option<&str>,
+    ) {
+        let expected = ModDependency {
+            mod_id: id.into(),
+            version_range: range.into(),
+            mandatory,
+            kind: kind.into(),
+            loader: loader.map(str::to_owned),
+        };
+        assert!(
+            info.dependencies.contains(&expected),
+            "missing {expected:?} in {:?}",
+            info.dependencies
+        );
+    }
+
+    const FABRIC: &str = r#"{
+        "id":"example", "version":"1.0",
+        "depends":{"minecraft":"1.21"},
+        "breaks":{"old":"<2", "other":["1","3"], "minecraft":"<1.20"},
+        "conflicts":{"slow":"*", "legacy":["<1",">2"], "empty":[]}
+    }"#;
+
+    #[test]
+    fn fabric_parses_hard_and_soft_ranges() {
+        let info = parse_jar(&[("fabric.mod.json", FABRIC)]);
+        assert_eq!(info.mc_version.as_deref(), Some("1.21"));
+        check(&info, "old", "breaks", "<2", true, None);
+        check(&info, "other", "breaks", "1 || 3", true, None);
+        check(&info, "slow", "conflicts", "*", false, None);
+        check(&info, "legacy", "conflicts", "<1 || >2", false, None);
+        check(&info, "empty", "conflicts", "*", false, None);
+    }
+
+    #[test]
+    fn quilt_conditional_and_optional_breaks_only_warn() {
+        let info = parse_jar(&[(
+            "quilt.mod.json",
+            r#"{"quilt_loader":{
+            "id":"example","version":"1.0",
+            "breaks":["old", {"id":"other","versions":["1","3"],"unless":[]},
+                {"id":"slow","versions":"<2","optional":true},
+                {"id":"conditional","unless":{"id":"patch"}},
+                {"id":"patched","unless":["patch"]}]
+        }}"#,
+        )]);
+        check(&info, "old", "breaks", "*", true, None);
+        check(&info, "other", "breaks", "1 || 3", true, None);
+        check(&info, "slow", "conflicts", "<2", false, None);
+        check(&info, "conditional", "conflicts", "*", false, None);
+        check(&info, "patched", "conflicts", "*", false, None);
+    }
+
+    const TOML: &str = r#"
+        [[mods]]
+        modId = "example"
+        version = "1.0"
+        [[dependencies.example]]
+        modId = "minecraft"
+        type = "required"
+        mandatory = false
+        versionRange = "[1.21,)"
+        [[dependencies.example]]
+        modId = "minecraft"
+        type = "InCompatible"
+        mandatory = false
+        versionRange = "[1.22]"
+        [[dependencies.example]]
+        modId = "slow"
+        type = "DISCOURAGED"
+        mandatory = true
+        [[dependencies.example]]
+        modId = "extra"
+        type = "optional"
+        mandatory = true
+        [[dependencies.example]]
+        modId = "classic"
+        mandatory = false
+    "#;
+
+    #[test]
+    fn forge_types_take_precedence_without_replacing_minecraft_requirement() {
+        for path in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+            let info = parse_jar(&[(path, TOML)]);
+            assert_eq!(info.mc_version.as_deref(), Some("[1.21,)"));
+            assert_eq!(info.dependencies.len(), 5);
+            check(&info, "minecraft", "depends", "[1.21,)", true, None);
+            check(&info, "minecraft", "incompatible", "[1.22]", true, None);
+            check(&info, "slow", "discouraged", "*", false, None);
+            check(&info, "extra", "depends", "*", false, None);
+            check(&info, "classic", "depends", "*", false, None);
+        }
+    }
+
+    #[test]
+    fn multiloader_jar_scopes_all_conflicts_to_their_manifest() {
+        let info = parse_jar(&[
+            ("fabric.mod.json", FABRIC),
+            ("META-INF/neoforge.mods.toml", TOML),
+        ]);
+        check(&info, "old", "breaks", "<2", true, Some("fabric"));
+        check(&info, "slow", "conflicts", "*", false, Some("fabric"));
+        check(
+            &info,
+            "minecraft",
+            "incompatible",
+            "[1.22]",
+            true,
+            Some("neoforge"),
+        );
+        check(&info, "slow", "discouraged", "*", false, Some("neoforge"));
     }
 }

@@ -1,6 +1,7 @@
-//! All managed paths are relative to a verified game or version directory.
-//! Only the source of an explicit file import may be external.
+//! Managed paths are relative to a verified instance or independent backup vault.
 use crate::core::fs_safety::{safe_join, sanitize_single_filename};
+use crate::core::storage::{normalize_path_for_compare, CasStorage};
+use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ const CONFIG_EXT: &[&str] = &[
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp", "gif"];
 const DISABLED: &str = ".disabled";
 const BACKUPS: &str = "craftshelf_backups/saves";
+const VAULT_SETTING: &str = "world_backup_vault_dir";
+const WORLD_BACKUP: &str = "world_save_backup";
 const MAX_WORLD_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 const MAX_WORLD_ENTRIES: usize = 1_000_000;
 
@@ -95,6 +98,46 @@ pub struct DeletedWorld {
     pub save_name: String,
     pub deleted: bool,
     pub backup: Option<FileInfo>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldVaultConfig {
+    pub vault_dir: String,
+    pub is_custom: bool,
+    pub backup_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultWorldBackup {
+    pub file_name: String,
+    pub world_name: String,
+    pub source_version_id: Option<String>,
+    pub backup_kind: String,
+    pub size: u64,
+    pub created_at: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreserveSavesReport {
+    pub vault_dir: String,
+    pub worlds_backed_up: usize,
+    pub existing_backups_copied: usize,
+    pub saved_files: Vec<String>,
+}
+
+// The archive name and size always come from disk, never from the sidecar.
+#[derive(Serialize, Deserialize)]
+struct WorldBackupMeta {
+    world_name: String,
+    source_version_id: Option<String>,
+    backup_kind: String,
+    created_at: DateTime<Utc>,
+    notes: Option<String>,
 }
 
 fn invalid(message: impl Into<String>) -> AppError {
@@ -580,33 +623,7 @@ impl Instance {
                     .ok_or_else(|| invalid("时间超出范围"))?
             ),
         )?;
-        atomic_write(&target, false, |file| {
-            let mut zip = ZipWriter::new(file);
-            let options =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            // Never delete after producing an archive that exceeds our restore limits.
-            let mut remaining = MAX_WORLD_BYTES;
-            let mut count = 0;
-            walk(&world, |path, meta| {
-                count += 1;
-                if count > MAX_WORLD_ENTRIES || (meta.is_file() && meta.len() > remaining) {
-                    return Err(invalid("存档超出可还原的大小或条目数限制"));
-                }
-                let rel = relative(&world, path)?;
-                if meta.is_dir() {
-                    zip.add_directory(format!("{rel}/"), options)?;
-                } else {
-                    remaining -= meta.len();
-                    zip.start_file(rel, options.large_file(meta.len() >= u32::MAX as u64))?;
-                    if io::copy(&mut File::open(path)?, &mut zip)? != meta.len() {
-                        return Err(invalid("备份过程中存档发生变化"));
-                    }
-                }
-                Ok(())
-            })?;
-            zip.finish()?;
-            Ok(())
-        })?;
+        atomic_write(&target, false, |file| write_world_zip(&world, file))?;
         file_info(target)
     }
 
@@ -650,20 +667,29 @@ impl Instance {
         if !required(&src)?.is_file() {
             return Err(invalid("备份不是文件"));
         }
+        self.restore_from(&world, &src, ensure_stopped)
+    }
+
+    fn restore_from(
+        &self,
+        world: &Path,
+        src: &Path,
+        ensure_stopped: impl Fn() -> AppResult<()>,
+    ) -> AppResult<()> {
         let saves = checked(&self.game_dir, "saves")?;
         fs::create_dir_all(&saves)?;
         let stage = saves.join(format!(".restore-{}", Uuid::new_v4()));
         fs::create_dir(&stage)?;
         let result = (|| {
-            extract(&src, &stage)?;
-            if inspect(&world)?.is_some() {
-                walk(&world, |_, _| Ok(()))?;
+            read_world_zip(File::open(src)?, Some(&stage))?;
+            if inspect(world)?.is_some() {
+                walk(world, |_, _| Ok(()))?;
                 if world.join("level.dat").is_file() && !stage.join("level.dat").is_file() {
                     return Err(invalid("备份缺少 level.dat，拒绝覆盖当前存档"));
                 }
             }
             ensure_stopped()?;
-            replace_world(&world, &stage)
+            replace_world(world, &stage)
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(stage);
@@ -672,13 +698,41 @@ impl Instance {
     }
 }
 
+fn write_world_zip(world: &Path, file: &mut File) -> AppResult<()> {
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    // Never delete after producing an archive that exceeds our restore limits.
+    let mut remaining = MAX_WORLD_BYTES;
+    let mut count = 0;
+    walk(world, |path, meta| {
+        count += 1;
+        if count > MAX_WORLD_ENTRIES || (meta.is_file() && meta.len() > remaining) {
+            return Err(invalid("存档超出可还原的大小或条目数限制"));
+        }
+        let rel = relative(world, path)?;
+        if meta.is_dir() {
+            zip.add_directory(format!("{rel}/"), options)?;
+        } else {
+            remaining -= meta.len();
+            zip.start_file(rel, options.large_file(meta.len() >= u32::MAX as u64))?;
+            if io::copy(&mut File::open(path)?, &mut zip)? != meta.len() {
+                return Err(invalid("备份过程中存档发生变化"));
+            }
+        }
+        Ok(())
+    })?;
+    zip.finish()?;
+    Ok(())
+}
+
 fn backup_owner(name: &str) -> Option<&str> {
     let (world, stamp) = name.strip_suffix(".zip")?.rsplit_once('-')?;
     (!stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())).then_some(world)
 }
 
-fn extract(src: &Path, stage: &Path) -> AppResult<()> {
-    let mut zip = ZipArchive::new(File::open(src)?)?;
+// Without a stage, verify paths, lengths and CRCs without writing a second copy.
+fn read_world_zip(file: impl Read + io::Seek, stage: Option<&Path>) -> AppResult<()> {
+    let mut zip = ZipArchive::new(file)?;
     // Bound both declared and actual decompressed sizes. Never restore links,
     // permissions, absolute paths or parent components from an archive.
     let mut remaining = MAX_WORLD_BYTES;
@@ -692,21 +746,375 @@ fn extract(src: &Path, stage: &Path) -> AppResult<()> {
         }
         let name = entry.name()?;
         let rel = name.strip_suffix('/').unwrap_or(&name);
-        let dest = checked(stage, rel)?;
-        if entry.is_dir() {
-            fs::create_dir_all(dest)?;
-        } else {
-            fs::create_dir_all(dest.parent().ok_or_else(|| invalid("无效备份路径"))?)?;
-            let mut out = File::create_new(&dest)?;
-            let size = entry.size();
-            let written = io::copy(&mut entry.by_ref().take(size + 1), &mut out)?;
-            if written != size {
-                return Err(invalid("备份条目长度不匹配"));
+        let mut out = if let Some(stage) = stage {
+            let dest = checked(stage, rel)?;
+            if entry.is_dir() {
+                fs::create_dir_all(dest)?;
+                continue;
             }
-            remaining -= written;
+            fs::create_dir_all(dest.parent().ok_or_else(|| invalid("无效备份路径"))?)?;
+            Some(File::create_new(dest)?)
+        } else {
+            for segment in rel.split(['/', '\\']) {
+                sanitize_single_filename(segment)?;
+            }
+            None
+        };
+        let size = entry.size();
+        let mut input = entry.by_ref().take(size + 1);
+        let written = match &mut out {
+            Some(file) => io::copy(&mut input, file)?,
+            None => io::copy(&mut input, &mut io::sink())?,
+        };
+        if written != size {
+            return Err(invalid("备份条目长度不匹配"));
+        }
+        remaining -= written;
+    }
+    Ok(())
+}
+
+fn validate_vault_path(dir: &Path) -> AppResult<()> {
+    if !dir.is_absolute() || dir.parent().is_none() {
+        return Err(invalid("存档备份库必须是绝对目录路径，且不能是磁盘根目录"));
+    }
+    for part in dir.components() {
+        match part {
+            Component::ParentDir => return Err(invalid("存档备份库路径不能包含 ..")),
+            Component::Normal(s) => {
+                sanitize_single_filename(s.to_str().ok_or_else(|| invalid("无效备份库路径"))?)?;
+            }
+            #[cfg(windows)]
+            Component::Prefix(prefix)
+                if matches!(
+                    prefix.kind(),
+                    std::path::Prefix::DeviceNS(_) | std::path::Prefix::Verbatim(_)
+                ) =>
+            {
+                return Err(invalid("不能使用设备路径作为存档备份库"));
+            }
+            _ => {}
+        }
+    }
+    // Check parents first, even when the chosen directory doesn't exist yet.
+    for parent in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if inspect(parent)?.is_some_and(|m| !m.is_dir()) {
+            return Err(invalid("存档备份库路径不是目录"));
         }
     }
     Ok(())
+}
+
+fn ensure_external(vault: &Path, protected: &Path) -> AppResult<()> {
+    if normalize_path_for_compare(vault).starts_with(normalize_path_for_compare(protected)) {
+        return Err(invalid("存档备份库不能位于游戏版本或存档目录内"));
+    }
+    Ok(())
+}
+
+fn vault_location(
+    db: &Database,
+    storage: &CasStorage,
+    custom: Option<&str>,
+) -> AppResult<(PathBuf, bool)> {
+    let custom = custom.filter(|s| !s.trim().is_empty());
+    let dir = custom
+        .map(PathBuf::from)
+        .unwrap_or_else(|| storage.data_dir().join("world_backups"));
+    validate_vault_path(&dir)?;
+    for root in db.list_saved_game_roots()? {
+        let root = Path::new(&root.path);
+        ensure_external(&dir, &root.join("versions"))?;
+        ensure_external(&dir, &root.join("saves"))?;
+    }
+    Ok((dir, custom.is_some()))
+}
+
+pub fn resolve_world_backup_vault_dir(
+    db: &Database,
+    storage: &CasStorage,
+) -> AppResult<(PathBuf, bool)> {
+    vault_location(db, storage, db.get_setting(VAULT_SETTING)?.as_deref())
+}
+
+fn vault_config(dir: &Path, is_custom: bool) -> AppResult<WorldVaultConfig> {
+    let backups = list_vault_world_backups(dir)?;
+    Ok(WorldVaultConfig {
+        vault_dir: dir.display().to_string(),
+        is_custom,
+        backup_count: backups.len(),
+        total_bytes: backups.iter().map(|b| b.size).sum(),
+    })
+}
+
+pub fn get_world_backup_vault_config(
+    db: &Database,
+    storage: &CasStorage,
+) -> AppResult<WorldVaultConfig> {
+    let (dir, custom) = resolve_world_backup_vault_dir(db, storage)?;
+    vault_config(&dir, custom)
+}
+
+pub fn set_world_backup_vault_dir(
+    db: &Database,
+    storage: &CasStorage,
+    custom_dir: Option<String>,
+) -> AppResult<WorldVaultConfig> {
+    let (dir, custom) = vault_location(db, storage, custom_dir.as_deref())?;
+    fs::create_dir_all(&dir)?;
+    let config = vault_config(&dir, custom)?;
+    db.set_setting(VAULT_SETTING, custom.then_some(config.vault_dir.as_str()))?;
+    Ok(config)
+}
+
+fn sidecar(archive: &Path) -> PathBuf {
+    let mut path = archive.as_os_str().to_owned();
+    path.push(".meta.json");
+    path.into()
+}
+
+fn vault_archive(vault: &Path, name: &str) -> AppResult<PathBuf> {
+    validate_vault_path(vault)?;
+    sanitize_single_filename(name)?;
+    let archive = checked(vault, name)?;
+    if !matches_ext(&archive, &["zip"]) || !required(&archive)?.is_file() {
+        return Err(invalid("存档备份必须是 ZIP 文件"));
+    }
+    Ok(archive)
+}
+
+fn inferred_world(name: &str) -> &str {
+    backup_owner(name).unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(stem, _)| stem))
+}
+
+impl WorldBackupMeta {
+    fn into_backup(self, file: FileInfo) -> VaultWorldBackup {
+        VaultWorldBackup {
+            file_name: file.file_name,
+            world_name: self.world_name,
+            source_version_id: self.source_version_id,
+            backup_kind: self.backup_kind,
+            size: file.size,
+            created_at: self
+                .created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            notes: self.notes,
+        }
+    }
+}
+
+fn vault_entry(archive: PathBuf, allow_other_kind: bool) -> AppResult<Option<VaultWorldBackup>> {
+    let path = sidecar(&archive);
+    let file = file_info(archive)?;
+    let meta = if let Some(info) = inspect(&path)? {
+        if !info.is_file() || info.len() > CONFIG_LIMIT {
+            return Err(invalid("存档备份元数据文件无效"));
+        }
+        let meta: WorldBackupMeta = serde_json::from_reader(File::open(path)?.take(CONFIG_LIMIT))?;
+        if meta.backup_kind != WORLD_BACKUP {
+            if allow_other_kind {
+                return Ok(None);
+            }
+            return Err(invalid("不是世界存档备份"));
+        }
+        meta
+    } else {
+        WorldBackupMeta {
+            world_name: inferred_world(&file.file_name).to_owned(),
+            source_version_id: None,
+            backup_kind: WORLD_BACKUP.into(),
+            created_at: file.modified_at,
+            notes: None,
+        }
+    };
+    Ok(Some(meta.into_backup(file)))
+}
+
+pub fn list_vault_world_backups(vault_dir: &Path) -> AppResult<Vec<VaultWorldBackup>> {
+    validate_vault_path(vault_dir)?;
+    let mut backups = Vec::new();
+    if inspect(vault_dir)?.is_some() {
+        for entry in fs::read_dir(vault_dir)? {
+            let path = entry?.path();
+            if matches_ext(&path, &["zip"]) && required(&path)?.is_file() {
+                if let Some(backup) = vault_entry(path, true)? {
+                    backups.push(backup);
+                }
+            }
+        }
+    }
+    backups.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    Ok(backups)
+}
+
+fn store_archive(
+    vault: &Path,
+    preferred: &str,
+    meta: WorldBackupMeta,
+    write: impl FnOnce(&mut File) -> AppResult<()>,
+) -> AppResult<VaultWorldBackup> {
+    fs::create_dir_all(vault)?;
+    let mut dest = checked(vault, preferred)?;
+    if inspect(&dest)?.is_some() || inspect(&sidecar(&dest))?.is_some() {
+        dest = vault.join(format!("{}.zip", Uuid::new_v4()));
+    }
+    let path = sidecar(&dest);
+    let bytes = serde_json::to_vec(&meta)?;
+    if bytes.len() as u64 > CONFIG_LIMIT {
+        return Err(invalid("存档备份元数据超过 2 MiB"));
+    }
+    // Publish the ZIP last. No unverified archive can appear in a listing.
+    atomic_write(&path, false, |file| Ok(file.write_all(&bytes)?))?;
+    let result = atomic_write(&dest, false, |file| {
+        write(file)?;
+        io::Seek::rewind(file)?;
+        read_world_zip(file, None)
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(meta.into_backup(file_info(dest)?))
+}
+
+pub fn backup_world_to_vault(
+    instance: &Instance,
+    vault_dir: &Path,
+    world_folder: &str,
+    source_version_id: Option<&str>,
+    notes: Option<&str>,
+) -> AppResult<VaultWorldBackup> {
+    validate_vault_path(vault_dir)?;
+    ensure_external(vault_dir, &instance.root.join("versions"))?;
+    ensure_external(vault_dir, &instance.game_dir.join("saves"))?;
+    let world = instance.world(world_folder)?;
+    required(&world)?;
+    let now = Utc::now();
+    let stamp = now
+        .timestamp_nanos_opt()
+        .ok_or_else(|| invalid("时间超出范围"))?;
+    let meta = WorldBackupMeta {
+        world_name: world_folder.into(),
+        source_version_id: source_version_id.map(str::to_owned),
+        backup_kind: WORLD_BACKUP.into(),
+        created_at: now,
+        notes: notes.map(str::to_owned),
+    };
+    store_archive(
+        vault_dir,
+        &format!("{world_folder}-{stamp}.zip"),
+        meta,
+        |file| write_world_zip(&world, file),
+    )
+}
+
+pub fn restore_vault_world_backup(
+    instance: &Instance,
+    vault_dir: &Path,
+    backup_file_name: &str,
+    target_world_name: Option<&str>,
+) -> AppResult<World> {
+    restore_vault_world_backup_guarded(
+        instance,
+        vault_dir,
+        backup_file_name,
+        target_world_name,
+        || Ok(()),
+    )
+}
+
+pub(crate) fn restore_vault_world_backup_guarded(
+    instance: &Instance,
+    vault_dir: &Path,
+    backup_file_name: &str,
+    target_world_name: Option<&str>,
+    ensure_stopped: impl Fn() -> AppResult<()>,
+) -> AppResult<World> {
+    ensure_stopped()?;
+    let archive = vault_archive(vault_dir, backup_file_name)?;
+    let backup = vault_entry(archive.clone(), false)?.ok_or_else(|| invalid("不是世界存档备份"))?;
+    let name = target_world_name.unwrap_or(&backup.world_name);
+    let world = instance.world(name)?;
+    ensure_external(vault_dir, &world)?;
+    let backup_count = instance.list_backups(name)?.items.len();
+    instance.restore_from(&world, &archive, ensure_stopped)?;
+    let (size, modified_at) = stats(&world)?;
+    Ok(World {
+        save_name: name.to_owned(),
+        has_level_dat: world.join("level.dat").is_file(),
+        size,
+        modified_at,
+        backup_count,
+    })
+}
+
+pub fn delete_vault_world_backup(vault_dir: &Path, backup_file_name: &str) -> AppResult<()> {
+    let archive = vault_archive(vault_dir, backup_file_name)?;
+    let path = sidecar(&archive);
+    let metadata = inspect(&path)?;
+    if metadata.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(invalid("存档备份元数据不是文件"));
+    }
+    fs::remove_file(archive)?;
+    if metadata.is_some() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub fn preserve_version_saves_to_vault(
+    instance_dir: &Path,
+    version_id: &str,
+    vault_dir: &Path,
+) -> AppResult<PreserveSavesReport> {
+    validate_vault_path(vault_dir)?;
+    ensure_external(vault_dir, instance_dir)?;
+    let instance = Instance::open(instance_dir)?;
+    let mut report = PreserveSavesReport {
+        vault_dir: vault_dir.display().to_string(),
+        worlds_backed_up: 0,
+        existing_backups_copied: 0,
+        saved_files: Vec::new(),
+    };
+    // Shared root saves survive version deletion. Only enumerate the directory being removed.
+    for path in children(&checked(&instance.version_dir, "saves")?)? {
+        if required(&path)?.is_dir() {
+            let backup = backup_world_to_vault(
+                &instance,
+                vault_dir,
+                &name_of(&path)?,
+                Some(version_id),
+                None,
+            )?;
+            report.saved_files.push(backup.file_name);
+            report.worlds_backed_up += 1;
+        }
+    }
+    for path in children(&checked(&instance.version_dir, BACKUPS)?)? {
+        if matches_ext(&path, &["zip"]) && required(&path)?.is_file() {
+            let file = file_info(path)?;
+            let meta = WorldBackupMeta {
+                world_name: inferred_world(&file.file_name).into(),
+                source_version_id: Some(version_id.into()),
+                backup_kind: WORLD_BACKUP.into(),
+                created_at: file.modified_at,
+                notes: None,
+            };
+            let backup = store_archive(vault_dir, &file.file_name, meta, |out| {
+                if io::copy(&mut File::open(&file.path)?, out)? != file.size {
+                    return Err(invalid("复制过程中备份发生变化"));
+                }
+                Ok(())
+            })?;
+            report.saved_files.push(backup.file_name);
+            report.existing_backups_copied += 1;
+        }
+    }
+    Ok(report)
 }
 
 // Stage and previous are siblings of the world so each rename stays on one volume.
@@ -896,6 +1304,220 @@ mod tests {
     }
 
     #[test]
+    fn vault_survives_version_deletion_and_restores_every_file() -> AppResult<()> {
+        let root = tempdir()?;
+        let vault = root.path().join("vault");
+        let old = root.path().join("versions/Old");
+        let world = old.join("saves/世界-1");
+        fs::create_dir_all(world.join("region/empty"))?;
+        fs::create_dir_all(world.join("playerdata"))?;
+        let files = [
+            ("level.dat", b"level".as_slice()),
+            ("region/r.0.0.mca", &[0, 255, 42]),
+            ("playerdata/user.dat", b""),
+        ];
+        for (name, data) in files {
+            fs::write(world.join(name), data)?;
+        }
+        let backup = backup_world_to_vault(
+            &Instance::open(&old)?,
+            &vault,
+            "世界-1",
+            Some("Old"),
+            Some("before update"),
+        )?;
+        let listed = list_vault_world_backups(&vault)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file_name, backup.file_name);
+        assert_eq!(listed[0].world_name, "世界-1");
+        assert_eq!(listed[0].source_version_id.as_deref(), Some("Old"));
+        assert_eq!(listed[0].notes.as_deref(), Some("before update"));
+        assert_eq!(listed[0].backup_kind, "world_save_backup");
+        assert_eq!(listed[0].created_at, backup.created_at);
+        let archive = vault.join(&backup.file_name);
+        assert_eq!(listed[0].size, fs::metadata(&archive)?.len());
+        assert!(sidecar(&archive).is_file());
+        fs::remove_dir_all(old)?;
+
+        let new = root.path().join("versions/New");
+        fs::create_dir_all(new.join("saves"))?;
+        let instance = Instance::open(&new)?;
+        let restored = restore_vault_world_backup(&instance, &vault, &backup.file_name, None)?;
+        assert!(restored.has_level_dat);
+        assert_eq!(restored.size, 8);
+        assert_eq!(restored.save_name, "世界-1");
+        let destination = new.join("saves/世界-1");
+        for (name, data) in files {
+            assert_eq!(fs::read(destination.join(name))?, data);
+        }
+        assert!(destination.join("region/empty").is_dir());
+        fs::write(destination.join("level.dat"), b"changed")?;
+        let checks = std::cell::Cell::new(0);
+        let result =
+            restore_vault_world_backup_guarded(&instance, &vault, &backup.file_name, None, || {
+                checks.set(checks.get() + 1);
+                if checks.get() > 1 {
+                    return Err(invalid("running"));
+                }
+                Ok(())
+            });
+        assert!(result.is_err());
+        assert_eq!(checks.get(), 2);
+        assert_eq!(fs::read(destination.join("level.dat"))?, b"changed");
+        restore_vault_world_backup(&instance, &vault, &backup.file_name, None)?;
+        assert_eq!(fs::read(destination.join("level.dat"))?, b"level");
+        delete_vault_world_backup(&vault, &backup.file_name)?;
+        assert!(!archive.exists() && !sidecar(&archive).exists());
+
+        // Non-world sidecar archives in a shared custom vault directory are skipped during listing
+        // but still rejected if directly targeted for restore.
+        let other_zip = vault.join("preset-export.zip");
+        fs::write(&other_zip, b"not-a-world")?;
+        fs::write(
+            sidecar(&other_zip),
+            serde_json::to_vec(&WorldBackupMeta {
+                world_name: "Other".into(),
+                source_version_id: None,
+                backup_kind: "preset_snapshot".into(),
+                created_at: Utc::now(),
+                notes: None,
+            })?,
+        )?;
+        assert!(list_vault_world_backups(&vault)?.is_empty());
+        assert!(restore_vault_world_backup(&instance, &vault, "preset-export.zip", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_all_worlds_and_legacy_archives_without_overwriting() -> AppResult<()> {
+        let root = tempdir()?;
+        let dir = root.path().join("versions/V");
+        let vault = root.path().join("vault");
+        fs::create_dir(&vault)?;
+        for name in ["A", "B"] {
+            let world = dir.join("saves").join(name);
+            fs::create_dir_all(&world)?;
+            fs::write(world.join("level.dat"), name)?;
+        }
+        let game = Instance::open(&dir)?;
+        let old = game.backup("A")?;
+        let other = game.backup("B")?;
+        let collision = vault.join(&old.file_name);
+        fs::copy(&other.path, &collision)?;
+        fs::write(dir.join("saves/A/level.dat"), "updated")?;
+        let report = preserve_version_saves_to_vault(&dir, "V", &vault)?;
+        assert_eq!(report.worlds_backed_up, 2);
+        assert_eq!(report.existing_backups_copied, 2);
+        assert_eq!(report.saved_files.len(), 4);
+        assert!(!report.saved_files.contains(&old.file_name));
+        assert_eq!(fs::read(&collision)?, fs::read(other.path)?);
+        let listed = list_vault_world_backups(&vault)?;
+        assert_eq!(listed.len(), 5);
+        assert!(listed
+            .windows(2)
+            .all(|pair| pair[0].created_at >= pair[1].created_at));
+        let fallback = listed
+            .iter()
+            .find(|b| b.file_name == old.file_name)
+            .unwrap();
+        assert_eq!(fallback.world_name, "A");
+        assert!(fallback.source_version_id.is_none());
+        let original = fs::read(old.path)?;
+        let copy = listed
+            .iter()
+            .find(|b| fs::read(vault.join(&b.file_name)).unwrap() == original)
+            .unwrap();
+        assert_eq!(copy.source_version_id.as_deref(), Some("V"));
+        assert_eq!(copy.world_name, "A");
+        restore_vault_world_backup(&game, &vault, &copy.file_name, Some("Copy"))?;
+        assert_eq!(fs::read(dir.join("saves/Copy/level.dat"))?, b"A");
+        assert_eq!(fs::read(dir.join("saves/A/level.dat"))?, b"updated");
+        Ok(())
+    }
+
+    #[test]
+    fn vault_config_revalidates_saved_paths_and_counts_archives() -> AppResult<()> {
+        let root = tempdir()?;
+        let storage = CasStorage::new(root.path().join("data"))?;
+        let db = Database::open(&storage.db_path())?;
+        let default = storage.data_dir().join("world_backups");
+        assert_eq!(
+            resolve_world_backup_vault_dir(&db, &storage)?,
+            (default.clone(), false)
+        );
+        db.upsert_game_root("root", root.path().to_str().unwrap(), "custom", false)?;
+        let version = root.path().join("versions/V");
+        fs::create_dir_all(version.join("saves/W"))?;
+        let custom = root.path().join("custom");
+        let set =
+            |p: &Path| set_world_backup_vault_dir(&db, &storage, Some(p.display().to_string()));
+        assert!(set(&custom)?.is_custom);
+        for bad in [
+            PathBuf::from("relative"),
+            custom.join("../other"),
+            version.join("vault"),
+            root.path().join("versions/Other"),
+        ] {
+            assert!(set(&bad).is_err());
+        }
+        assert_eq!(
+            resolve_world_backup_vault_dir(&db, &storage)?,
+            (custom.clone(), true)
+        );
+        let backup = backup_world_to_vault(&Instance::open(&version)?, &custom, "W", None, None)?;
+        let config = get_world_backup_vault_config(&db, &storage)?;
+        assert_eq!(config.backup_count, 1);
+        assert_eq!(config.total_bytes, backup.size);
+        db.set_setting(VAULT_SETTING, version.to_str())?;
+        assert!(resolve_world_backup_vault_dir(&db, &storage).is_err());
+        let reset = set_world_backup_vault_dir(&db, &storage, None)?;
+        assert!(!reset.is_custom);
+        assert_eq!(Path::new(&reset.vault_dir), default);
+        assert!(custom.join(backup.file_name).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn vault_rejects_unsafe_names_and_nested_destinations() -> AppResult<()> {
+        let root = tempdir()?;
+        let version = root.path().join("versions/V");
+        let vault = root.path().join("vault");
+        fs::create_dir(&vault)?;
+        fs::create_dir_all(version.join("saves/W"))?;
+        let instance = Instance::open(&version)?;
+        let outside = root.path().join("outside.zip");
+        fs::write(&outside, b"keep")?;
+        for name in [
+            "../outside.zip",
+            r"..\outside.zip",
+            "a/b.zip",
+            "file.txt",
+            outside.to_str().unwrap(),
+        ] {
+            assert!(delete_vault_world_backup(&vault, name).is_err());
+            assert!(restore_vault_world_backup(&instance, &vault, name, None).is_err());
+        }
+        assert_eq!(fs::read(outside)?, b"keep");
+        for nested in [
+            version.clone(),
+            version.join("vault"),
+            version.join("saves/W/vault"),
+        ] {
+            assert!(preserve_version_saves_to_vault(&version, "V", &nested).is_err());
+            assert!(backup_world_to_vault(&instance, &nested, "W", None, None).is_err());
+        }
+        let backup = backup_world_to_vault(&instance, &vault, "W", None, None)?;
+        assert!(restore_vault_world_backup(
+            &instance,
+            &vault,
+            &backup.file_name,
+            Some("../escape")
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn world_round_trip_backup_counts_and_safe_delete() -> AppResult<()> {
         let root = tempdir()?;
         let version = root.path().join("versions/V");
@@ -980,6 +1602,17 @@ mod tests {
         #[cfg(unix)]
         link(outside.path(), root.path().join("config"))?;
         link(outside.path(), world.join("link"))?;
+        let vault = root.path().join("vault");
+        assert!(backup_world_to_vault(&game, &vault, "W", None, None).is_err());
+        assert!(list_vault_world_backups(&root.path().join("config/nested")).is_err());
+        link(outside.path(), vault.join("linked.zip"))?;
+        assert!(delete_vault_world_backup(&vault, "linked.zip").is_err());
+        assert!(restore_vault_world_backup(&game, &vault, "linked.zip", None).is_err());
+        let archive = vault.join("regular.zip");
+        fs::write(&archive, "keep")?;
+        link(outside.path(), sidecar(&archive))?;
+        assert!(delete_vault_world_backup(&vault, "regular.zip").is_err());
+        assert!(archive.exists());
         let linked_source = world.join("link/file.txt");
         assert!(game
             .import(Kind::Resourcepacks, &[linked_source], None)

@@ -1,3 +1,4 @@
+use crate::core::cas_governance;
 use crate::core::fs_safety;
 use crate::core::mod_parser::{parse_mod_from_file, ParsedMod};
 use crate::core::storage::{paths_equal, CasStorage};
@@ -390,21 +391,21 @@ pub fn preview_switch(
     disabled_mode: &str,
 ) -> AppResult<SyncPreview> {
     let summary = db.get_preset_summary(preset_id)?;
+    let copy = cas_governance::get_preset_sync_mode(db, preset_id)? == "copy";
     let mods = db.get_preset_mods(preset_id)?;
     let desired = build_desired_files(&mods, disabled_mode)?;
     let existing = scan_existing_mods(game_mods_dir)?;
 
-    let mut existing_map: HashMap<String, &ExistingModFile> = HashMap::new();
+    let mut kept_names = HashSet::new();
     let mut to_keep = Vec::new();
     let mut to_remove = Vec::new();
     let mut untracked_files = Vec::new();
 
     for ef in &existing {
         let lower = ef.file_name.to_lowercase();
-        existing_map.insert(lower.clone(), ef);
-
         if let Some(want) = desired.get(&lower) {
-            if want.mod_hash == ef.hash {
+            if want.mod_hash == ef.hash && (!copy || cas_governance::is_isolated(&ef.path)) {
+                kept_names.insert(lower);
                 to_keep.push(ef.file_name.clone());
                 continue;
             }
@@ -417,9 +418,8 @@ pub fn preview_switch(
 
     let mut to_add = Vec::new();
     for (lower, want) in &desired {
-        match existing_map.get(lower) {
-            Some(ef) if ef.hash == want.mod_hash => {}
-            _ => to_add.push(want.clone()),
+        if !kept_names.contains(lower) {
+            to_add.push(want.clone());
         }
     }
 
@@ -544,6 +544,7 @@ pub(crate) fn apply_preset_locked(
 
     // Step 0: Validate preset existence, desired filenames, and every required blob BEFORE touching disk
     let _summary = db.get_preset_summary(preset_id)?;
+    let copy = cas_governance::get_preset_sync_mode(db, preset_id)? == "copy";
     let mods = db.get_preset_mods(preset_id)?;
     let desired = build_desired_files(&mods, disabled_mode)?;
 
@@ -572,18 +573,15 @@ pub(crate) fn apply_preset_locked(
 
     let existing = scan_existing_mods(game_mods_dir)?;
 
-    let mut existing_map: HashMap<String, &ExistingModFile> = HashMap::new();
+    let mut kept_names = HashSet::new();
     let mut untracked_paths = Vec::new();
     let mut remove_paths = Vec::new();
-    let mut kept = 0usize;
 
     for ef in &existing {
         let lower = ef.file_name.to_lowercase();
-        existing_map.insert(lower.clone(), ef);
-
         if let Some(want) = desired.get(&lower) {
-            if want.mod_hash == ef.hash {
-                kept += 1;
+            if want.mod_hash == ef.hash && (!copy || cas_governance::is_isolated(&ef.path)) {
+                kept_names.insert(lower);
                 continue;
             }
         }
@@ -610,11 +608,7 @@ pub(crate) fn apply_preset_locked(
 
     let additions = desired
         .iter()
-        .filter(|(lower, want)| {
-            !existing_map
-                .get(*lower)
-                .is_some_and(|ef| ef.hash == want.mod_hash)
-        })
+        .filter(|(lower, _)| !kept_names.contains(*lower))
         .map(|(_, want)| (want.file_name.clone(), want.mod_hash.clone()))
         .collect::<Vec<_>>();
     let added = additions.len();
@@ -652,7 +646,11 @@ pub(crate) fn apply_preset_locked(
             if dest.try_exists()? {
                 return Err(AppError::Other(format!("目标已被占用: {name}")));
             }
-            storage.materialize_blob(hash, dest)?;
+            if copy {
+                cas_governance::deploy_copy(storage, hash, dest)?;
+            } else {
+                storage.materialize_blob(hash, dest)?;
+            }
         }
         db.set_settings_atomic(&[("active_preset_id", Some(preset_id)), (&key, None)])
     })();
@@ -670,7 +668,7 @@ pub(crate) fn apply_preset_locked(
         preset_id: preset_id.to_string(),
         added,
         removed,
-        kept,
+        kept: kept_names.len(),
         protected_untracked,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })

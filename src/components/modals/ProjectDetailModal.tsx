@@ -17,6 +17,8 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { tConflicts } from "../../i18n/domains/conflicts";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
 import type { DependencyPlan, MarketProject, MarketVersionFile, WorldSaveInfo } from "../../types";
 import { datapackSaveTarget, effectiveMarketLoader, matchesMarketFileMode } from "../../types";
@@ -50,6 +52,7 @@ export function ProjectDetailModal({
   supportsDatapackMode,
   onClose,
 }: ProjectDetailModalProps) {
+  const { locale } = useTranslation();
   const config = useAppStore((s) => s.config);
   const pushToast = useAppStore((s) => s.pushToast);
   const setProgress = useAppStore((s) => s.setProgress);
@@ -148,7 +151,11 @@ export function ProjectDetailModal({
       })
       .then((list) => {
         if (cancelled) return;
-        const pin = pinnedVersion ?? list.find((v) => v.versionId === pinnedId);
+        // The fetched version carries installation flags for the current target preset.
+        const fetchedPin = list.find((v) => v.versionId === pinnedId);
+        const pin = pinnedVersion && fetchedPin
+          ? { ...pinnedVersion, dependencies: fetchedPin.dependencies }
+          : pinnedVersion ?? fetchedPin;
         // Keep an explicit link pin visible with a warning, even in the other mode.
         const matching = filterModeFiles
           ? list.filter((v) => matchesMarketFileMode(projectType, v.fileName))
@@ -278,12 +285,24 @@ export function ProjectDetailModal({
     });
   };
 
-  const requiredItems = depPlan?.items.filter((i) => i.dependencyType === "required") ?? [];
-  const optionalItems = depPlan?.items.filter((i) => i.dependencyType === "optional") ?? [];
-  const selectedDepObjects =
-    installDeps && depPlan
-      ? depPlan.items.filter((i) => checkedDepKeys.has(`${i.source}:${i.projectId}`))
-      : [];
+  const incompatibleMods = chosen?.dependencies
+    .filter((dep) => dep.dependencyType === "incompatible")
+    .sort((a, b) => Number(b.alreadyInstalled) - Number(a.alreadyInstalled)) ?? [];
+  const hasInstalledConflict = incompatibleMods.some((dep) => dep.alreadyInstalled);
+  // A recursive dependency can point back to a project the chosen version rules out.
+  const incompatibleKeys = new Set(
+    incompatibleMods.filter((dep) => dep.projectId).map((dep) => `${dep.source}:${dep.projectId}`),
+  );
+  const installableItems = depPlan?.items.filter((item) =>
+    (item.dependencyType === "required" || item.dependencyType === "optional") &&
+    !incompatibleKeys.has(`${item.source}:${item.projectId}`),
+  ) ?? [];
+  const requiredItems = installableItems.filter((item) => item.dependencyType === "required");
+  const optionalItems = installableItems.filter((item) => item.dependencyType === "optional");
+  const excludedRequired = (depPlan?.totalRequired ?? 0) - requiredItems.length;
+  const selectedDepObjects = installDeps
+    ? installableItems.filter((item) => checkedDepKeys.has(`${item.source}:${item.projectId}`))
+    : [];
 
   const isTargetPresetActive =
     target.kind === "preset" && target.presetId != null && config?.activePresetId === target.presetId;
@@ -674,6 +693,38 @@ export function ProjectDetailModal({
             )}
           </section>
 
+          {projectType === "mod" && !wrongFormat && incompatibleMods.length > 0 && (
+            <section
+              role={hasInstalledConflict ? "alert" : "status"}
+              className={`callout callout-danger ${hasInstalledConflict ? "ring-1 ring-rose-500/60" : ""}`}
+            >
+              <AlertTriangle aria-hidden="true" />
+              <div className="min-w-0 space-y-1.5">
+                <h3 className="font-semibold text-[var(--danger)]">
+                  {tConflicts(locale, hasInstalledConflict ? "installedConflict" : "incompatibleMods")}
+                </h3>
+                <ul className="flex flex-wrap gap-1.5">
+                  {incompatibleMods.map((dep, idx) => {
+                    const name = dep.name || dep.projectId || dep.versionId || dep.source;
+                    return (
+                      <li
+                        key={`${dep.source}:${dep.projectId}:${idx}`}
+                        className={`badge badge-danger max-w-full h-auto py-1 whitespace-normal ${dep.alreadyInstalled ? "ring-1 ring-current" : ""}`}
+                      >
+                        <span className="break-all">
+                          {dep.alreadyInstalled ? tConflicts(locale, "installedMod", { name }) : name}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {excludedRequired > 0 && (
+                  <p>{tConflicts(locale, "excludedRequired", { count: excludedRequired })}</p>
+                )}
+              </div>
+            </section>
+          )}
+
           {/* Live Recursive Dependency Resolution Panel */}
           {chosen && projectType === "mod" && !wrongFormat && (
             <section
@@ -720,9 +771,10 @@ export function ProjectDetailModal({
                     重试
                   </button>
                 </div>
-              ) : !depPlan || requiredItems.length === 0 ? (
-                <div className="callout callout-success text-[11px]">
-                  <ShieldCheck />
+              ) : excludedRequired > 0 && requiredItems.length === 0 ? null
+                : !depPlan || requiredItems.length === 0 ? (
+                <div className={`callout text-[11px] ${incompatibleMods.length ? "" : "callout-success"}`}>
+                  {incompatibleMods.length ? <Package /> : <ShieldCheck />}
                   <span>
                     该版本未在平台声明额外必需前置（下载完成后系统仍会自动扫描 .jar 内部清单复检）。
                   </span>
@@ -731,19 +783,19 @@ export function ProjectDetailModal({
                 <div className="space-y-2">
                   {/* Summary Strip */}
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="badge">共需 {depPlan.totalRequired} 个前置</span>
-                    {depPlan.alreadyInstalled > 0 && (
+                    <span className="badge">共需 {requiredItems.length} 个前置</span>
+                    {excludedRequired === 0 && depPlan.alreadyInstalled > 0 && (
                       <span className="badge badge-accent">已安装 {depPlan.alreadyInstalled}</span>
                     )}
-                    {depPlan.reusableFromLibrary > 0 && (
+                    {excludedRequired === 0 && depPlan.reusableFromLibrary > 0 && (
                       <span className={tealBadge}>仓库已有免下载 {depPlan.reusableFromLibrary}</span>
                     )}
-                    {depPlan.toDownload > 0 && (
+                    {excludedRequired === 0 && depPlan.toDownload > 0 && (
                       <span className="badge badge-info">
                         需下载 {depPlan.toDownload}（{formatBytes(depPlan.downloadBytes)}）
                       </span>
                     )}
-                    {depPlan.unavailable > 0 && (
+                    {excludedRequired === 0 && depPlan.unavailable > 0 && (
                       <span className="badge badge-warning">未找到兼容版 {depPlan.unavailable}</span>
                     )}
                   </div>

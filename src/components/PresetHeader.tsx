@@ -6,6 +6,7 @@ import {
   Edit3,
   FolderOpen,
   Gamepad2,
+  GitBranch,
   Loader2,
   MoreHorizontal,
   Play,
@@ -13,22 +14,29 @@ import {
   Share2,
   SlidersHorizontal,
   Sparkles,
+  Stethoscope,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { useState } from "react";
+import { checkInstanceHealth } from "../api/health";
 import { api } from "../api/tauri";
 import { useEscapeKey } from "../hooks/useEscapeKey";
+import { tBisect } from "../i18n/domains/bisect";
+import { issueBadge, tConflicts } from "../i18n/domains/conflicts";
+import { tHealth } from "../i18n/domains/health";
 import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, PresetDetail } from "../types";
+import type { InstanceHealthReport } from "../types/health";
 import {
   CONNECTOR_BRIDGE_STYLE,
   formatBytes,
   getLoaderStyle,
   normalizePathForCompare,
 } from "../utils/format";
+import { shouldOpenPreLaunchHealthModal } from "../utils/preLaunchGate";
 import {
   allowsFabricBridge,
   countEnabledBridgedMods,
@@ -36,8 +44,16 @@ import {
 } from "../utils/modLoader";
 import { isMigrationLocked, MIGRATION_LOCK_MESSAGE } from "../utils/migrationGuards";
 import { PageHeader } from "./layout/PageHeader";
+import { ModBisectModal } from "./modals/ModBisectModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { Tooltip } from "./ui/Tooltip";
+
+export interface PresetHealthCheckOpenOptions {
+  gameRootId?: string | null;
+  version?: InstalledVersion | null;
+  initialReport?: InstanceHealthReport | null;
+  launchOnProceed?: boolean;
+}
 
 interface PresetHeaderProps {
   detail: PresetDetail;
@@ -48,6 +64,7 @@ interface PresetHeaderProps {
   onOpenSettings: () => void;
   onOpenUpdateModal: () => void;
   onOpenMissingDepsModal: () => void;
+  onOpenHealthCheck?: (options?: PresetHealthCheckOpenOptions) => void;
 }
 
 export function PresetHeader({
@@ -58,16 +75,20 @@ export function PresetHeader({
   onOpenSettings,
   onOpenUpdateModal,
   onOpenMissingDepsModal,
+  onOpenHealthCheck,
 }: PresetHeaderProps) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const { preset, issues } = detail;
   const config = useAppStore((s) => s.config);
   const syncPreview = useAppStore((s) => s.syncPreview);
   const deletePreset = useAppStore((s) => s.deletePreset);
   const clonePreset = useAppStore((s) => s.clonePreset);
   const refreshSyncStatus = useAppStore((s) => s.refreshSyncStatus);
+  const refreshAll = useAppStore((s) => s.refreshAll);
   const pushToast = useAppStore((s) => s.pushToast);
+  const gameRoots = useAppStore((s) => s.gameRoots);
   const installedVersions = useAppStore((s) => s.installedVersions);
+  const launchProfile = useAppStore((s) => s.launchProfile);
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
   const runningGames = useAppStore((s) => s.runningGames);
@@ -77,6 +98,8 @@ export function PresetHeader({
 
   const [issuesExpanded, setIssuesExpanded] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showBisectModal, setShowBisectModal] = useState(false);
+  const [checkingPreLaunch, setCheckingPreLaunch] = useState(false);
 
   useEscapeKey(() => setConfirmDelete(false), !confirmDelete);
 
@@ -106,6 +129,51 @@ export function PresetHeader({
     ) ??
     null;
 
+  const matchedRootId = matchedVersion
+    ? (gameRoots.find(
+        (r) => normalizePathForCompare(r.path) === normalizePathForCompare(matchedVersion.rootPath),
+      )?.id ?? config?.activeGameRootId ?? null)
+    : (config?.activeGameRootId ?? null);
+
+  const handleLaunchMatched = async (version: InstalledVersion) => {
+    if (launchingVersionId || checkingPreLaunch || migrationLocked) return;
+    if (!launchProfile?.preLaunchHealthCheck) {
+      void launchGameVersion({
+        rootPath: version.rootPath,
+        versionId: version.id,
+        syncPresetId: preset.id,
+      });
+      return;
+    }
+    setCheckingPreLaunch(true);
+    try {
+      const report = await checkInstanceHealth(preset.id, matchedRootId, version.id);
+      if (shouldOpenPreLaunchHealthModal(report, { autoSyncPreset: true })) {
+        onOpenHealthCheck?.({
+          gameRootId: matchedRootId,
+          version,
+          initialReport: report,
+          launchOnProceed: true,
+        });
+        return;
+      }
+      void launchGameVersion({
+        rootPath: version.rootPath,
+        versionId: version.id,
+        syncPresetId: preset.id,
+      });
+    } catch {
+      pushToast("info", tHealth(locale, "preLaunchCheckFailed"));
+      onOpenHealthCheck?.({
+        gameRootId: matchedRootId,
+        version,
+        launchOnProceed: true,
+      });
+    } finally {
+      setCheckingPreLaunch(false);
+    }
+  };
+
   const isMatchedLaunching = matchedVersion != null && launchingVersionId === matchedVersion.id;
   const isMatchedRunning =
     matchedVersion != null &&
@@ -133,6 +201,13 @@ export function PresetHeader({
       icon: <ArrowUpCircle className="w-3.5 h-3.5" />,
       disabled: preset.totalMods === 0,
       onSelect: onOpenUpdateModal,
+    },
+    {
+      id: "bisect-conflicts",
+      label: tBisect(locale, "entryButton"),
+      icon: <GitBranch className="w-3.5 h-3.5" />,
+      disabled: preset.enabledMods === 0,
+      onSelect: () => setShowBisectModal(true),
     },
     ...(hasGameDir
       ? [
@@ -251,17 +326,15 @@ export function PresetHeader({
             <span className="inline-flex">
               <button
                 type="button"
-                disabled={Boolean(launchingVersionId) || migrationLocked}
-                onClick={() =>
-                  void launchGameVersion({
-                    rootPath: matchedVersion.rootPath,
-                    versionId: matchedVersion.id,
-                    syncPresetId: preset.id,
-                  })
-                }
+                disabled={Boolean(launchingVersionId) || checkingPreLaunch || migrationLocked}
+                onClick={() => void handleLaunchMatched(matchedVersion)}
                 className="btn btn-primary"
               >
-                <Play className="fill-current" />
+                {checkingPreLaunch ? (
+                  <Loader2 className="animate-spin" />
+                ) : (
+                  <Play className="fill-current" />
+                )}
                 {t("presets.header.syncAndLaunch")}
               </button>
             </span>
@@ -284,17 +357,11 @@ export function PresetHeader({
           <span className="inline-flex">
             <button
               type="button"
-              disabled={Boolean(launchingVersionId) || migrationLocked}
-              onClick={() =>
-                void launchGameVersion({
-                  rootPath: matchedVersion.rootPath,
-                  versionId: matchedVersion.id,
-                  syncPresetId: preset.id,
-                })
-              }
+              disabled={Boolean(launchingVersionId) || checkingPreLaunch || migrationLocked}
+              onClick={() => void handleLaunchMatched(matchedVersion)}
               className="btn btn-primary"
             >
-              <Gamepad2 />
+              {checkingPreLaunch ? <Loader2 className="animate-spin" /> : <Gamepad2 />}
               {t("presets.header.launchGame")}
             </button>
           </span>
@@ -445,6 +512,22 @@ export function PresetHeader({
         }
         actions={
           <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenHealthCheck && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenHealthCheck({
+                    gameRootId: matchedRootId,
+                    version: matchedVersion,
+                    launchOnProceed: Boolean(matchedVersion),
+                  })
+                }
+                className="btn btn-sm btn-secondary"
+              >
+                <Stethoscope aria-hidden="true" />
+                {tConflicts(locale, "healthCheck")}
+              </button>
+            )}
             {renderPrimaryActions()}
             <ActionMenu
               align="right"
@@ -499,23 +582,44 @@ export function PresetHeader({
               </div>
             </div>
             <ul className="px-3 py-2 space-y-1 max-h-40 overflow-y-auto text-[11px] leading-relaxed">
-              {issues.map((issue, idx) => (
-                <li key={idx} className="flex items-start gap-2">
-                  <span
-                    className={`mt-[5px] w-1.5 h-1.5 rounded-full shrink-0 ${
-                      issue.severity === "error" ? "bg-rose-500" : "bg-amber-500"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="min-w-0 break-words text-[var(--text-secondary)]">
-                    {issue.message}
-                  </span>
-                </li>
-              ))}
+              {issues.map((issue, idx) => {
+                const badge = issueBadge(locale, issue);
+                return (
+                  <li key={idx} className="flex items-start gap-2">
+                    <span className={`badge rounded-full shrink-0 ${badge.danger ? "badge-danger" : "badge-warning"}`}>
+                      {badge.label}
+                    </span>
+                    <span className="min-w-0 break-words text-[var(--text-secondary)]">
+                      {issue.message}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
       </PageHeader>
+
+      {showBisectModal && (
+        <ModBisectModal
+          presetId={preset.id}
+          presetName={preset.name}
+          enabledMods={detail.mods
+            .filter((item) => item.enabled)
+            .map((item) => ({
+              modHash: item.modHash,
+              modId: item.modInfo.modId,
+              name: item.modInfo.name,
+              version: item.modInfo.version,
+              fileName: item.fileName,
+            }))}
+          versionDir={matchedVersion?.versionDir ?? null}
+          onClose={() => setShowBisectModal(false)}
+          onPresetChanged={() => {
+            void refreshAll();
+          }}
+        />
+      )}
 
       {confirmDelete && (
         <div

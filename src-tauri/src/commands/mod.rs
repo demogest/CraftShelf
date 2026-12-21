@@ -1,9 +1,13 @@
+pub mod asset_updates;
 pub mod assets;
 pub mod auth;
+pub mod bisect;
+pub mod cas;
 pub mod config;
 pub mod crash;
 pub mod downloads;
 pub mod env;
+pub mod health;
 pub mod launch;
 pub mod market;
 pub mod mods;
