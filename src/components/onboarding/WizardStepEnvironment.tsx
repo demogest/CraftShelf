@@ -287,7 +287,9 @@ export function WizardStepEnvironment() {
             ) : (
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  自动走清华 TUNA 国内镜像优先下载，校验 SHA-256
+                  {mirror === "bmclapi"
+                    ? "自动探测华为云 / 清华 / 南大 / 中科大等国内镜像择优下载，严格校验 SHA-256"
+                    : "优先 Adoptium 官方源，不可达时自动回退至国内镜像，严格校验 SHA-256"}
                 </span>
                 <button
                   type="button"
@@ -321,16 +323,16 @@ export function WizardStepEnvironment() {
             [
               {
                 id: "bmclapi",
-                title: "BMCLAPI 国内加速镜像",
+                title: "BMCLAPI 国内多镜像加速",
                 badge: "推荐",
-                desc: "国内高速镜像，显著加速 MC 版本、Forge / Fabric / NeoForge 与依赖下载",
+                desc: "自动探测 BMCLAPI、阿里云 / 腾讯云 / 华为云 Maven 与华为 / 清华 / 南大 / 中科大等国内 Adoptium 镜像并择优下载，失败自动回退",
                 icon: <Zap className="w-4 h-4 text-emerald-500" />,
               },
               {
                 id: "official",
                 title: "官方源 (Mojang / 官方仓库)",
                 badge: "直连",
-                desc: "直接从官方服务器拉取资源，适合海外网络或已配置全局代理的环境",
+                desc: "优先直连 Mojang、官方加载器与 Adoptium 源，不可达时自动探测并回退至国内镜像，适合海外网络或全局代理环境",
                 icon: <Globe className="w-4 h-4 text-sky-500" />,
               },
             ] as const

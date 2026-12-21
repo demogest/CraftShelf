@@ -1,6 +1,6 @@
 use super::download_scheduler::{
-    DownloadOutcome, DownloadPolicy, DownloadRequest, DownloadScheduler, ExpectedHash,
-    ProgressCallback, ProxyMode, TargetLockGuard,
+    redact_urls_in_message, DownloadOutcome, DownloadPolicy, DownloadRequest, DownloadScheduler,
+    ExpectedHash, ProgressCallback, ProxyMode, TargetLockGuard,
 };
 use super::game_launcher::maven_name_to_rel_path;
 use super::task_manager::{TaskHandle, TaskStatus};
@@ -35,7 +35,7 @@ const MAX_INSTALLER_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INSTALLER_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_INSTALLER_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHECKSUM_BODY_BYTES: usize = 1024;
-const INSTALLER_CHECKSUM_TIMEOUT: Duration = Duration::from_secs(5);
+const INSTALLER_CHECKSUM_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn catalog_client(scheduler: Option<&DownloadScheduler>) -> AppResult<Client> {
     let policy = scheduler.map(DownloadScheduler::policy).unwrap_or_default();
@@ -137,6 +137,10 @@ pub fn rewrite_url_for_mirror(url: &str, mirror: &str) -> String {
             "https://bmclapi2.bangbang93.com/maven",
         ),
         (
+            "https://resources.download.minecraft.net",
+            "https://bmclapi2.bangbang93.com/assets",
+        ),
+        (
             "https://maven.fabricmc.net",
             "https://bmclapi2.bangbang93.com/maven",
         ),
@@ -148,9 +152,16 @@ pub fn rewrite_url_for_mirror(url: &str, mirror: &str) -> String {
             "https://maven.minecraftforge.net",
             "https://bmclapi2.bangbang93.com/maven",
         ),
+        (
+            "https://files.minecraftforge.net/maven",
+            "https://bmclapi2.bangbang93.com/maven",
+        ),
     ];
     for (from, to) in replacements {
-        if let Some(rest) = url.strip_prefix(from) {
+        if let Some(rest) = url
+            .strip_prefix(from)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
             return format!("{to}{rest}");
         }
     }
@@ -394,13 +405,14 @@ pub(crate) fn verified_cached(path: &Path, meta: &Value) -> AppResult<bool> {
 }
 
 pub(crate) fn ordered_urls(official: String, bmcl: String, mirror: &str) -> Vec<String> {
-    if official == bmcl {
+    let urls = if official == bmcl {
         vec![official]
     } else if mirror == "bmclapi" {
         vec![bmcl, official]
     } else {
         vec![official, bmcl]
-    }
+    };
+    super::mirror_router::rank_urls(urls, mirror)
 }
 pub(crate) fn urls_for(url: &str, mirror: &str) -> Vec<String> {
     ordered_urls(url.into(), rewrite_url_for_mirror(url, "bmclapi"), mirror)
@@ -647,6 +659,19 @@ fn format_download_progress_label(label: &str, downloaded: usize, total: usize) 
     }
 }
 
+fn source_host_label(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            let host = parsed.host_str()?.to_string();
+            Some(match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| redact_urls_in_message(url))
+}
+
 // Installation metadata is a downloadable artifact too. Validate JSON before
 // accepting a mirror response and keep the transfer eligible for resume.
 pub(crate) async fn fetch_json_cancellable(
@@ -688,7 +713,11 @@ pub(crate) async fn fetch_json_cancellable(
         match result {
             Ok(doc) => return Ok(doc),
             Err(e @ AppError::Cancelled(_)) => return Err(e),
-            Err(err) => errors.push(err.to_string()),
+            Err(err) => {
+                let host = source_host_label(url);
+                let detail = redact_urls_in_message(&err.to_string());
+                errors.push(format!("{host}: {detail}"));
+            }
         }
     }
     Err(AppError::Other(format!(
@@ -701,6 +730,13 @@ pub async fn fetch_remote_mc_versions(
     mirror: &str,
     scheduler: &DownloadScheduler,
 ) -> AppResult<Vec<RemoteMcVersion>> {
+    let policy = scheduler.policy();
+    let _ = super::mirror_router::probe_group(
+        super::mirror_router::MirrorGroup::Minecraft,
+        &policy,
+        mirror,
+    )
+    .await;
     let client = catalog_client(Some(scheduler))?;
     let _permit = scheduler.acquire_permit().await;
     fetch_mc_versions(&client, mirror, None).await
@@ -759,20 +795,42 @@ pub async fn fetch_remote_addons(mirror: &str, mc_version: &str) -> AppResult<Re
     fetch_addon_catalog(mirror, mc_version, None).await
 }
 
-pub(crate) async fn fetch_addon_catalog(
-    mirror: &str,
+fn merge_addon_catalog_results(
     mc_version: &str,
-    scheduler: Option<&DownloadScheduler>,
+    fabric: AppResult<Vec<RemoteAddonOption>>,
+    quilt: AppResult<Vec<RemoteAddonOption>>,
+    forge: AppResult<Vec<RemoteAddonOption>>,
+    neoforge: AppResult<Vec<RemoteAddonOption>>,
+    optifine: AppResult<Vec<RemoteAddonOption>>,
 ) -> AppResult<RemoteAddonsBundle> {
-    let client = catalog_client(scheduler)?;
-    validate_version_id(mc_version)?;
-    let (fabric, quilt, forge, neoforge, optifine) = futures_util::try_join!(
-        fetch_options(scheduler, &client, mirror, mc_version, "fabric"),
-        fetch_options(scheduler, &client, mirror, mc_version, "quilt"),
-        fetch_options(scheduler, &client, mirror, mc_version, "forge"),
-        fetch_options(scheduler, &client, mirror, mc_version, "neoforge"),
-        fetch_options(scheduler, &client, mirror, mc_version, "optifine")
-    )?;
+    let mut succeeded = 0usize;
+    let mut errors = Vec::new();
+    let mut unpack = |kind: &str, res: AppResult<Vec<RemoteAddonOption>>| match res {
+        Ok(list) => {
+            succeeded += 1;
+            list
+        }
+        Err(err) => {
+            let detail = redact_urls_in_message(&err.to_string());
+            eprintln!("[CraftShelf] 获取 {mc_version} {kind} 加载器列表失败：{detail}");
+            errors.push(format!("{kind}: {detail}"));
+            Vec::new()
+        }
+    };
+
+    let fabric = unpack("fabric", fabric);
+    let quilt = unpack("quilt", quilt);
+    let forge = unpack("forge", forge);
+    let neoforge = unpack("neoforge", neoforge);
+    let optifine = unpack("optifine", optifine);
+
+    if succeeded == 0 {
+        return Err(AppError::Other(format!(
+            "获取加载器列表全部失败：{}",
+            errors.join("；")
+        )));
+    }
+
     Ok(RemoteAddonsBundle {
         mc_version: mc_version.into(),
         fabric,
@@ -781,6 +839,41 @@ pub(crate) async fn fetch_addon_catalog(
         neoforge,
         optifine,
     })
+}
+
+pub(crate) async fn fetch_addon_catalog(
+    mirror: &str,
+    mc_version: &str,
+    scheduler: Option<&DownloadScheduler>,
+) -> AppResult<RemoteAddonsBundle> {
+    let client = catalog_client(scheduler)?;
+    validate_version_id(mc_version)?;
+    let (fabric, quilt, forge, neoforge, optifine) = futures_util::join!(
+        fetch_options(scheduler, &client, mirror, mc_version, "fabric"),
+        fetch_options(scheduler, &client, mirror, mc_version, "quilt"),
+        fetch_options(scheduler, &client, mirror, mc_version, "forge"),
+        fetch_options(scheduler, &client, mirror, mc_version, "neoforge"),
+        fetch_options(scheduler, &client, mirror, mc_version, "optifine")
+    );
+    merge_addon_catalog_results(mc_version, fabric, quilt, forge, neoforge, optifine)
+}
+
+pub(crate) async fn fetch_single_addon_options(
+    mirror: &str,
+    mc_version: &str,
+    kind: &str,
+    scheduler: Option<&DownloadScheduler>,
+) -> AppResult<Vec<RemoteAddonOption>> {
+    let normalized = kind.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized.as_str(),
+        "fabric" | "quilt" | "forge" | "neoforge" | "optifine"
+    ) {
+        return Err(AppError::InvalidInput(format!("不支持的加载器类型：{kind}")));
+    }
+    let client = catalog_client(scheduler)?;
+    validate_version_id(mc_version)?;
+    fetch_options(scheduler, &client, mirror, mc_version, &normalized).await
 }
 
 fn loader_url(kind: &str, mc: &str) -> String {
@@ -1625,6 +1718,36 @@ impl InstallerVerification {
     }
 }
 
+fn format_official_installer_fallback_error(kind: &str, err: AppError) -> AppError {
+    let official_host = if kind == "neoforge" {
+        "maven.neoforged.net"
+    } else {
+        "maven.minecraftforge.net"
+    };
+    let hint = format!(
+        "无法连接官方 Maven（{official_host}）校验安装器摘要或下载官方安装包（为保证安全，未取得官方摘要时不会回退到第三方镜像）。请检查网络或代理设置，或手动下载官方安装器后通过“本地安装器”导入。"
+    );
+    let wrap = |msg: String| {
+        let detail = redact_urls_in_message(&msg);
+        format!("{hint} 原始错误：{detail}")
+    };
+    match err {
+        AppError::NetworkTimeout(msg) => AppError::NetworkTimeout(wrap(msg)),
+        AppError::HttpError {
+            status,
+            message,
+            retryable,
+        } => AppError::HttpError {
+            status,
+            message: wrap(message),
+            retryable,
+        },
+        AppError::ProxyError(msg) => AppError::ProxyError(wrap(msg)),
+        AppError::Other(msg) => AppError::Other(wrap(msg)),
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent) + Sync>(
     ctx: &DownloadContext,
@@ -1659,6 +1782,10 @@ pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent) + Sync>(
         "expectedMcVersion":mc,
         "expectedLoaderVersion":version
     });
+    let official_only = matches!(
+        verification,
+        InstallerVerification::OfficialSourceStructureOnly
+    );
     let client = match verification {
         InstallerVerification::OfficialDigest(hash) => {
             match hash {
@@ -1677,7 +1804,7 @@ pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent) + Sync>(
             official_client
         }
     };
-    download(
+    let result = download(
         ctx,
         &client,
         &urls,
@@ -1688,7 +1815,13 @@ pub(crate) async fn download_verified_installer<F: Fn(ProgressEvent) + Sync>(
         on_progress,
         Some(root),
     )
-    .await
+    .await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(e @ AppError::Cancelled(_)) => Err(e),
+        Err(err) if official_only => Err(format_official_installer_fallback_error(kind, err)),
+        Err(err) => Err(err),
+    }
 }
 
 /// Validate that a Forge / NeoForge installer download URL uses HTTPS and targets an official allowlisted host.
@@ -2412,6 +2545,28 @@ where
         .scheduler
         .build_client(crate::core::app_config::HTTP_USER_AGENT)?;
     let mut notes = Vec::new();
+
+    // 0. Auto-probe Minecraft & Maven mirror reachability (TTL-cached)
+    on_progress(ProgressEvent::new(
+        "install-version",
+        1,
+        100,
+        "正在自动探测最佳下载镜像源...",
+    ));
+    let policy = ctx.scheduler.policy();
+    let _ = futures_util::join!(
+        super::mirror_router::probe_group(
+            super::mirror_router::MirrorGroup::Minecraft,
+            &policy,
+            mirror,
+        ),
+        super::mirror_router::probe_group(
+            super::mirror_router::MirrorGroup::Maven,
+            &policy,
+            mirror,
+        ),
+    );
+    ctx.checkpoint().await?;
 
     // 1. Fetch manifest and locate target MC version JSON (0..=5%)
     on_progress(ProgressEvent::new(
@@ -3907,6 +4062,175 @@ mod installer_regressions {
         );
         assert_eq!(parse_maven_checksum("not-a-hash", 40), None);
         assert_eq!(parse_maven_checksum(&"z".repeat(64), 64), None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_url_for_mirror_handles_assets_and_official_mode() {
+        let asset_url = "https://resources.download.minecraft.net/ab/abcdef0123456789";
+        assert_eq!(
+            rewrite_url_for_mirror(asset_url, "bmclapi"),
+            "https://bmclapi2.bangbang93.com/assets/ab/abcdef0123456789"
+        );
+        assert_eq!(rewrite_url_for_mirror(asset_url, "official"), asset_url);
+        assert_eq!(
+            urls_for(asset_url, "bmclapi"),
+            vec![
+                "https://bmclapi2.bangbang93.com/assets/ab/abcdef0123456789".to_string(),
+                asset_url.to_string(),
+            ]
+        );
+        assert_eq!(
+            rewrite_url_for_mirror(
+                "https://files.minecraftforge.net/maven/net/minecraftforge/forge/test.jar",
+                "bmclapi"
+            ),
+            "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/test.jar"
+        );
+        // Host spoofing prefix must not be rewritten
+        let spoofed = "https://resources.download.minecraft.net.evil.example/ab/cd";
+        assert_eq!(rewrite_url_for_mirror(spoofed, "bmclapi"), spoofed);
+    }
+
+    #[test]
+    fn fetch_json_cancellable_reports_all_failed_source_hosts() -> AppResult<()> {
+        let spawn_status_server = |status_line: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            (port, handle)
+        };
+
+        let (port1, h1) = spawn_status_server("502 Bad Gateway");
+        let (port2, h2) = spawn_status_server("503 Service Unavailable");
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        let urls = vec![
+            format!("http://127.0.0.1:{port1}/bmcl"),
+            format!("http://127.0.0.1:{port2}/official"),
+        ];
+
+        let err = tauri::async_runtime::block_on(fetch_json_cancellable(&client, &urls, None))
+            .unwrap_err();
+        let _ = h1.join();
+        let _ = h2.join();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("127.0.0.1:{port1}")),
+            "missing first host in error: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("127.0.0.1:{port2}")),
+            "missing second host in error: {msg}"
+        );
+        assert!(msg.contains("502"), "missing 502 status in error: {msg}");
+        assert!(msg.contains("503"), "missing 503 status in error: {msg}");
+
+        assert_eq!(
+            source_host_label("https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json"),
+            "bmclapi2.bangbang93.com"
+        );
+        let label = source_host_label("https://user:secret@meta.quiltmc.org/v3?token=topsecret");
+        assert_eq!(label, "meta.quiltmc.org");
+        assert!(!label.contains("secret"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn merge_addon_catalog_results_tolerates_partial_loader_failures() -> AppResult<()> {
+        let sample = |kind: &str, version: &str| RemoteAddonOption {
+            kind: kind.into(),
+            version: version.into(),
+            raw_id: version.into(),
+            mc_version: "1.21.1".into(),
+            download_url: None,
+            recommended: true,
+        };
+
+        // 1 failure (Quilt 404) + 4 successes -> Ok with empty quilt list
+        let bundle = merge_addon_catalog_results(
+            "1.21.1",
+            Ok(vec![sample("fabric", "0.16.10")]),
+            Err(AppError::Other("bmclapi2.bangbang93.com: HTTP 404".into())),
+            Ok(vec![sample("forge", "52.0.28")]),
+            Ok(vec![sample("neoforge", "21.1.72")]),
+            Ok(vec![]),
+        )?;
+        assert_eq!(bundle.mc_version, "1.21.1");
+        assert_eq!(bundle.fabric.len(), 1);
+        assert!(bundle.quilt.is_empty());
+        assert_eq!(bundle.forge.len(), 1);
+        assert_eq!(bundle.neoforge.len(), 1);
+        assert!(bundle.optifine.is_empty());
+
+        // 4 failures + 1 empty success -> still Ok
+        let minimal = merge_addon_catalog_results(
+            "1.21.1",
+            Err(AppError::Other("fabric down".into())),
+            Err(AppError::Other("quilt down".into())),
+            Err(AppError::Other("forge down".into())),
+            Err(AppError::Other("neoforge down".into())),
+            Ok(vec![]),
+        )?;
+        assert!(minimal.fabric.is_empty());
+        assert!(minimal.optifine.is_empty());
+
+        // All 5 fail -> Err with combined loader details
+        let all_err = merge_addon_catalog_results(
+            "1.21.1",
+            Err(AppError::Other("fabric timeout".into())),
+            Err(AppError::Other("quilt 404".into())),
+            Err(AppError::Other("forge 502".into())),
+            Err(AppError::Other("neoforge 503".into())),
+            Err(AppError::Other("optifine reset".into())),
+        )
+        .unwrap_err();
+        let detail = all_err.to_string();
+        for expected in [
+            "fabric: fabric timeout",
+            "quilt: quilt 404",
+            "forge: forge 502",
+            "neoforge: neoforge 503",
+            "optifine: optifine reset",
+        ] {
+            assert!(detail.contains(expected), "missing `{expected}` in {detail}");
+        }
+
+        // Single-loader helper validates kind early
+        let invalid = tauri::async_runtime::block_on(fetch_single_addon_options(
+            "bmclapi",
+            "1.21.1",
+            "liteloader",
+            None,
+        ));
+        assert!(matches!(invalid, Err(AppError::InvalidInput(_))));
+
+        // Official-only fallback error hint mentions official Maven host and local installer
+        let wrapped = format_official_installer_fallback_error(
+            "neoforge",
+            AppError::Other("connect timeout".into()),
+        );
+        let wrapped_msg = wrapped.to_string();
+        assert!(wrapped_msg.contains("maven.neoforged.net"), "{wrapped_msg}");
+        assert!(wrapped_msg.contains("代理"), "{wrapped_msg}");
+        assert!(wrapped_msg.contains("本地安装器"), "{wrapped_msg}");
+        assert!(wrapped_msg.contains("connect timeout"), "{wrapped_msg}");
 
         Ok(())
     }

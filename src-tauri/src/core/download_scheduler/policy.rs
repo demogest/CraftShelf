@@ -3,6 +3,7 @@ use crate::core::marketplace::{bypass_proxy, proxy_for, proxy_settings};
 use crate::core::yggdrasil_auth::is_any_loopback_host;
 use reqwest::{Client, Proxy, Url};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// Minimum allowed concurrent downloads.
@@ -165,9 +166,8 @@ impl DownloadPolicy {
                 builder = builder.no_proxy();
             }
             ProxyMode::System => {
-                if let Some((server, rules)) =
-                    proxy_settings().filter(|(_, rules)| !rules.split(';').any(|r| r.trim() == "*"))
-                {
+                // A registry wildcard is an explicit bypass, not missing settings.
+                if let Some((server, rules)) = proxy_settings() {
                     builder = builder.proxy(Proxy::custom(move |url| {
                         if url.host_str().is_some_and(is_any_loopback_host)
                             || bypass_proxy(&rules, url)
@@ -178,6 +178,16 @@ impl DownloadPolicy {
                             let lower = p.to_ascii_lowercase();
                             lower.starts_with("http://") || lower.starts_with("https://")
                         })
+                    }));
+                } else {
+                    let env = EnvProxy::from_lookup(|key| std::env::var(key).ok());
+                    builder = builder.proxy(Proxy::custom(move |url| {
+                        resolve_env_proxy_for_url(
+                            url.scheme(),
+                            url.host_str()?,
+                            url.port_or_known_default()?,
+                            &env,
+                        )
                     }));
                 }
             }
@@ -203,6 +213,100 @@ impl DownloadPolicy {
             ))
         })
     }
+}
+
+pub(super) struct EnvProxy {
+    http: Option<Url>,
+    https: Option<Url>,
+    all: Option<Url>,
+    bypass: String,
+}
+
+impl EnvProxy {
+    pub(super) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let lookup = |key: &str| {
+            get(key)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| get(&key.to_ascii_lowercase()))
+        };
+        let proxy = |key| {
+            let value = lookup(key)?;
+            let raw = value.trim();
+            let (scheme, _) = raw.split_once("://")?;
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return None;
+            }
+            validate_proxy_url(raw).ok()
+        };
+        Self {
+            http: proxy("HTTP_PROXY"),
+            https: proxy("HTTPS_PROXY"),
+            all: proxy("ALL_PROXY"),
+            bypass: lookup("NO_PROXY").unwrap_or_default().to_ascii_lowercase(),
+        }
+    }
+}
+
+pub(super) fn resolve_env_proxy_for_url(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    env: &EnvProxy,
+) -> Option<Url> {
+    let proxy = match scheme {
+        "http" => env.http.as_ref(),
+        "https" => env.https.as_ref(),
+        _ => return None,
+    }
+    .or(env.all.as_ref())?;
+    if is_any_loopback_host(host) {
+        return None;
+    }
+    let host = host
+        .trim_end_matches('.')
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let ip = host.parse::<IpAddr>().ok();
+    let bypass = env.bypass.split(',').any(|rule| {
+        let rule = rule.trim();
+        if rule == "*" {
+            return true;
+        }
+        if let Some((network, prefix)) = rule.split_once('/') {
+            let Ok(bits) = prefix.parse::<u32>() else {
+                return false;
+            };
+            return match (ip, network.parse::<IpAddr>()) {
+                (Some(IpAddr::V4(addr)), Ok(IpAddr::V4(net))) => {
+                    (u32::from(addr) ^ u32::from(net)).leading_zeros() >= bits
+                }
+                (Some(IpAddr::V6(addr)), Ok(IpAddr::V6(net))) => {
+                    (u128::from(addr) ^ u128::from(net)).leading_zeros() >= bits
+                }
+                _ => false,
+            };
+        }
+        // A bare IPv6 address has no port. Brackets disambiguate [addr]:port.
+        let rule = match rule.rsplit_once(':') {
+            Some((name, p)) if !name.contains(':') || name.ends_with(']') => {
+                if p.parse::<u16>().ok() != Some(port) {
+                    return false;
+                }
+                name
+            }
+            _ => rule,
+        };
+        if let Some(ip) = ip {
+            return rule.trim_matches(['[', ']']).parse::<IpAddr>().ok() == Some(ip);
+        }
+        let domain = rule.strip_prefix("*.").unwrap_or(rule).trim_matches('.');
+        !domain.is_empty()
+            && (host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    });
+    (!bypass).then(|| proxy.clone())
 }
 
 /// Validates a custom proxy URL.

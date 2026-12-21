@@ -366,7 +366,7 @@ function OnlineJavaModal({ initialMajor, onClose, onInstalled }: InstallJavaModa
                 <span className="truncate">在线安装 Eclipse Temurin Java</span>
               </h2>
               <p className="modal-subtitle">
-                绿色免安装 ZIP · SHA-256 严格校验 · 自动跟随国内镜像/官方源回退
+                绿色免安装 ZIP · SHA-256 严格校验 · 自动探测多镜像并智能回退
               </p>
             </div>
           </div>
@@ -563,7 +563,9 @@ function OnlineJavaModal({ initialMajor, onClose, onInstalled }: InstallJavaModa
         <div className="modal-footer justify-between">
           <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            优先使用 {mirrorKey === "bmclapi" ? "清华 TUNA 国内镜像" : "Adoptium 官方源"}，失败自动回退
+            {mirrorKey === "bmclapi"
+              ? "自动探测华为云 / 清华 / 南大 / 中科大等国内镜像并择优下载，失败自动回退"
+              : "优先 Adoptium 官方源，不可达时自动探测并回退至国内镜像"}
           </span>
           <div className="flex items-center gap-2">
             {installingJava ? (

@@ -1170,9 +1170,9 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                 <section className="space-y-2.5" aria-labelledby="settings-dl-mirror-heading">
                   <div className="space-y-0.5">
                     <h3 id="settings-dl-mirror-heading" className="text-xs font-semibold text-[var(--text-primary)]">
-                      Minecraft 与加载器下载镜像
+                      {t("settings.downloads.mirrorHeading")}
                     </h3>
-                    <p className="field-hint">用于下载游戏本体、资源文件与 Fabric / Forge / NeoForge 等加载器。</p>
+                    <p className="field-hint">{t("settings.downloads.mirrorHint")}</p>
                   </div>
 
                   <div role="radiogroup" aria-labelledby="settings-dl-mirror-heading" className="grid grid-cols-2 gap-2.5">
@@ -1180,15 +1180,15 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                       [
                         {
                           id: "bmclapi" as const,
-                          title: "BMCLAPI 镜像",
-                          tag: "推荐",
-                          desc: "国内高速直连，支持 MC、Forge、NeoForge、Fabric、Quilt、OptiFine。",
+                          title: t("settings.downloads.bmclapiTitle"),
+                          tag: t("common.recommended"),
+                          desc: t("settings.downloads.bmclapiDesc"),
                         },
                         {
                           id: "official" as const,
-                          title: "Mojang 官方源",
+                          title: t("settings.downloads.officialTitle"),
                           tag: null,
-                          desc: "直连官方元数据节点，适合具备良好海外网络环境时使用。",
+                          desc: t("settings.downloads.officialDesc"),
                         },
                       ] as const
                     ).map((m) => {

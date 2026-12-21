@@ -716,7 +716,7 @@ async fn ensure_download(
 }
 
 fn candidate_library_urls(lib: &Value, rel_path: &str, mirror: &str) -> Vec<String> {
-    let mut raw_urls = Vec::new();
+    let mut official_urls = Vec::new();
     if let Some(u) = lib
         .get("downloads")
         .and_then(|d| d.get("artifact"))
@@ -724,7 +724,7 @@ fn candidate_library_urls(lib: &Value, rel_path: &str, mirror: &str) -> Vec<Stri
         .and_then(|u| u.as_str())
         .filter(|s| !s.is_empty())
     {
-        raw_urls.push(u.to_string());
+        official_urls.push(u.to_string());
     }
     if let Some(base) = lib
         .get("url")
@@ -732,34 +732,58 @@ fn candidate_library_urls(lib: &Value, rel_path: &str, mirror: &str) -> Vec<Stri
         .filter(|s| !s.is_empty())
     {
         let base_clean = base.trim_end_matches('/');
-        raw_urls.push(format!("{base_clean}/{rel_path}"));
+        official_urls.push(format!("{base_clean}/{rel_path}"));
     }
     // Standard Maven repositories by group prefix
     let name = lib.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if name.starts_with("net.fabricmc:") {
-        raw_urls.push(format!("https://maven.fabricmc.net/{rel_path}"));
+        official_urls.push(format!("https://maven.fabricmc.net/{rel_path}"));
     } else if name.starts_with("org.quiltmc:") {
-        raw_urls.push(format!(
+        official_urls.push(format!(
             "https://maven.quiltmc.org/repository/release/{rel_path}"
         ));
     } else if name.starts_with("net.neoforged") {
-        raw_urls.push(format!("https://maven.neoforged.net/releases/{rel_path}"));
+        official_urls.push(format!("https://maven.neoforged.net/releases/{rel_path}"));
     } else if name.starts_with("net.minecraftforge") {
-        raw_urls.push(format!("https://maven.minecraftforge.net/{rel_path}"));
+        official_urls.push(format!("https://maven.minecraftforge.net/{rel_path}"));
     }
-    raw_urls.push(format!("https://libraries.minecraft.net/{rel_path}"));
-    raw_urls.push(format!("https://repo1.maven.org/maven2/{rel_path}"));
+    official_urls.push(format!("https://libraries.minecraft.net/{rel_path}"));
+    official_urls.push(format!("https://repo1.maven.org/maven2/{rel_path}"));
+
+    let mut mirror_urls = Vec::new();
+    for u in &official_urls {
+        let rewritten = installer::rewrite_url_for_mirror(u, "bmclapi");
+        if rewritten != *u {
+            mirror_urls.push(rewritten);
+        }
+    }
+    mirror_urls.push(format!("{BMCLAPI_BASE}/maven/{rel_path}"));
+    mirror_urls.push(format!(
+        "https://maven.aliyun.com/repository/public/{rel_path}"
+    ));
+    mirror_urls.push(format!(
+        "https://mirrors.cloud.tencent.com/nexus/repository/maven-public/{rel_path}"
+    ));
+    mirror_urls.push(format!(
+        "https://repo.huaweicloud.com/repository/maven/{rel_path}"
+    ));
+
+    let ordered_groups: [&[String]; 2] = if mirror == "bmclapi" {
+        [&mirror_urls, &official_urls]
+    } else {
+        [&official_urls, &mirror_urls]
+    };
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for u in raw_urls {
-        for url in urls_for(&u, mirror) {
+    for group in ordered_groups {
+        for url in group {
             if seen.insert(url.clone()) {
-                out.push(url);
+                out.push(url.clone());
             }
         }
     }
-    out
+    super::mirror_router::rank_urls(out, mirror)
 }
 
 fn extract_natives_jar(jar_path: &Path, natives_dir: &Path) -> AppResult<()> {
@@ -1162,6 +1186,414 @@ fn format_elapsed_short(secs: u64) -> String {
     }
 }
 
+fn is_download_mojmaps_processor(proc: &Value) -> bool {
+    let Some(args) = proc.get("args").and_then(Value::as_array) else {
+        return false;
+    };
+    if args.iter().any(|arg| {
+        arg.as_str().is_some_and(|s| {
+            strip_prefix_ignore_ascii_case(s, "--task=")
+                .is_some_and(|v| v.eq_ignore_ascii_case("DOWNLOAD_MOJMAPS"))
+        })
+    }) {
+        return true;
+    }
+    args.windows(2).any(|pair| {
+        pair[0]
+            .as_str()
+            .is_some_and(|a| a.eq_ignore_ascii_case("--task"))
+            && pair[1]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("DOWNLOAD_MOJMAPS"))
+    })
+}
+
+fn patch_installer_jar_skip_mojmaps(jar_path: &Path) -> AppResult<bool> {
+    let mut archive = ZipArchive::new(File::open(jar_path)?)?;
+    let mut ip: Value = {
+        let mut entry = archive.by_name("install_profile.json")?;
+        serde_json::from_reader(&mut entry)?
+    };
+    let Some(processors) = ip.get_mut("processors").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let before = processors.len();
+    processors.retain(|proc| !is_download_mojmaps_processor(proc));
+    if processors.len() == before {
+        return Ok(false);
+    }
+    let patched_bytes = serde_json::to_vec_pretty(&ip)?;
+
+    let tmp = TempFile(jar_path.with_file_name(format!("{}.patch.tmp", Uuid::new_v4())));
+    {
+        let mut writer = zip::ZipWriter::new(File::create_new(&tmp.0)?);
+        let json_opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let name = entry.name()?.into_owned();
+            if name == "install_profile.json" {
+                writer.start_file(&name, json_opts)?;
+                writer.write_all(&patched_bytes)?;
+            } else if entry.is_dir() {
+                writer.add_directory(name, zip::write::SimpleFileOptions::default())?;
+            } else {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(entry.compression());
+                writer.start_file(&name, opts)?;
+                std::io::copy(&mut entry, &mut writer)?;
+            }
+        }
+        writer.finish()?;
+    }
+    // Release file handle before replacing jar_path on Windows.
+    drop(archive);
+    fs::rename(&tmp.0, jar_path)?;
+    Ok(true)
+}
+
+fn parse_http_proxy_host_port(raw: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+fn push_jvm_http_proxy_args(args: &mut Vec<String>, http: (&str, u16), https: (&str, u16)) {
+    args.push(format!("-Dhttp.proxyHost={}", http.0));
+    args.push(format!("-Dhttp.proxyPort={}", http.1));
+    args.push(format!("-Dhttps.proxyHost={}", https.0));
+    args.push(format!("-Dhttps.proxyPort={}", https.1));
+    args.push("-Dhttp.nonProxyHosts=localhost|127.0.0.1".to_string());
+}
+
+fn build_jvm_proxy_args_with_system(
+    policy: &crate::core::download_scheduler::DownloadPolicy,
+    system_proxy: Option<(String, String)>,
+) -> Vec<String> {
+    use crate::core::download_scheduler::ProxyMode;
+    match policy.proxy_mode {
+        ProxyMode::Direct => Vec::new(),
+        ProxyMode::System => {
+            let mut args = vec!["-Djava.net.useSystemProxies=true".to_string()];
+            if let Some((server, _rules)) =
+                system_proxy.filter(|(_, rules)| !rules.split(';').any(|r| r.trim() == "*"))
+            {
+                let http_proxy = crate::core::marketplace::proxy_for(&server, "http")
+                    .and_then(|u| parse_http_proxy_host_port(&u));
+                let https_proxy = crate::core::marketplace::proxy_for(&server, "https")
+                    .and_then(|u| parse_http_proxy_host_port(&u));
+                let eff_http = http_proxy.clone().or_else(|| https_proxy.clone());
+                let eff_https = https_proxy.or(http_proxy);
+                if let (Some((h_host, h_port)), Some((s_host, s_port))) = (eff_http, eff_https) {
+                    push_jvm_http_proxy_args(&mut args, (&h_host, h_port), (&s_host, s_port));
+                }
+            }
+            args
+        }
+        ProxyMode::Custom => {
+            let mut args = Vec::new();
+            if let Some((host, port)) = policy
+                .custom_proxy_url
+                .as_deref()
+                .and_then(parse_http_proxy_host_port)
+            {
+                push_jvm_http_proxy_args(&mut args, (&host, port), (&host, port));
+            }
+            args
+        }
+    }
+}
+
+fn build_jvm_proxy_args(policy: &crate::core::download_scheduler::DownloadPolicy) -> Vec<String> {
+    build_jvm_proxy_args_with_system(policy, crate::core::marketplace::proxy_settings())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_forge_installer_workspace<F>(
+    ctx: &DownloadContext,
+    root: &Path,
+    libs: &Path,
+    work: &Path,
+    jar: &Path,
+    ip: &Value,
+    profile: &Value,
+    bundled: &[(String, PathBuf)],
+    outputs: &[String],
+    mc_ver: &str,
+    mirror: &str,
+    keep_version_id: Option<&str>,
+    on_progress: &Arc<F>,
+) -> AppResult<bool>
+where
+    F: Fn(usize, String, Option<String>) + Send + Sync + 'static,
+{
+    ctx.checkpoint().await?;
+    let client = ctx
+        .scheduler
+        .build_client(crate::core::app_config::HTTP_USER_AGENT_LAUNCHER)?;
+
+    on_progress(
+        6,
+        "正在通过镜像预下载加载器依赖与映射表...".to_string(),
+        None,
+    );
+
+    // 1. Seed libraries from local root cache or download via configured mirrors + proxy.
+    let work_libs = safe_join_under(work, "libraries")?;
+    fs::create_dir_all(&work_libs)?;
+    let bundled_paths: HashSet<String> = bundled
+        .iter()
+        .filter_map(|(_, dest)| {
+            dest.strip_prefix(libs)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    let output_paths: HashSet<String> = outputs.iter().cloned().collect();
+    let arch = std::env::consts::ARCH;
+    let mut seen_rel: HashSet<String> = HashSet::new();
+    let mut missing_lib_downloads: Vec<(PathBuf, Vec<String>, Value)> = Vec::new();
+
+    for doc in [ip, profile] {
+        for lib in doc["libraries"].as_array().into_iter().flatten() {
+            if !rules_for_arch(lib["rules"].as_array().map(Vec::as_slice), false, arch) {
+                continue;
+            }
+            let name = lib["name"].as_str().unwrap_or("");
+            let artifact = &lib["downloads"]["artifact"];
+            if lib.get("natives").is_some() && artifact.is_null() {
+                continue;
+            }
+            let rel = artifact["path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| maven_name_to_rel_path(name).map(|m| m.0));
+            let Some(rel) = rel else {
+                continue;
+            };
+            if !seen_rel.insert(rel.clone()) {
+                continue;
+            }
+            if bundled_paths.contains(&rel) || output_paths.contains(&rel) {
+                continue;
+            }
+            let work_dest = safe_join_under(&work_libs, &rel)?;
+            let root_src = safe_join_under(libs, &rel)?;
+            if root_src.is_file() && verified_cached(&root_src, artifact)? {
+                if let Some(parent) = work_dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&root_src, &work_dest)?;
+                continue;
+            }
+            let has_empty_artifact_url = artifact
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.is_empty());
+            let has_lib_url = lib
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty());
+            if has_empty_artifact_url && !has_lib_url {
+                continue;
+            }
+            if !verified_cached(&work_dest, artifact)? {
+                missing_lib_downloads.push((
+                    work_dest,
+                    candidate_library_urls(lib, &rel, mirror),
+                    artifact.clone(),
+                ));
+            }
+        }
+    }
+
+    if !missing_lib_downloads.is_empty() {
+        let prog_libs = on_progress.clone();
+        match download_resources(
+            ctx,
+            &client,
+            missing_lib_downloads,
+            "补丁依赖库",
+            &move |done, total, msg| {
+                let pct = 6 + ((done.saturating_mul(2)) / total.max(1)).min(2);
+                prog_libs(pct, msg, None);
+            },
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
+            Err(_) => {
+                // Allow optional/unmirrored libraries to fall back to the installer itself.
+            }
+        }
+    }
+    ctx.checkpoint().await?;
+
+    // 2. Seed vanilla <mc_ver>.json and <mc_ver>.jar into <work>/versions/<mc_ver>/.
+    on_progress(
+        8,
+        format!("正在通过镜像预备 Minecraft {mc_ver} 核心文件与映射表..."),
+        None,
+    );
+
+    let mojmaps_rel = ip
+        .get("data")
+        .and_then(|d| d.get("MOJMAPS"))
+        .and_then(|m| m.get("client"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
+        .and_then(|coord| maven_name_to_rel_path(coord).map(|(rel, _)| rel));
+
+    let root_mc_dir = version_dir(root, mc_ver)?;
+    let root_mc_json = safe_join_under(&root_mc_dir, &format!("{mc_ver}.json"))?;
+    let local_vanilla: Option<Value> = if root_mc_json.is_file() {
+        fs::read(&root_mc_json)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|doc| {
+                let has_client = doc["downloads"]["client"]["url"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty());
+                let has_mappings = mojmaps_rel.is_none()
+                    || (doc["downloads"]["client_mappings"]["url"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                        && doc["downloads"]["client_mappings"]["sha1"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty()));
+                has_client && has_mappings
+            })
+    } else {
+        None
+    };
+
+    let vanilla_doc = match local_vanilla {
+        Some(doc) => doc,
+        None => {
+            ctx.checkpoint().await?;
+            let versions = match installer::fetch_mc_versions(&client, mirror, Some((ctx, root)))
+                .await
+            {
+                Ok(v) => v,
+                Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
+                Err(_) => return Ok(false),
+            };
+            let Some(entry) = versions.into_iter().find(|v| v.id == mc_ver) else {
+                return Ok(false);
+            };
+            match installer::fetch_json_cancellable(
+                &client,
+                &urls_for(&entry.url, mirror),
+                Some((ctx, root)),
+            )
+            .await
+            {
+                Ok(doc) => doc,
+                Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
+                Err(_) => return Ok(false),
+            }
+        }
+    };
+
+    let work_mc_dir = safe_join_under(work, &format!("versions/{mc_ver}"))?;
+    fs::create_dir_all(&work_mc_dir)?;
+    let work_mc_json = safe_join_under(&work_mc_dir, &format!("{mc_ver}.json"))?;
+    fs::write(&work_mc_json, serde_json::to_vec_pretty(&vanilla_doc)?)?;
+
+    let client_meta = &vanilla_doc["downloads"]["client"];
+    if client_meta.is_object() {
+        let work_client_jar = safe_join_under(&work_mc_dir, &format!("{mc_ver}.jar"))?;
+        let mut copied = false;
+        let mut candidate_jars = vec![safe_join_under(&root_mc_dir, &format!("{mc_ver}.jar"))?];
+        if let Some(keep_id) = keep_version_id {
+            if validate_version_id(keep_id).is_ok() {
+                if let Ok(keep_dir) = version_dir(root, keep_id) {
+                    if let Ok(keep_jar) = safe_join_under(&keep_dir, &format!("{keep_id}.jar")) {
+                        if !candidate_jars.contains(&keep_jar) {
+                            candidate_jars.push(keep_jar);
+                        }
+                    }
+                }
+            }
+        }
+        for src_jar in candidate_jars {
+            if src_jar.is_file() && verified(&src_jar, client_meta)? {
+                fs::copy(&src_jar, &work_client_jar)?;
+                copied = true;
+                break;
+            }
+        }
+        if !copied {
+            match ensure_download(ctx, &client, mirror, &work_client_jar, client_meta).await {
+                Ok(()) => {}
+                Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
+                Err(_) => {}
+            }
+        }
+    }
+    ctx.checkpoint().await?;
+
+    // 3. Pre-download & SHA-1 verify client_mappings (MOJMAPS) and patch staging installer.jar
+    // so installertools skips contacting launchermeta.mojang.com directly.
+    let mappings_meta = vanilla_doc
+        .get("downloads")
+        .and_then(|d| d.get("client_mappings"))
+        .filter(|m| {
+            m.is_object()
+                && m.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && m.get("sha1")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        });
+
+    let mut mojmaps_patched = false;
+    if let (Some(mojmaps_rel), Some(mappings_meta)) = (mojmaps_rel, mappings_meta) {
+        let work_mojmaps = safe_join_under(&work_libs, &mojmaps_rel)?;
+        let root_mojmaps = safe_join_under(libs, &mojmaps_rel)?;
+        let mut prepared = false;
+        if root_mojmaps.is_file() && verified(&root_mojmaps, mappings_meta)? {
+            if let Some(parent) = work_mojmaps.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&root_mojmaps, &work_mojmaps)?;
+            prepared = true;
+        } else {
+            match ensure_download(ctx, &client, mirror, &work_mojmaps, mappings_meta).await {
+                Ok(()) => prepared = true,
+                Err(AppError::Cancelled(msg)) => return Err(AppError::Cancelled(msg)),
+                Err(_) => {}
+            }
+        }
+        if prepared && work_mojmaps.is_file() && verified(&work_mojmaps, mappings_meta)? {
+            mojmaps_patched = patch_installer_jar_skip_mojmaps(jar)?;
+        }
+    }
+
+    on_progress(
+        9,
+        "已完成镜像预下载，即将启动本地补丁处理器...".to_string(),
+        None,
+    );
+    Ok(mojmaps_patched)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_forge_installer_headless<F>(
     ctx: &DownloadContext,
@@ -1171,7 +1603,7 @@ pub(crate) async fn run_forge_installer_headless<F>(
     loader_ver: &str,
     mc_ver: &str,
     mirror: &str,
-    _keep_version_id: Option<&str>,
+    keep_version_id: Option<&str>,
     existing_installer: Option<&Path>,
     on_progress: F,
 ) -> AppResult<()>
@@ -1219,9 +1651,9 @@ where
             &format!("正在下载 {loader_kind} {loader_ver} 补丁安装包"),
             &move |evt| {
                 let dl_pct = if evt.total > 0 {
-                    (evt.current.saturating_mul(8) / evt.total).min(8)
+                    (evt.current.saturating_mul(3) / evt.total).min(3)
                 } else {
-                    4
+                    2
                 };
                 prog_dl(2 + dl_pct, evt.label, evt.detail);
             },
@@ -1245,10 +1677,32 @@ where
     )?;
     validate_metadata_paths(root, &profile)?;
     validate_metadata_paths(root, &ip)?;
-    installer::bundled_artifacts(&ZipArchive::new(File::open(&jar)?)?, &libs, &ip)?;
+    let bundled = installer::bundled_artifacts(&ZipArchive::new(File::open(&jar)?)?, &libs, &ip)?;
     let outputs = installer::processor_outputs(&ip)?;
-    let (expected_libs, expected_processors) =
+    let (expected_libs, mut expected_processors) =
         ForgeInstallerProgressTracker::count_installer_work(&ip, &profile);
+
+    if prepare_forge_installer_workspace(
+        ctx,
+        root,
+        &libs,
+        &work,
+        &jar,
+        &ip,
+        &profile,
+        &bundled,
+        &outputs,
+        mc_ver,
+        mirror,
+        keep_version_id,
+        &on_progress,
+    )
+    .await?
+    {
+        expected_processors = expected_processors.saturating_sub(1).max(1);
+    }
+
+    let jvm_proxy_args = build_jvm_proxy_args(&ctx.scheduler.policy());
 
     let java = java_exe.to_owned();
     let loader_kind_owned = loader_kind.to_owned();
@@ -1289,8 +1743,11 @@ where
         );
 
         let mut cmd = Command::new(java);
-        cmd.current_dir(&work)
-            .arg("-jar")
+        cmd.current_dir(&work);
+        for arg in &jvm_proxy_args {
+            cmd.arg(arg);
+        }
+        cmd.arg("-jar")
             .arg(&jar)
             .arg("--installClient")
             .arg(&work)
@@ -2310,6 +2767,24 @@ pub(crate) async fn prepare_resources(
         }
     }
 
+    if !missing_downloads.is_empty() {
+        emit_prog(
+            0,
+            missing_downloads.len(),
+            "正在探测最佳运行库镜像源...".to_string(),
+        );
+        let policy = ctx.scheduler.policy();
+        let _ = super::mirror_router::probe_group(
+            super::mirror_router::MirrorGroup::Maven,
+            &policy,
+            mirror,
+        )
+        .await;
+        for (_, urls, _) in &mut missing_downloads {
+            let taken = std::mem::take(urls);
+            *urls = super::mirror_router::rank_urls(taken, mirror);
+        }
+    }
     download_resources(ctx, client, missing_downloads, "运行库", &emit_prog).await?;
     ctx.checkpoint().await?;
     if let Some(index) = doc.get("assetIndex") {
@@ -2333,7 +2808,7 @@ pub(crate) async fn prepare_resources(
                 unique_objects.push((hash, obj));
             }
         }
-        let pending: Vec<(PathBuf, Vec<String>, Value)> = unique_objects
+        let mut pending: Vec<(PathBuf, Vec<String>, Value)> = unique_objects
             .into_par_iter()
             .filter_map(|(hash, obj)| {
                 let prefix = &hash[..2];
@@ -2356,6 +2831,19 @@ pub(crate) async fn prepare_resources(
                 }
             })
             .collect::<AppResult<Vec<_>>>()?;
+        if !pending.is_empty() {
+            let policy = ctx.scheduler.policy();
+            let _ = super::mirror_router::probe_group(
+                super::mirror_router::MirrorGroup::Minecraft,
+                &policy,
+                mirror,
+            )
+            .await;
+            for (_, urls, _) in &mut pending {
+                let taken = std::mem::take(urls);
+                *urls = super::mirror_router::rank_urls(taken, mirror);
+            }
+        }
         download_resources(ctx, client, pending, "游戏资源文件", &emit_prog).await?;
     }
 
@@ -3295,5 +3783,220 @@ mod launcher_regressions {
             "argfile must be removed when guard drops"
         );
         Ok(())
+    }
+
+    #[test]
+    fn candidate_library_urls_orders_mirrors_and_deduplicates() {
+        let rel = "net/neoforged/installertools/2.1.2/installertools-2.1.2.jar";
+        let lib = json!({
+            "name": "net.neoforged:installertools:2.1.2",
+            "downloads": {
+                "artifact": {
+                    "path": rel,
+                    "url": format!("https://maven.neoforged.net/releases/{rel}")
+                }
+            }
+        });
+
+        let bmcl_urls = candidate_library_urls(&lib, rel, "bmclapi");
+        let unique_bmcl: HashSet<&String> = bmcl_urls.iter().collect();
+        assert_eq!(unique_bmcl.len(), bmcl_urls.len(), "bmclapi urls must be deduplicated");
+        assert_eq!(
+            bmcl_urls[..4],
+            [
+                format!("https://bmclapi2.bangbang93.com/maven/{rel}"),
+                format!("https://maven.aliyun.com/repository/public/{rel}"),
+                format!("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/{rel}"),
+                format!("https://repo.huaweicloud.com/repository/maven/{rel}"),
+            ]
+        );
+        assert!(bmcl_urls[4..].contains(&format!("https://maven.neoforged.net/releases/{rel}")));
+        assert!(bmcl_urls[4..].contains(&format!("https://libraries.minecraft.net/{rel}")));
+        assert!(bmcl_urls[4..].contains(&format!("https://repo1.maven.org/maven2/{rel}")));
+
+        let official_urls = candidate_library_urls(&lib, rel, "official");
+        let unique_official: HashSet<&String> = official_urls.iter().collect();
+        assert_eq!(
+            unique_official.len(),
+            official_urls.len(),
+            "official urls must be deduplicated"
+        );
+        assert_eq!(
+            official_urls[..3],
+            [
+                format!("https://maven.neoforged.net/releases/{rel}"),
+                format!("https://libraries.minecraft.net/{rel}"),
+                format!("https://repo1.maven.org/maven2/{rel}"),
+            ]
+        );
+        assert_eq!(
+            official_urls[3..],
+            [
+                format!("https://bmclapi2.bangbang93.com/maven/{rel}"),
+                format!("https://maven.aliyun.com/repository/public/{rel}"),
+                format!("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/{rel}"),
+                format!("https://repo.huaweicloud.com/repository/maven/{rel}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn patch_installer_jar_skip_mojmaps_removes_only_mojmaps_processor() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let jar_path = dir.path().join("installer.jar");
+        let lzma_payload: Vec<u8> = vec![0x5d, 0x00, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce];
+        let version_json = br#"{"id":"neoforge-21.1.72","libraries":[]}"#;
+        let bundled_jar = b"PK\x03\x04fake-bundled-artifact";
+        let install_profile = json!({
+            "spec": 1,
+            "minecraft": "1.21.1",
+            "processors": [
+                {
+                    "sides": ["client"],
+                    "jar": "net.neoforged.installertools:installertools:2.1.2",
+                    "args": ["--task", "download_mojmaps", "--version", "1.21.1", "--side", "client", "--output", "{MOJMAPS}"]
+                },
+                {
+                    "sides": ["client"],
+                    "jar": "net.neoforged.installertools:installertools:2.1.2",
+                    "args": ["--task", "MERGE_MAPPING", "--left", "{MOJMAPS}"]
+                },
+                {
+                    "sides": ["client"],
+                    "jar": "net.neoforged.installertools:binarypatcher:2.1.2",
+                    "args": ["--task", "BINPATCH", "--clean", "{MINECRAFT_JAR}"]
+                }
+            ]
+        });
+
+        {
+            let mut writer = zip::ZipWriter::new(File::create(&jar_path)?);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("install_profile.json", opts)?;
+            writer.write_all(&serde_json::to_vec_pretty(&install_profile)?)?;
+            writer.start_file("version.json", opts)?;
+            writer.write_all(version_json)?;
+            writer.start_file(
+                "data/client.lzma",
+                opts.compression_method(zip::CompressionMethod::Stored),
+            )?;
+            writer.write_all(&lzma_payload)?;
+            writer.start_file("maven/net/neoforged/test/test-1.0.jar", opts)?;
+            writer.write_all(bundled_jar)?;
+            writer.finish()?;
+        }
+
+        assert!(patch_installer_jar_skip_mojmaps(&jar_path)?);
+        // Second pass should be a no-op.
+        assert!(!patch_installer_jar_skip_mojmaps(&jar_path)?);
+
+        let mut archive = ZipArchive::new(File::open(&jar_path)?)?;
+        let patched_ip: Value = serde_json::from_reader(archive.by_name("install_profile.json")?)?;
+        let procs = patched_ip["processors"].as_array().unwrap();
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0]["args"][1], "MERGE_MAPPING");
+        assert_eq!(procs[1]["args"][1], "BINPATCH");
+
+        let mut read_version = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("version.json")?, &mut read_version)?;
+        assert_eq!(read_version, version_json);
+
+        let mut read_lzma = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("data/client.lzma")?, &mut read_lzma)?;
+        assert_eq!(read_lzma, lzma_payload);
+
+        let mut read_bundled = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("maven/net/neoforged/test/test-1.0.jar")?,
+            &mut read_bundled,
+        )?;
+        assert_eq!(read_bundled, bundled_jar);
+
+        Ok(())
+    }
+
+    #[test]
+    fn build_jvm_proxy_args_handles_direct_system_and_custom_policies() {
+        use crate::core::download_scheduler::{DownloadPolicy, ProxyMode};
+
+        let direct = DownloadPolicy {
+            proxy_mode: ProxyMode::Direct,
+            custom_proxy_url: Some("http://127.0.0.1:7890".to_string()),
+            ..DownloadPolicy::default()
+        };
+        assert!(build_jvm_proxy_args(&direct).is_empty());
+
+        let system = DownloadPolicy {
+            proxy_mode: ProxyMode::System,
+            ..DownloadPolicy::default()
+        };
+        assert_eq!(
+            build_jvm_proxy_args_with_system(&system, None),
+            vec!["-Djava.net.useSystemProxies=true"]
+        );
+        assert_eq!(
+            build_jvm_proxy_args_with_system(
+                &system,
+                Some(("127.0.0.1:7890".to_string(), "<local>".to_string())),
+            ),
+            vec![
+                "-Djava.net.useSystemProxies=true",
+                "-Dhttp.proxyHost=127.0.0.1",
+                "-Dhttp.proxyPort=7890",
+                "-Dhttps.proxyHost=127.0.0.1",
+                "-Dhttps.proxyPort=7890",
+                "-Dhttp.nonProxyHosts=localhost|127.0.0.1",
+            ]
+        );
+        // Wildcard bypass and embedded credentials must not produce explicit proxyHost/Port flags.
+        assert_eq!(
+            build_jvm_proxy_args_with_system(
+                &system,
+                Some(("127.0.0.1:7890".to_string(), "*".to_string())),
+            ),
+            vec!["-Djava.net.useSystemProxies=true"]
+        );
+        assert_eq!(
+            build_jvm_proxy_args_with_system(
+                &system,
+                Some(("http://user:pass@127.0.0.1:7890".to_string(), String::new())),
+            ),
+            vec!["-Djava.net.useSystemProxies=true"]
+        );
+        let live_system = build_jvm_proxy_args(&system);
+        assert_eq!(
+            live_system.first().map(String::as_str),
+            Some("-Djava.net.useSystemProxies=true")
+        );
+
+        let custom_ok = DownloadPolicy {
+            proxy_mode: ProxyMode::Custom,
+            custom_proxy_url: Some("http://127.0.0.1:8080".to_string()),
+            ..DownloadPolicy::default()
+        };
+        assert_eq!(
+            build_jvm_proxy_args(&custom_ok),
+            vec![
+                "-Dhttp.proxyHost=127.0.0.1",
+                "-Dhttp.proxyPort=8080",
+                "-Dhttps.proxyHost=127.0.0.1",
+                "-Dhttps.proxyPort=8080",
+                "-Dhttp.nonProxyHosts=localhost|127.0.0.1",
+            ]
+        );
+
+        let custom_creds = DownloadPolicy {
+            proxy_mode: ProxyMode::Custom,
+            custom_proxy_url: Some("http://alice:secret@127.0.0.1:8080".to_string()),
+            ..DownloadPolicy::default()
+        };
+        assert!(build_jvm_proxy_args(&custom_creds).is_empty());
+
+        let custom_socks = DownloadPolicy {
+            proxy_mode: ProxyMode::Custom,
+            custom_proxy_url: Some("socks5://127.0.0.1:1080".to_string()),
+            ..DownloadPolicy::default()
+        };
+        assert!(build_jvm_proxy_args(&custom_socks).is_empty());
     }
 }

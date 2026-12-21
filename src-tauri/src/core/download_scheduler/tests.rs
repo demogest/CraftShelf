@@ -18,6 +18,7 @@ use tempfile::tempdir;
 
 #[derive(Clone)]
 struct RecordedRequest {
+    target: String,
     headers: HashMap<String, String>,
 }
 
@@ -56,6 +57,7 @@ where
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 continue;
             }
+            let target = line.split_whitespace().nth(1).unwrap().to_owned();
             loop {
                 line.clear();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -73,6 +75,7 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(RecordedRequest {
+                    target,
                     headers: headers.clone(),
                 });
 
@@ -196,6 +199,67 @@ fn custom_proxy_url_validation() {
         bad_policy.validate().unwrap_err().kind,
         DownloadErrorKind::ProxyError
     );
+}
+
+#[test]
+fn env_proxy_selects_by_scheme_and_honors_bypasses() {
+    let vars = HashMap::from([
+        ("HTTPS_PROXY", "https://secure.proxy:8443"),
+        ("HTTP_PROXY", "http://plain.proxy:8080"),
+        ("ALL_PROXY", "http://fallback.proxy:3128"),
+        ("NO_PROXY", ".corp.test, exact.test:443, 10.0.0.0/8"),
+    ]);
+    let env = EnvProxy::from_lookup(|key| vars.get(key).copied().map(String::from));
+    let resolve = |scheme, host, port| {
+        resolve_env_proxy_for_url(scheme, host, port, &env).map(|url| url.to_string())
+    };
+    assert_eq!(
+        resolve("https", "notcorp.test", 443).as_deref(),
+        Some("https://secure.proxy:8443/")
+    );
+    assert_eq!(
+        resolve("http", "exact.test", 80).as_deref(),
+        Some("http://plain.proxy:8080/")
+    );
+    for host in [
+        "corp.test",
+        "cdn.corp.test",
+        "exact.test",
+        "10.1.2.3",
+        "localhost",
+        "dev.localhost",
+        "127.0.0.2",
+        "[::1]",
+    ] {
+        assert_eq!(resolve("https", host, 443), None, "{host}");
+    }
+}
+
+#[test]
+fn env_proxy_handles_lowercase_fallback_and_unsupported_schemes() {
+    let mut vars = HashMap::from([
+        ("https_proxy", "http://secure.proxy:8443"),
+        ("all_proxy", "http://fallback.proxy:3128"),
+        ("no_proxy", "internal.test"),
+    ]);
+    let env = EnvProxy::from_lookup(|key| vars.get(key).copied().map(String::from));
+    let resolve = |scheme, host, env: &EnvProxy| {
+        resolve_env_proxy_for_url(scheme, host, 443, env).map(|url| url.to_string())
+    };
+    assert_eq!(
+        resolve("https", "cdn.test", &env).as_deref(),
+        Some("http://secure.proxy:8443/")
+    );
+    assert_eq!(
+        resolve("http", "cdn.test", &env).as_deref(),
+        Some("http://fallback.proxy:3128/")
+    );
+    assert_eq!(resolve("https", "internal.test", &env), None);
+    vars.insert("no_proxy", "*");
+    let bypass = EnvProxy::from_lookup(|key| vars.get(key).copied().map(String::from));
+    assert_eq!(resolve("https", "cdn.test", &bypass), None);
+    let socks = EnvProxy::from_lookup(|_| Some("socks5://localhost:1080".into()));
+    assert_eq!(resolve("https", "cdn.test", &socks), None);
 }
 
 #[test]
@@ -2687,6 +2751,79 @@ fn sensitive_resume_metadata_never_reaches_disk_and_expired_artifacts_are_pruned
         2
     );
     assert!(dir.path().join("fresh.part").exists());
+}
+
+#[test]
+fn mirror_round_retries_primary_after_secondary_404() {
+    let dir = tempdir().unwrap();
+    let sched = local_scheduler(1, 1);
+    let client = sched.build_client("test").unwrap();
+    let (url, seen, server) = spawn_http_server(3, |idx, _| match idx {
+        0 => (503, "Unavailable", vec![], vec![]),
+        1 => (404, "Not Found", vec![], vec![]),
+        _ => (200, "OK", vec![], b"recovered".to_vec()),
+    });
+    let mut req = local_request(dir.path(), "retry", &url);
+    req.headers.push(("x-api-key".into(), "private".into()));
+    req.mirror_urls.push(format!("{url}/mirror"));
+    let outcome =
+        tauri::async_runtime::block_on(sched.download(&client, req, &AtomicBool::new(false)))
+            .unwrap();
+    assert_eq!(fs::read(outcome.dest_path).unwrap(), b"recovered");
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[0].target, "/asset.bin");
+    assert_eq!(log[1].target, "/asset.bin/mirror");
+    assert_eq!(log[2].target, "/asset.bin");
+    assert_eq!(log[0].headers["x-api-key"], "private");
+    assert!(!log[1].headers.contains_key("x-api-key"));
+    assert_eq!(log[2].headers["x-api-key"], "private");
+    server.join().unwrap();
+}
+
+#[test]
+fn mirror_errors_include_both_hosts_and_preserve_last_status() {
+    let dir = tempdir().unwrap();
+    let sched = local_scheduler(1, 1);
+    let client = sched.build_client("test").unwrap();
+    let (url, _, server) = spawn_http_server(3, |idx, _| match idx {
+        1 => (404, "Not Found", vec![], vec![]),
+        _ => (503, "Unavailable", vec![], vec![]),
+    });
+    let mut req = local_request(dir.path(), "asset", &format!("{url}?token=private"));
+    req.mirror_urls.push(url.replace("127.0.0.1", "localhost"));
+    let err = tauri::async_runtime::block_on(sched.download(&client, req, &AtomicBool::new(false)))
+        .unwrap_err();
+    assert!(err.message.contains("127.0.0.1"), "{}", err.message);
+    assert!(err.message.contains("localhost"));
+    assert_eq!(err.message.matches("HTTP 503").count(), 1);
+    assert_eq!(err.message.matches("HTTP 404").count(), 1);
+    assert!(!err.message.contains("private"));
+    assert_eq!(err.kind, DownloadErrorKind::Http5xx);
+    assert_eq!(err.status_code, Some(503));
+    assert!(err.retryable);
+    assert_eq!(sched.failed_queue().lock().unwrap().list()[0].attempts, 3);
+    server.join().unwrap();
+}
+
+#[test]
+fn mirror_all_404_stops_after_one_attempt_per_unique_url() {
+    let dir = tempdir().unwrap();
+    let sched = local_scheduler(1, 2);
+    let client = sched.build_client("test").unwrap();
+    let (url, seen, server) = spawn_http_server(2, |_, _| (404, "Not Found", vec![], vec![]));
+    let mut req = local_request(dir.path(), "missing", &url);
+    let mirror = format!("{url}/mirror");
+    req.mirror_urls = vec![url, mirror.clone(), mirror];
+    let err = tauri::async_runtime::block_on(sched.download(&client, req, &AtomicBool::new(false)))
+        .unwrap_err();
+    assert_eq!(err.status_code, Some(404));
+    assert!(!err.retryable);
+    assert_eq!(sched.failed_queue().lock().unwrap().list()[0].attempts, 2);
+    let log = seen.lock().unwrap();
+    assert_eq!(log[0].target, "/asset.bin");
+    assert_eq!(log[1].target, "/asset.bin/mirror");
+    server.join().unwrap();
 }
 
 #[test]

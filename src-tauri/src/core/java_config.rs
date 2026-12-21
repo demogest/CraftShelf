@@ -23,8 +23,15 @@ pub const IMAGE_TYPE_JRE: &str = "jre";
 pub const IMAGE_TYPE_JDK: &str = "jdk";
 
 /// Remote mirror endpoints & labels.
+pub const HUAWEI_ADOPTIUM_BASE_URL: &str = "https://mirrors.huaweicloud.com/Adoptium";
 pub const TUNA_ADOPTIUM_BASE_URL: &str = "https://mirrors.tuna.tsinghua.edu.cn/Adoptium";
+pub const NJU_ADOPTIUM_BASE_URL: &str = "https://mirrors.nju.edu.cn/adoptium";
+pub const SDU_ADOPTIUM_BASE_URL: &str = "https://mirrors.sdu.edu.cn/Adoptium";
+pub const LZU_ADOPTIUM_BASE_URL: &str = "https://mirror.lzu.edu.cn/Adoptium";
+pub const USTC_ADOPTIUM_RELEASES_BASE_URL: &str = "https://mirrors.ustc.edu.cn/adoptium/releases";
 pub const ADOPTIUM_API_BASE_URL: &str = "https://api.adoptium.net/v3";
+pub const SOURCE_LABEL_CHINA_MIRRORS: &str = "国内高速镜像（华为云 / 清华 / 南大等）";
+pub const SOURCE_LABEL_USTC: &str = "中科大 USTC 镜像";
 pub const SOURCE_LABEL_TUNA: &str = "清华 TUNA 镜像";
 pub const SOURCE_LABEL_ADOPTIUM: &str = "Adoptium 官方";
 
@@ -134,6 +141,41 @@ pub fn managed_subdir_name(major: u32, image_type: &str, arch: &str) -> String {
 
 pub fn tuna_windows_dir_url(major: u32, image_type: &str, arch: &str) -> String {
     format!("{TUNA_ADOPTIUM_BASE_URL}/{major}/{image_type}/{arch}/windows/")
+}
+
+pub fn ustc_releases_dir_url(major: u32) -> String {
+    format!("{USTC_ADOPTIUM_RELEASES_BASE_URL}/temurin{major}-binaries/LatestRelease/")
+}
+
+pub fn domestic_zip_urls_for_release(
+    major: u32,
+    image_type: &str,
+    arch: &str,
+    file_name: &str,
+) -> Vec<String> {
+    let path = format!("{major}/{image_type}/{arch}/windows/{file_name}");
+    vec![
+        format!("{HUAWEI_ADOPTIUM_BASE_URL}/{path}"),
+        format!("{TUNA_ADOPTIUM_BASE_URL}/{path}"),
+        format!("{NJU_ADOPTIUM_BASE_URL}/{path}"),
+        format!("{SDU_ADOPTIUM_BASE_URL}/{path}"),
+        format!("{LZU_ADOPTIUM_BASE_URL}/{path}"),
+        format!("{}{file_name}", ustc_releases_dir_url(major)),
+    ]
+}
+
+pub fn trusted_java_download_host(host: &str) -> bool {
+    matches!(
+        host,
+        "mirrors.huaweicloud.com"
+            | "mirrors.tuna.tsinghua.edu.cn"
+            | "mirrors.nju.edu.cn"
+            | "mirrors.sdu.edu.cn"
+            | "mirror.lzu.edu.cn"
+            | "mirrors.ustc.edu.cn"
+            | "github.com"
+            | "api.adoptium.net"
+    )
 }
 
 pub fn adoptium_latest_assets_url(major: u32, image_type: &str, arch: &str) -> String {

@@ -6,13 +6,14 @@ use crate::core::env_detector::{
 };
 use crate::core::game_launcher::RunningGameRegistry;
 use crate::core::java_config::{
-    adoptium_latest_assets_url, candidate_arches_for_host, find_java_version_spec,
-    managed_subdir_name, mc_hint_for_java, normalize_adoptium_arch_label, tuna_windows_dir_url,
-    validate_image_type, validate_major_version, DEFAULT_RUNTIMES_SUBDIR, HTTP_USER_AGENT,
-    JAVA_VENDOR_ADOPTIUM, MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE, METADATA_CONNECT_TIMEOUT,
-    METADATA_REQUEST_TIMEOUT, MIRROR_BMCLAPI, PROGRESS_THROTTLE_MS, SETTING_DEFAULT_JAVA_PATH,
-    SETTING_JAVA_INSTALL_DIR, SOURCE_LABEL_ADOPTIUM, SOURCE_LABEL_TUNA, SUPPORTED_JAVA_SPECS,
-    TASK_INSTALL_JAVA,
+    adoptium_latest_assets_url, candidate_arches_for_host, domestic_zip_urls_for_release,
+    find_java_version_spec, managed_subdir_name, mc_hint_for_java, normalize_adoptium_arch_label,
+    trusted_java_download_host, ustc_releases_dir_url, validate_image_type, validate_major_version,
+    DEFAULT_RUNTIMES_SUBDIR, HTTP_USER_AGENT, JAVA_VENDOR_ADOPTIUM,
+    MANAGED_JAVA_MARKER, MANAGED_JAVA_SOURCE, METADATA_CONNECT_TIMEOUT, METADATA_REQUEST_TIMEOUT,
+    MIRROR_BMCLAPI, PROGRESS_THROTTLE_MS, SETTING_DEFAULT_JAVA_PATH, SETTING_JAVA_INSTALL_DIR,
+    SOURCE_LABEL_ADOPTIUM, SOURCE_LABEL_CHINA_MIRRORS, SOURCE_LABEL_TUNA, SOURCE_LABEL_USTC,
+    SUPPORTED_JAVA_SPECS, TASK_INSTALL_JAVA,
 };
 use crate::core::platform_capabilities;
 use crate::core::version_installer::{with_download_proxy, DownloadContext, StagingDir};
@@ -39,16 +40,92 @@ const JAVA_BIN: &str = if cfg!(windows) { "java.exe" } else { "java" };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JavaSourceKind {
-    Tuna,
-    Adoptium,
+    AdoptiumApiWithMirrors,
+    UstcSelfVerified,
 }
 
-fn source_order_for_mirror(mirror: &str) -> [JavaSourceKind; 2] {
-    if mirror == MIRROR_BMCLAPI {
-        [JavaSourceKind::Tuna, JavaSourceKind::Adoptium]
-    } else {
-        [JavaSourceKind::Adoptium, JavaSourceKind::Tuna]
+const JAVA_SOURCES: [JavaSourceKind; 2] = [
+    JavaSourceKind::AdoptiumApiWithMirrors,
+    JavaSourceKind::UstcSelfVerified,
+];
+const PROBE_TIMEOUT: Duration = Duration::from_millis(3500);
+
+fn trusted_java_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    // URL parsing normalizes away an explicit :443 and empty userinfo.
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    (scheme.eq_ignore_ascii_case("https")
+        && trusted_java_download_host(host)
+        && authority.eq_ignore_ascii_case(host))
+    .then_some(url)
+}
+
+fn label_for_java_host(host: &str) -> &'static str {
+    match host {
+        "mirrors.huaweicloud.com" => "华为云镜像",
+        "mirrors.tuna.tsinghua.edu.cn" => SOURCE_LABEL_TUNA,
+        "mirrors.nju.edu.cn" => "南京大学镜像",
+        "mirrors.sdu.edu.cn" => "山东大学镜像",
+        "mirror.lzu.edu.cn" => "兰州大学镜像",
+        "mirrors.ustc.edu.cn" => SOURCE_LABEL_USTC,
+        _ => SOURCE_LABEL_ADOPTIUM,
     }
+}
+
+fn build_candidate_download_urls(release: &RemoteJavaRelease, mirror: &str) -> Vec<String> {
+    let mut candidates = release.fallback_urls.clone();
+    if mirror == MIRROR_BMCLAPI {
+        candidates.push(release.download_url.clone());
+    } else {
+        candidates.insert(0, release.download_url.clone());
+    }
+    candidates
+}
+
+fn select_java_urls(release: &mut RemoteJavaRelease, urls: Vec<String>) -> AppResult<()> {
+    let mut urls = urls.into_iter();
+    let primary = urls
+        .next()
+        .and_then(|s| trusted_java_url(&s))
+        .ok_or_else(|| AppError::InvalidInput("Java 下载地址无效".into()))?;
+    release.source_label = label_for_java_host(primary.host_str().unwrap_or_default()).into();
+    release.download_url = primary.to_string();
+    release.fallback_urls = urls.collect();
+    Ok(())
+}
+
+async fn rank_reachable_java_urls(
+    client: &Client,
+    candidates: &[String],
+    prefer_domestic: bool,
+    cancel_flag: &AtomicBool,
+) -> Vec<String> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return candidates.to_vec();
+    }
+    let probes = candidates.iter().map(|candidate| async move {
+        let started = Instant::now();
+        let response = client.head(candidate).timeout(PROBE_TIMEOUT).send().await;
+        let score = match response {
+            Ok(resp) if matches!(resp.status().as_u16(), 200 | 206) => {
+                let elapsed = started.elapsed().as_micros() as i128;
+                let preferred = trusted_java_url(candidate).is_some_and(|url| {
+                    let official =
+                        matches!(url.host_str(), Some("github.com" | "api.adoptium.net"));
+                    official != prefer_domestic
+                });
+                elapsed - if preferred { 80_000 } else { 0 }
+            }
+            _ => i128::MAX,
+        };
+        (score, candidate.clone())
+    });
+    // Stable sorting keeps the configured order for ties and failed HEADs.
+    let mut results = futures_util::future::join_all(probes).await;
+    results.sort_by_key(|(score, _)| *score);
+    results.into_iter().map(|(_, url)| url).collect()
 }
 
 fn build_metadata_client(scheduler: &DownloadScheduler) -> AppResult<Client> {
@@ -205,7 +282,7 @@ fn extract_hrefs(html: &str) -> Vec<String> {
     out
 }
 
-/// Parse Tsinghua TUNA Adoptium directory HTML listing to find the latest `.zip` filename and display version.
+/// Parse relative TUNA links or absolute-path USTC release links.
 pub fn parse_tuna_directory_html(
     html: &str,
     major: u32,
@@ -230,7 +307,11 @@ pub fn parse_tuna_directory_html(
             continue;
         }
         let stem = &cleaned[prefix.len()..cleaned.len() - 4];
-        if stem.is_empty() {
+        if stem.is_empty()
+            || !stem
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'u' | b'b'))
+        {
             continue;
         }
         let key = tuna_version_sort_key(major, stem);
@@ -269,7 +350,12 @@ pub fn parse_adoptium_assets_json(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if !name.to_ascii_lowercase().ends_with(".zip") || link.is_empty() {
+        if !name.to_ascii_lowercase().ends_with(".zip")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+            || trusted_java_url(link).is_none()
+        {
             continue;
         }
         if !is_valid_sha256(&checksum) {
@@ -301,7 +387,7 @@ pub fn parse_adoptium_assets_json(
             vendor: JAVA_VENDOR_ADOPTIUM.to_string(),
             file_name: name.to_string(),
             download_url: link.to_string(),
-            fallback_urls: Vec::new(),
+            fallback_urls: domestic_zip_urls_for_release(major, image_type, api_arch, name),
             sha256: checksum,
             file_size,
             source_label: SOURCE_LABEL_ADOPTIUM.to_string(),
@@ -315,7 +401,7 @@ pub fn parse_adoptium_assets_json(
     )))
 }
 
-async fn resolve_from_tuna(
+async fn resolve_from_ustc(
     client: &Client,
     major: u32,
     image_type: &str,
@@ -323,28 +409,28 @@ async fn resolve_from_tuna(
     cancel_flag: &AtomicBool,
 ) -> AppResult<RemoteJavaRelease> {
     check_cancelled(cancel_flag)?;
-    let dir_url = tuna_windows_dir_url(major, image_type, api_arch);
+    let dir_url = ustc_releases_dir_url(major);
     let resp = client
         .get(&dir_url)
         .send()
         .await
-        .map_err(|e| AppError::Other(format!("访问 {SOURCE_LABEL_TUNA} 失败: {e}")))?;
+        .map_err(|e| AppError::Other(format!("访问 {SOURCE_LABEL_USTC} 失败: {e}")))?;
     check_cancelled(cancel_flag)?;
     if !resp.status().is_success() {
         return Err(AppError::Other(format!(
-            "{SOURCE_LABEL_TUNA} 返回状态码 {}",
+            "{SOURCE_LABEL_USTC} 返回状态码 {}",
             resp.status()
         )));
     }
     let html = resp
         .text()
         .await
-        .map_err(|e| AppError::Other(format!("读取 {SOURCE_LABEL_TUNA} 目录索引失败: {e}")))?;
+        .map_err(|e| AppError::Other(format!("读取 {SOURCE_LABEL_USTC} 目录索引失败: {e}")))?;
     check_cancelled(cancel_flag)?;
     let (file_name, full_version) = parse_tuna_directory_html(&html, major, image_type, api_arch)
         .ok_or_else(|| {
         AppError::NotFound(format!(
-            "{SOURCE_LABEL_TUNA} 未收录 Java {major} ({image_type}/{api_arch}) ZIP 包"
+            "{SOURCE_LABEL_USTC} 未收录 Java {major} ({image_type}/{api_arch}) ZIP 包"
         ))
     })?;
 
@@ -355,22 +441,27 @@ async fn resolve_from_tuna(
         .get(&sha_url)
         .send()
         .await
-        .map_err(|e| AppError::Other(format!("获取 {SOURCE_LABEL_TUNA} SHA-256 失败: {e}")))?;
+        .map_err(|e| AppError::Other(format!("获取 {SOURCE_LABEL_USTC} SHA-256 失败: {e}")))?;
     check_cancelled(cancel_flag)?;
     if !sha_resp.status().is_success() {
         return Err(AppError::Other(format!(
-            "{SOURCE_LABEL_TUNA} 缺少校验文件 ({})",
+            "{SOURCE_LABEL_USTC} 缺少校验文件 ({})",
             sha_resp.status()
         )));
     }
     let sha_raw = sha_resp
         .text()
         .await
-        .map_err(|e| AppError::Other(format!("读取 {SOURCE_LABEL_TUNA} SHA-256 失败: {e}")))?;
+        .map_err(|e| AppError::Other(format!("读取 {SOURCE_LABEL_USTC} SHA-256 失败: {e}")))?;
     let sha256 = parse_sha256_txt(&sha_raw)?;
 
     check_cancelled(cancel_flag)?;
-    let file_size = match client.head(&download_url).send().await {
+    let file_size = match client
+        .head(&download_url)
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+    {
         Ok(h) if h.status().is_success() => h
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
@@ -389,12 +480,15 @@ async fn resolve_from_tuna(
         image_type: image_type.to_string(),
         arch: normalize_adoptium_arch_label(api_arch).to_string(),
         vendor: JAVA_VENDOR_ADOPTIUM.to_string(),
+        fallback_urls: domestic_zip_urls_for_release(major, image_type, api_arch, &file_name)
+            .into_iter()
+            .filter(|url| url != &download_url)
+            .collect(),
         file_name,
         download_url,
-        fallback_urls: Vec::new(),
         sha256,
         file_size,
-        source_label: SOURCE_LABEL_TUNA.to_string(),
+        source_label: SOURCE_LABEL_USTC.to_string(),
         mc_hint: mc_hint_for_java(major).to_string(),
         recommended,
     })
@@ -411,6 +505,7 @@ async fn resolve_from_adoptium_api(
     let url = adoptium_latest_assets_url(major, image_type, api_arch);
     let resp = client
         .get(&url)
+        .timeout(PROBE_TIMEOUT)
         .send()
         .await
         .map_err(|e| AppError::Other(format!("访问 {SOURCE_LABEL_ADOPTIUM} 失败: {e}")))?;
@@ -441,10 +536,10 @@ async fn resolve_from_source(
     for api_arch in arches {
         check_cancelled(cancel_flag)?;
         let res = match source {
-            JavaSourceKind::Tuna => {
-                resolve_from_tuna(client, major, image_type, api_arch, cancel_flag).await
+            JavaSourceKind::UstcSelfVerified => {
+                resolve_from_ustc(client, major, image_type, api_arch, cancel_flag).await
             }
-            JavaSourceKind::Adoptium => {
+            JavaSourceKind::AdoptiumApiWithMirrors => {
                 resolve_from_adoptium_api(client, major, image_type, api_arch, cancel_flag).await
             }
         };
@@ -467,7 +562,25 @@ pub async fn fetch_remote_java_releases(
     platform_capabilities::ensure_java_auto_install_supported()?;
     let img = validate_image_type(image_type)?;
     let client = build_metadata_client(scheduler)?;
-    let order = source_order_for_mirror(mirror);
+    // Concurrently probe all verified Adoptium mirrors + official API once (TTL-cached).
+    let policy = scheduler.policy();
+    let probes = crate::core::mirror_router::probe_group(
+        crate::core::mirror_router::MirrorGroup::JavaAdoptium,
+        &policy,
+        mirror,
+    )
+    .await;
+    let api_available = probes
+        .iter()
+        .any(|p| p.id == "adoptium_api" && p.reachable);
+    let order: &[JavaSourceKind] = if api_available {
+        &JAVA_SOURCES
+    } else {
+        &[
+            JavaSourceKind::UstcSelfVerified,
+            JavaSourceKind::AdoptiumApiWithMirrors,
+        ]
+    };
 
     let majors: Vec<(usize, u32)> = SUPPORTED_JAVA_SPECS
         .iter()
@@ -485,9 +598,21 @@ pub async fn fetch_remote_java_releases(
             async move {
                 let _permit = scheduler.acquire_permit().await;
                 let mut errs = Vec::new();
-                for src in order {
+                for &src in order {
                     match resolve_from_source(&client, src, major, &img_owned, &no_cancel).await {
-                        Ok(rel) => return (idx, Ok(rel)),
+                        Ok(mut rel) => {
+                            if src == JavaSourceKind::AdoptiumApiWithMirrors {
+                                let urls = crate::core::mirror_router::rank_urls(
+                                    build_candidate_download_urls(&rel, mirror),
+                                    mirror,
+                                );
+                                if let Err(e) = select_java_urls(&mut rel, urls) {
+                                    errs.push(e.to_string());
+                                    continue;
+                                }
+                            }
+                            return (idx, Ok(rel));
+                        }
                         Err(e) => errs.push(e.to_string()),
                     }
                 }
@@ -531,30 +656,22 @@ fn format_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-async fn download_and_verify_zip<F: Fn(ProgressEvent) + Sync>(
-    ctx: &DownloadContext,
-    client: &Client,
-    release: &RemoteJavaRelease,
-    dest: &Path,
-    on_progress: &F,
-) -> AppResult<()> {
+fn java_download_request(release: &RemoteJavaRelease, dest: &Path) -> AppResult<DownloadRequest> {
     if !is_valid_sha256(&release.sha256) {
         return Err(AppError::InvalidInput(
             "下载包缺少合法 SHA-256 校验值".into(),
         ));
     }
-    let url = reqwest::Url::parse(&release.download_url)
-        .map_err(|_| AppError::InvalidInput("Java 下载地址无效".into()))?;
-    if !matches!(
-        url.host_str(),
-        Some("mirrors.tuna.tsinghua.edu.cn" | "github.com" | "api.adoptium.net")
-    ) || url.port().is_some()
-    {
-        return Err(AppError::InvalidInput(
-            "Java 下载地址不在受信任域名内".into(),
-        ));
-    }
-    let request = DownloadRequest {
+    let url = trusted_java_url(&release.download_url)
+        .ok_or_else(|| AppError::InvalidInput("Java 下载地址不在受信任域名内".into()))?;
+    let validated_fallbacks = release
+        .fallback_urls
+        .iter()
+        .filter_map(|raw| trusted_java_url(raw))
+        .filter(|fallback| *fallback != url)
+        .map(|fallback| fallback.to_string())
+        .collect();
+    Ok(DownloadRequest {
         id: format!("java:{}", release.sha256),
         url: url.to_string(),
         dest_path: dest.to_owned(),
@@ -563,8 +680,18 @@ async fn download_and_verify_zip<F: Fn(ProgressEvent) + Sync>(
         label: format!("Java {}", release.major_version),
         verify_zip: true,
         headers: vec![],
-        mirror_urls: vec![],
-    };
+        mirror_urls: validated_fallbacks,
+    })
+}
+
+async fn download_and_verify_zip<F: Fn(ProgressEvent) + Sync>(
+    ctx: &DownloadContext,
+    client: &Client,
+    release: &RemoteJavaRelease,
+    dest: &Path,
+    on_progress: &F,
+) -> AppResult<()> {
+    let request = java_download_request(release, dest)?;
     let last_emit = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
     let progress = |downloaded: u64, total: Option<u64>| {
         let total_bytes = total.unwrap_or(0);
@@ -833,14 +960,40 @@ where
 
     let meta_client = build_metadata_client(&ctx.scheduler)?;
     let dl_client = ctx.scheduler.build_client(HTTP_USER_AGENT)?;
-    let order = source_order_for_mirror(mirror);
+    let prefer_domestic = mirror == MIRROR_BMCLAPI;
+
+    on_progress(ProgressEvent::new(
+        TASK_INSTALL_JAVA,
+        1,
+        100,
+        "正在自动探测最佳 Java 镜像源...",
+    ));
+    let policy = ctx.scheduler.policy();
+    let probes = crate::core::mirror_router::probe_group(
+        crate::core::mirror_router::MirrorGroup::JavaAdoptium,
+        &policy,
+        mirror,
+    )
+    .await;
+    ctx.checkpoint().await?;
+    let api_available = probes
+        .iter()
+        .any(|p| p.id == "adoptium_api" && p.reachable);
+    let source_order: [JavaSourceKind; 2] = if api_available {
+        JAVA_SOURCES
+    } else {
+        [
+            JavaSourceKind::UstcSelfVerified,
+            JavaSourceKind::AdoptiumApiWithMirrors,
+        ]
+    };
 
     let mut source_errors = Vec::new();
-    for source in order {
+    for source in source_order {
         ctx.checkpoint().await?;
         let src_label = match source {
-            JavaSourceKind::Tuna => SOURCE_LABEL_TUNA,
-            JavaSourceKind::Adoptium => SOURCE_LABEL_ADOPTIUM,
+            JavaSourceKind::UstcSelfVerified => SOURCE_LABEL_USTC,
+            JavaSourceKind::AdoptiumApiWithMirrors => SOURCE_LABEL_ADOPTIUM,
         };
         on_progress(ProgressEvent::new(
             TASK_INSTALL_JAVA,
@@ -853,7 +1006,7 @@ where
             .scheduler
             .acquire_permit_cancellable(&ctx.cancel)
             .await?;
-        let release = match resolve_from_source(
+        let mut release = match resolve_from_source(
             &meta_client,
             source,
             major,
@@ -871,6 +1024,22 @@ where
         };
 
         drop(permit);
+        ctx.checkpoint().await?;
+        if source == JavaSourceKind::AdoptiumApiWithMirrors {
+            on_progress(ProgressEvent::new(
+                TASK_INSTALL_JAVA, 4, 100,
+                format!("正在检测 Java {major} 下载地址（{SOURCE_LABEL_ADOPTIUM} / {SOURCE_LABEL_CHINA_MIRRORS}）"),
+            ));
+            let urls = build_candidate_download_urls(&release, mirror);
+            let _probe_permit = ctx
+                .scheduler
+                .acquire_permit_cancellable(&ctx.cancel)
+                .await?;
+            let ranked =
+                rank_reachable_java_urls(&dl_client, &urls, prefer_domestic, &cancel_flag).await;
+            check_cancelled(&cancel_flag)?;
+            select_java_urls(&mut release, ranked)?;
+        }
         ctx.checkpoint().await?;
         let subdir = managed_subdir_name(major, image_type, &release.arch);
         let target_dir = install_root.join(&subdir);
@@ -1106,6 +1275,148 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
+    #[test]
+    fn domestic_mirrors_use_the_exact_release_paths() {
+        assert_eq!(
+            domestic_zip_urls_for_release(17, "jdk", "aarch64", "pkg.zip"),
+            [
+                "https://mirrors.huaweicloud.com/Adoptium/17/jdk/aarch64/windows/pkg.zip",
+                "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jdk/aarch64/windows/pkg.zip",
+                "https://mirrors.nju.edu.cn/adoptium/17/jdk/aarch64/windows/pkg.zip",
+                "https://mirrors.sdu.edu.cn/Adoptium/17/jdk/aarch64/windows/pkg.zip",
+                "https://mirror.lzu.edu.cn/Adoptium/17/jdk/aarch64/windows/pkg.zip",
+                "https://mirrors.ustc.edu.cn/adoptium/releases/temurin17-binaries/LatestRelease/pkg.zip",
+            ]
+        );
+    }
+
+    #[test]
+    fn java_host_allowlist_requires_exact_matches() {
+        for host in [
+            "mirrors.huaweicloud.com",
+            "mirrors.tuna.tsinghua.edu.cn",
+            "mirrors.nju.edu.cn",
+            "mirrors.sdu.edu.cn",
+            "mirror.lzu.edu.cn",
+            "mirrors.ustc.edu.cn",
+            "github.com",
+            "api.adoptium.net",
+        ] {
+            assert!(trusted_java_download_host(host), "{host}");
+        }
+        for host in [
+            "example.org",
+            "github.com.evil.test",
+            "sub.mirrors.nju.edu.cn",
+            "127.0.0.1",
+        ] {
+            assert!(!trusted_java_download_host(host), "{host}");
+        }
+    }
+
+    fn api_release() -> RemoteJavaRelease {
+        let json = serde_json::json!({"binary": {"package": {
+            "name": "OpenJDK21U-jre_x64_windows_hotspot_21.0.9_10.zip",
+            "link": "https://github.com/adoptium/java.zip",
+            "checksum": "a".repeat(64),
+            "size": 12345,
+        }}});
+        parse_adoptium_assets_json(&json, 21, "jre", "x64").unwrap()
+    }
+
+    #[test]
+    fn mirror_preference_preserves_all_candidates() {
+        let mut release = api_release();
+        let domestic = build_candidate_download_urls(&release, "bmclapi");
+        let official = build_candidate_download_urls(&release, "official");
+        assert_eq!(domestic.len(), 7);
+        assert!(domestic[0].starts_with("https://mirrors.huaweicloud.com/"));
+        assert!(domestic[5].starts_with("https://mirrors.ustc.edu.cn/"));
+        assert_eq!(domestic[6], "https://github.com/adoptium/java.zip");
+        assert_eq!(official[0], domestic[6]);
+        assert_eq!(official[1..], domestic[..6]);
+        select_java_urls(&mut release, domestic).unwrap();
+        let request = java_download_request(&release, Path::new("java.zip")).unwrap();
+        assert_eq!(release.source_label, "华为云镜像");
+        assert_eq!(request.url, official[1]);
+        assert_eq!(request.mirror_urls[5], official[0]);
+    }
+
+    #[test]
+    fn java_request_filters_unsafe_fallbacks_and_requires_verified_primary() {
+        let mut release = api_release();
+        let dest = Path::new("java.zip");
+        let invalid = [
+            "http://github.com/x.zip",
+            "https://github.com:443/x.zip",
+            "https://github.com:8888/x.zip",
+            "https://user:secret@github.com/x.zip",
+            "https:user@github.com/path://github.com/x.zip",
+            "https://evil.test/x.zip",
+            "not a url",
+        ];
+        let expected = release.fallback_urls.clone();
+        release.fallback_urls.extend(invalid.map(String::from));
+        let request = java_download_request(&release, dest).unwrap();
+        assert_eq!(request.mirror_urls.len(), 6);
+        assert_eq!(request.mirror_urls, expected);
+        assert!(request.verify_zip);
+        assert_eq!(
+            request.expected_hash,
+            Some(ExpectedHash::Sha256("a".repeat(64)))
+        );
+        assert_eq!(request.expected_size, Some(12345));
+        for url in invalid {
+            release.download_url = url.into();
+            assert!(java_download_request(&release, dest).is_err(), "{url}");
+        }
+        release.download_url = expected[0].clone();
+        release.sha256.clear();
+        assert!(java_download_request(&release, dest).is_err());
+    }
+
+    fn head_server(status: &'static str, delay_ms: u64) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "HEAD /java.zip HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        format!("http://{addr}/java.zip")
+    }
+
+    #[test]
+    fn head_ranking_prefers_fast_success_and_keeps_404_last() {
+        let missing = head_server("404 Not Found", 0);
+        let slow = head_server("200 OK", 300);
+        let partial = head_server("206 Partial Content", 150);
+        let fast = head_server("200 OK", 5);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let ranked = tauri::async_runtime::block_on(rank_reachable_java_urls(
+            &client,
+            &[missing.clone(), slow.clone(), partial.clone(), fast.clone()],
+            true,
+            &AtomicBool::new(false),
+        ));
+        assert_eq!(ranked, [fast, partial, slow, missing]);
+    }
+
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let f = File::create(path).unwrap();
         let mut zw = ZipWriter::new(f);
@@ -1150,6 +1461,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_ustc_release_ignores_non_runtime_files() {
+        let html = r#"
+            <a href="/adoptium/releases/temurin21-binaries/LatestRelease/OpenJDK21U-jre_x64_windows_hotspot_21.0.9_10.zip">runtime</a>
+            <a href="OpenJDK21U-debugimage_x64_windows_hotspot_21.0.10_1.zip">debug</a>
+            <a href="OpenJDK21U-testimage_x64_windows_hotspot_21.0.10_1.zip">test</a>
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21.0.10_1-sbom.zip">sbom</a>
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21.0.10_1.msi">installer</a>
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21.0.10_1.zip.sha256.txt">hash</a>
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21.0.10_1.zip.sig">signature</a>
+            <a href="OpenJDK21U-jre_x64_windows_hotspot_21.0.10_1.zip.json">json</a>
+        "#;
+        assert_eq!(
+            parse_tuna_directory_html(html, 21, "jre", "x64"),
+            Some((
+                "OpenJDK21U-jre_x64_windows_hotspot_21.0.9_10.zip".into(),
+                "21.0.9+10".into()
+            ))
+        );
+    }
+
+    #[test]
     fn test_parse_adoptium_assets_json() {
         let sha = "0123456789abcdef".repeat(4);
         let valid_json = serde_json::json!([
@@ -1172,6 +1504,8 @@ mod tests {
         assert_eq!(rel.full_version, "21.0.6+7-LTS");
         assert_eq!(rel.sha256, sha);
         assert_eq!(rel.file_size, Some(52428800));
+        assert_eq!(rel.fallback_urls.len(), 6);
+        assert_eq!(rel.fallback_urls[0], "https://mirrors.huaweicloud.com/Adoptium/21/jre/x64/windows/OpenJDK21U-jre_x64_windows_hotspot_21.0.6_7.zip");
 
         // Fail-closed when checksum is missing or invalid
         let bad_json = serde_json::json!([
@@ -1380,7 +1714,7 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let err = tauri::async_runtime::block_on(resolve_from_source(
             &client,
-            JavaSourceKind::Tuna,
+            JavaSourceKind::UstcSelfVerified,
             21,
             "jre",
             &cancelled,

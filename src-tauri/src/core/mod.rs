@@ -17,6 +17,7 @@ pub mod java_installer;
 pub mod link_resolver;
 pub mod marketplace;
 pub mod mc_locator;
+pub mod mirror_router;
 pub mod mod_parser;
 pub mod mod_updates;
 pub mod modpack;

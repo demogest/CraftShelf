@@ -19,7 +19,9 @@ use crate::core::modpack::{
     RemotePackFile,
 };
 use crate::core::storage::CasStorage;
-use crate::core::version_installer::{fetch_addon_catalog, install_new_version, DownloadContext};
+use crate::core::version_installer::{
+    fetch_single_addon_options, install_new_version, DownloadContext,
+};
 use crate::core::version_scanner::validate_version_id;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -469,14 +471,8 @@ where
                 .with_stage("env"),
             );
             job.task.wait_if_paused().await?;
-            let bundle = fetch_addon_catalog(&mirror, &mc_version, Some(&job.scheduler)).await?;
-            let list = match lk.as_str() {
-                "fabric" => &bundle.fabric,
-                "neoforge" => &bundle.neoforge,
-                "forge" => &bundle.forge,
-                "quilt" => &bundle.quilt,
-                _ => &bundle.fabric,
-            };
+            let list =
+                fetch_single_addon_options(&mirror, &mc_version, lk, Some(&job.scheduler)).await?;
             let picked = list
                 .iter()
                 .find(|o| o.recommended)

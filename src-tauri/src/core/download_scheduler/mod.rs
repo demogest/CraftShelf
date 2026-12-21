@@ -101,65 +101,84 @@ impl DownloadScheduler {
         let mut attempts = 0u32;
         let result = async {
             let _target = control.lock(&request.dest_path).await?;
-            let mut source = request.clone();
-            let mut mirrors = request.mirror_urls.iter();
-            let mut retries = 0u32;
-            loop {
-                let mut permit = self.acquire_running(control).await?;
-                let policy = self.policy();
-                attempts = attempts.saturating_add(1);
-                let result = {
-                    let options = TransferOptions {
-                        enable_resume: policy.enable_resume,
-                        rate_limiter: Some(&self.rate_limiter),
-                        control,
-                        on_progress,
-                        allow_http_loopback: self.allow_http_loopback,
-                        store: self.resume_store.as_ref(),
-                        policy: &policy,
-                        recover_etag_downgrade: true,
-                    };
-                    // Keep the HTTP stream and destination lock across pauses. Only
-                    // poll the transfer again after rejoining the global FIFO.
-                    let mut transfer = std::pin::pin!(execute_download(client, &source, options));
-                    loop {
-                        if let Some(result) = control.until_pause(transfer.as_mut()).await? {
-                            break result;
-                        }
-                        drop(permit);
-                        permit = self.acquire_running(control).await?;
+            let mut candidates = vec![request.url.clone()];
+            for url in &request.mirror_urls {
+                if !candidates.contains(url) {
+                    candidates.push(url.clone());
+                }
+            }
+            let mut still_retryable = vec![true; candidates.len()];
+            let mut failures = Vec::new();
+            let mut last_error = None;
+            let mut mirror = request.clone();
+            // Always use the original request for primary retries and a separate
+            // header-free request for every mirror, even on the same host.
+            mirror.headers.clear();
+            let max_retries = self.policy().max_retries;
+            for round in 0..=max_retries {
+                for (idx, url) in candidates.iter().enumerate() {
+                    if !still_retryable[idx] {
+                        continue;
                     }
-                };
-                drop(permit);
-                let err = match result {
-                    Ok(outcome) => return finish(outcome),
-                    Err(err) => err,
-                };
-                if matches!(
-                    err.kind,
-                    DownloadErrorKind::Cancelled
-                        | DownloadErrorKind::DiskIo
-                        | DownloadErrorKind::ProxyError
-                ) {
-                    return Err(err);
+                    let source = if idx == 0 {
+                        &request
+                    } else {
+                        mirror.url.clone_from(url);
+                        &mirror
+                    };
+                    let err = match self
+                        .download_candidate(client, source, control, on_progress, &mut attempts)
+                        .await
+                    {
+                        Ok(outcome) => return finish(outcome),
+                        Err(err) => err,
+                    };
+                    if matches!(
+                        err.kind,
+                        DownloadErrorKind::Cancelled
+                            | DownloadErrorKind::DiskIo
+                            | DownloadErrorKind::ProxyError
+                    ) {
+                        return Err(err);
+                    }
+                    still_retryable[idx] = err.is_retryable();
+                    if candidates.len() > 1 {
+                        let host = reqwest::Url::parse(url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_owned))
+                            .unwrap_or_else(|| format!("源 {}", idx + 1));
+                        let message = err
+                            .message
+                            .strip_prefix(&request.label)
+                            .and_then(|s| s.strip_prefix(' '))
+                            .unwrap_or(&err.message);
+                        let summary = format!("{host}: {}", redact_urls_in_message(message));
+                        if !failures.contains(&summary) {
+                            failures.push(summary);
+                        }
+                    }
+                    last_error = Some(err);
                 }
-                if let Some(next) = mirrors.next() {
-                    source.url = next.clone();
-                    // Never forward origin-specific secrets to a mirror.
-                    source.headers.clear();
-                    continue;
-                }
-                if !err.is_retryable() || retries >= policy.max_retries {
-                    return Err(err);
+                if round == max_retries || !still_retryable.contains(&true) {
+                    break;
                 }
                 let delay = backoff_delay(
-                    retries,
+                    round,
                     Duration::from_millis(DEFAULT_BACKOFF_BASE_MS),
                     Duration::from_millis(DEFAULT_BACKOFF_MAX_MS),
                 );
-                retries += 1;
                 sleep_cancellable(delay, control.cancel).await?;
             }
+            let mut err = last_error.expect("round zero always attempts the primary URL");
+            if candidates.len() > 1 {
+                err.message = format!(
+                    "{} 下载失败（已尝试 {} 个源）：{}",
+                    redact_urls_in_message(&request.label),
+                    candidates.len(),
+                    failures.join("；")
+                );
+            }
+            Err(err)
         }
         .await;
         let mut queue = self.failed_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,6 +187,61 @@ impl DownloadScheduler {
                 queue.remove(&request.id);
             }
             Err(err) => queue.record_failure(&request, err, attempts.max(1)),
+        }
+        result
+    }
+
+    async fn download_candidate(
+        &self,
+        client: &Client,
+        source: &DownloadRequest,
+        control: Control<'_>,
+        on_progress: Option<&ProgressCallback<'_>>,
+        attempts: &mut u32,
+    ) -> DownloadResult {
+        let mut permit = self.acquire_running(control).await?;
+        let policy = self.policy();
+        *attempts = attempts.saturating_add(1);
+        let started = std::time::Instant::now();
+        let result = {
+            let options = TransferOptions {
+                enable_resume: policy.enable_resume,
+                rate_limiter: Some(&self.rate_limiter),
+                control,
+                on_progress,
+                allow_http_loopback: self.allow_http_loopback,
+                store: self.resume_store.as_ref(),
+                policy: &policy,
+                recover_etag_downgrade: true,
+            };
+            // Keep the HTTP stream and destination lock across pauses. Only
+            // poll the transfer again after rejoining the global FIFO.
+            let mut transfer = std::pin::pin!(execute_download(client, source, options));
+            loop {
+                if let Some(result) = control.until_pause(transfer.as_mut()).await? {
+                    break result;
+                }
+                drop(permit);
+                permit = self.acquire_running(control).await?;
+            }
+        };
+        drop(permit);
+        match &result {
+            Ok(_) => crate::core::mirror_router::record_host_success(
+                &source.url,
+                Some(started.elapsed().as_millis() as u64),
+            ),
+            Err(err)
+                if !matches!(
+                    err.kind,
+                    DownloadErrorKind::Cancelled
+                        | DownloadErrorKind::DiskIo
+                        | DownloadErrorKind::ProxyError
+                ) =>
+            {
+                crate::core::mirror_router::record_host_failure(&source.url);
+            }
+            Err(_) => {}
         }
         result
     }
