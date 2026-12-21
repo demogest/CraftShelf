@@ -1,6 +1,6 @@
 # CraftShelf 演进路线图（Roadmap）
 
-> **当前基线**：仓库正在推进并发布 **`v1.1.0`**（Phase 0–4 已归档，Phase 5 与 Phase 6 核心工程与 UI 已合入验证）。
+> **当前基线**：**`v1.1.0`** 已打标发布（Phase 0–4 已归档，Phase 5 与 Phase 6 核心工程及 UI 已合入验证；`v1.1.0` 之后 `master` 已继续合入多镜像可达性路由、CI 并行化/ThinLTO 与持续安全扫描工作流）。下一阶段聚焦 **Phase 7（`v1.2.0`）**。
 >
 > **规划说明**：下文中的版本号代表目标里程碑，不构成发布日期承诺。各阶段以验收门禁和实际 Git 标签/发布页为准，允许根据安全性、稳定性与外部依赖情况调整交付顺序。
 
@@ -65,8 +65,8 @@
 | 阶段 | 目标版本 | 主题 | 玩家可直接感知的核心价值 |
 |---|---|---|---|
 | **Phase 5** | `v1.0.x` | 稳定版收尾、数据保护与可信发布 | 消除误删、错平台下载与文档错位风险，补齐基础供应链门禁 |
-| **Phase 6** | `v1.1.0` | 统一下载、任务中心与结构化错误 | 大型整合包下载限速可控、可暂停/取消/续传，单文件失败无需重来 |
-| **Phase 7** | `v1.2.0` | 实例健康检查、可恢复升级与 CAS 治理 | 启动前发现隐患，升级或崩溃可安全回退到最近可用状态，存档独立受保护 |
+| **Phase 6** | `v1.1.0` / `v1.1.x` | 统一下载、任务中心、镜像路由与安全扫描 | 大型整合包下载限速可控、可暂停/取消/续传，单文件失败无需重来，多镜像自动容灾 |
+| **Phase 7** | `v1.2.0` | 实例健康检查、Mod 冲突检测、可恢复升级与 CAS 治理 | 启动前发现显式冲突与环境隐患，升级或崩溃可安全回退到最近可用状态，存档独立受保护 |
 | **Phase 8** | `v1.3.0` | 跨平台正式发行与完整国际化 | Linux / macOS 按独立门禁毕业，全流程双语可用且交互经过实测验证 |
 | **Phase 9** | `v2.0.0` | 可复现实例、确定性重建与升级分支 | 用版本化清单跨机重建与分享完整实例，支持不破坏原实例的大版本升级分支 |
 
@@ -93,9 +93,9 @@
 
 ---
 
-### Phase 6 — `v1.1.0`：统一下载、任务中心与结构化错误
+### Phase 6 — `v1.1.0` / `v1.1.x`：统一下载、任务中心、结构化错误与主干加固
 
-**目标**：彻底打通已实现的下载调度器内核与多任务控制链路，让大型整合包、版本与模组更新可承受网络波动、镜像故障与主动中断。
+**目标**：彻底打通已实现的下载调度器内核与多任务控制链路，让大型整合包、版本与模组更新可承受网络波动、镜像故障与主动中断；并在 `v1.1.0` 发布后补齐多镜像可达性路由与持续安全扫描门禁。
 
 **核心交付**
 - [x] 完善并接入共享下载调度器：在 `AppState` 维护全局 `DownloadScheduler`，补齐 SHA-1 / MD5 / 文件尺寸 / ZIP 校验支持、等待队列可取消性与退避期释放并发许可。
@@ -103,6 +103,8 @@
 - [x] 统一任务中心与状态机：淘汰 `AppState` 分散的 7 个独立取消槽与前端单进度槽，推行强制 `taskId` 与 `queued → running → verifying → committing → completed / paused / cancelled / failed` 生命周期；明确不可取消的提交阶段，上线任务中心抽屉支持单任务取消、暂停/恢复、失败项单独重试及带过期清理的重启续传（严禁持久化令牌或敏感 URL 参数）。
 - [x] 结构化错误契约与状态层拆解：将 `AppError` 升级为含稳定错误码、参数、可重试标记与脱敏详情的 `AppErrorDto`，彻底消除前端依赖 `"已取消"` 等中文字符串分支；率先从 `useAppStore.ts` 拆出 `useTaskStore` 任务与平台能力 store，并将 `download_scheduler.rs` 拆分为 8 个职责模块。
 - [x] 清理历史重复 IPC（已移除旧版 `check_preset_updates` / `apply_preset_updates` v1 前后端封装），补充基于本地 HTTP fixture 的下载故障注入集成测试。
+- [x] 多镜像可达性路由与下载链路修复（`v1.1.0` 后合入 `master`）：新增 `mirror_router.rs` 探测并按延迟/失败降级路由多镜像，修复 Java 镜像源与 Forge Mojmaps 绕过问题，提升国内与弱网环境下载可靠性。
+- [x] 持续安全治理与 CI 提速（`v1.1.0` 后合入 `master`）：新增独立安全扫描工作流（[.github/workflows/security.yml](.github/workflows/security.yml)，覆盖 CodeQL SAST、npm/RustSec 审计、OSV-Scanner SARIF、PR Dependency Review 与 `zizmor`）与 `cargo-deny` 策略（[src-tauri/deny.toml](src-tauri/deny.toml)）；Release 切换 ThinLTO 并并行化三平台 CI 作业。
 
 **发布门禁**
 - [x] 多业务并发下载时全应用总并发与稳态带宽受配置约束，队列中取消任务无需等待阻塞项（已由 `download_scheduler::tests` 48 项测试验证）。
@@ -111,25 +113,26 @@
 
 ---
 
-### Phase 7 — `v1.2.0`：实例健康检查、可恢复升级与 CAS 治理
+### Phase 7 — `v1.2.0`：实例健康检查、Mod 冲突检测、可恢复升级与 CAS 治理
 
-**目标**：让玩家在启动、升级与清理前清晰掌握实例健康状态，在故障或异常中断后拥有可靠的一键恢复手段。
+**目标**：让玩家在安装、启动、升级与清理前清晰掌握实例健康状态与模组冲突风险，在故障或异常中断后拥有可靠的一键恢复手段。
 
 **核心交付**
-- [ ] 启动前统一健康检查：整合 `analyzer`、`dep_resolver`、`game_launcher` 与 Java/资产完整性检测，按「阻断 / 警告 / 建议」分级呈现问题，提供可预览、安全范围内的一键修复计划。
-- [ ] 可恢复升级与故障定位闭环：记录实例最近一次成功启动的模组集合与配置摘要；崩溃诊断自动关联最近一次变更并提供回退至最近可用快照入口；为整合包三方升级补齐持久化崩溃恢复日志（对齐预设切换的断电恢复能力）。
-- [ ] 独立存档保护与安全删版：支持在版本目录之外配置独立存档备份库，删除版本时提供「一键保留存档与备份」选项，并清晰区分预设快照、整合包回滚与世界存档备份语义。
-- [ ] CAS 健康体检与空间治理：提供纯只读 CAS 完整性体检、损坏隔离与受影响预设反查、可信源重下载修复、按预设可选的「复制隔离」模式（保留硬链接默认策略），以及区分逻辑大小与真实磁盘释放空间的 GC 预览和删除失败重试追踪。
-- [ ] SQLite 正式版本化迁移：引入显式 Schema 版本控制、单版本事务迁移、升级前自动验证备份、高版本数据库防降级写入保护及历史数据库 fixture 回归测试；逐步拆分 `version_installer.rs`、`game_launcher.rs`、`marketplace.rs`、`db/queries.rs` 等超大模块。
+- [x] 完整 Mod 冲突检测与启动前统一健康检查：已完成 `mod_parser`（v7 解析 Fabric `breaks` / `conflicts`、Quilt `breaks`、Forge / NeoForge `type = "incompatible"` / `discouraged`）、`marketplace`（Modrinth / CurseForge `incompatible` 关系解析，并在 `ProjectDetailModal` 与 `BatchInstallModal` 展示安装前与队列内不兼容提示）与 `analyzer` 显式冲突汇总，以及统一 `health_check` 引擎、`HealthCheckModal` 可预览安全修复计划、`repair_version_assets` 版本文件/客户端 JAR 修复与重装引导，以及 `SettingsModal` / `VersionsView` / `PresetHeader` 可选启动前健康检查拦截开关（尊重用户选择，不静默修改实例）。
+- [x] 可恢复升级与故障定位闭环：已落地 `launch_history`（正常退出后记录实例最近一次成功启动的模组集合与配置摘要）、崩溃诊断自动关联最近变更与一键回退最近可用快照入口（`crash_analyzer` / `CrashReportModal`），以及整合包三方升级持久化磁盘崩溃恢复日志与按日志故障隔离的启动自动恢复（`modpack/upgrade.rs` + `lib.rs`）。
+- [x] 独立存档保护与安全删版：已落地版本目录之外可配置的独立存档备份库（`WorldVaultModal` / `instance_assets`），删除版本默认提供「一键保留存档与备份至独立备份库」（`delete_game_version_safe`），并清晰区分预设快照、整合包回滚与世界存档备份语义。
+- [x] CAS 健康体检与空间治理：已落地纯只读 CAS 完整性体检、损坏隔离与受影响预设反查、基于 `DownloadScheduler` 的可信源（Modrinth / CurseForge 白名单 + 精确 SHA-256 校验）重下载修复执行闭环、按预设可选的「复制隔离」模式（保留硬链接默认策略）、区分逻辑大小与真实磁盘释放空间的 GC 预览及删除失败重试队列（`cas_governance` / `commands/cas.rs` / `CasGovernanceModal` / `PresetFormModal`）。
+- [x] SQLite 正式版本化迁移与核心模块拆分：已落地显式 Schema 版本控制（`PRAGMA user_version` + `schema_migrations`）、单版本事务迁移、升级前 `VACUUM INTO` + `integrity_check` 自动验证备份、高版本数据库防降级写入保护及 `v1.0.x` / `v1.1.x` 历史数据库 fixture 回归测试（`db/migrations.rs`）；已完成 `version_installer/`、`game_launcher/`、`marketplace/`、`db/queries/` 四个超大模块的职责拆分。
 
 **可选增强**
-- [ ] 可选的交互式 Mod 冲突二分排查工作流（基于临时副本运行，尊重显式依赖，不改写原始实例）。
-- [ ] 非 Mod 资产更新检测：优先覆盖具备可靠来源追踪的光影包与材质包；数据包涉及世界存档兼容性，优先提供更新提示与备份保护，不对未识别来源或本地已修改文件自动覆盖。
+- [x] 可选的交互式 Mod 冲突二分排查工作流：已落地 `mod_bisect` / `commands/bisect.rs` / `ModBisectModal`，基于 `<DataDir>/bisect_sessions/` 独立临时副本运行、自动计算显式依赖闭包、支持单罪魁与多模组交互冲突识别、步骤撤回与带自动快照的禁用操作，绝不改写原始实例。
+- [x] 非 Mod 资产更新检测：已落地 `asset_updates` / `commands/asset_updates.rs` / `AssetUpdatesPanel`，覆盖光影包、材质包与世界/全局数据包（结合安装期来源记录与 Modrinth SHA-512 指纹反查），严禁自动覆盖未识别来源或本地已修改文件；世界数据包强制提供更新提示并在应用前自动创建世界存档备份。
 
 **发布门禁**
-- [ ] 旧版 `v1.0.x` / `v1.1.x` 数据库升级后账号、预设、来源元数据、快照与整合包基线完整无损。
-- [ ] 断电/强杀模拟下，整合包升级与预设切换均可恢复至一致状态；运行中实例的破坏性操作在后端全部拦截。
-- [ ] 损坏 CAS 对象可被识别并准确列出受影响预设，GC 严禁误删被快照或回滚记录引用的模组；独立存档备份在删除版本后可完整还原。
+- [ ] 显式冲突声明（Fabric / Quilt / Forge / NeoForge 清单与市场 `incompatible` 关系）与既有静态体检、Java/资产检查在启动前统一拦截并输出可预览修复计划（核心检测、批量冲突预检、版本文件修复与可选启动前拦截逻辑均已通过自动化单元测试，端到端桌面 GUI 交互待实机回归）。
+- [x] 旧版 `v1.0.x` / `v1.1.x` 数据库升级后账号、预设、来源元数据、快照与整合包基线完整无损（已由 `db::migrations::tests` 15 表全量 fixture 回归测试验证）。
+- [x] 断电/强杀模拟下，整合包升级与预设切换均可恢复至一致状态；运行中实例的破坏性操作在后端全部拦截（已由 `modpack::upgrade::tests`、`sync_engine::reliability_tests` 与 `versions::tests` 自动化验证）。
+- [x] 损坏 CAS 对象可被识别、隔离并从可信源按精确 SHA-256 重下载修复，准确列出受影响预设，GC 严禁误删被快照或回滚记录引用的模组；独立存档备份在删除版本后可完整还原（已由 `cas_governance::tests` 与 `instance_assets::tests` 自动化验证）。
 
 ---
 
@@ -138,14 +141,14 @@
 **目标**：将 Linux 与 macOS 从编译验证推进为按独立成熟度门禁可交付、可维护的发行形态，并完成全应用双语体验与交互测试闭环。
 
 **核心交付**
-- [ ] 统一后端 `PlatformCapabilities` 能力探测契约（覆盖自动更新、便携更新、Java 自动安装、协议注册、`.mrpack` 关联与系统凭证存储状态），界面按探测结果动态呈现。
+- [ ] 扩展后端 `PlatformCapabilities` 动态能力探测契约（在 `v1.1.0` 已落地的静态平台能力矩阵基础上，补齐便携更新形态、Linux Secret Service 运行时可用性、macOS 协议与 `.mrpack` 关联就绪态的动态探测），界面按探测结果动态呈现。
 - [ ] 跨平台核心运行时补齐：适配 Linux 与 macOS（Apple Silicon）的原生 Java 自动安装源、归档格式与权限校验；适配 macOS 原生窗口控制/全屏行为与 Linux WM 窗体兼容；完善 `TitleBar` 跨平台体验。
 - [ ] 分平台正式发布流水线：
   - **Windows**：补齐便携版更新后新进程启动健康确认与失败自动回滚、Ed25519 公钥标识与轮换机制、镜像新鲜度校验。
   - **Linux**：将 DEB / AppImage 接入正式 Release 与校验清单，实测 XDG 协议与 `.mrpack` 关联、Secret Service 缺失检测与指引，区分 AppImage 受验证更新与包管理器手动更新指引。
   - **macOS**：补齐 `icon.icns` 与多分辨率图标、`.app`/`.dmg` 打包、`RunEvent::Opened` 与 URL Scheme / `.mrpack` 关联实测；在具备 Developer ID 签名与公证后晋升正式发行。
 - [ ] 多平台签名更新清单（兼容旧版 Windows 客户端升级路径）与全平台构建产物校验/SBOM/来源证明；完成既定独立安全审计及高优先级问题复核。
-- [ ] 全流程国际化闭环：完成剩余 40+ 组件、设置页、工作台、引导与后端 `AppErrorDto` / 进度事件的完整中英双语覆盖（含日期、数字、容量与复数格式），在 CI 中接入硬编码用户文案检测与 React 组件/Zustand 关键流程自动化测试。
+- [ ] 全流程国际化闭环：完成剩余 32 个组件（当前已覆盖 27 / 59 个 `.tsx` 组件）、设置页、工作台、引导与后端 `AppErrorDto` / 进度事件的完整中英双语覆盖（含日期、数字、容量与复数格式），在 CI 中接入硬编码用户文案检测与 React 组件/Zustand 关键流程自动化测试。
 
 **发布门禁**
 - [ ] 每个宣布「正式发行」的平台均须实测通过完整闭环：`全新安装 → 首次启动 → 配置或安装 Java → 导入整合包 → 启动与关闭游戏 → 更新应用 → 验证原有数据完整`。

@@ -51,7 +51,9 @@
 - **应用内链接导入（含数据包）**：支持粘贴 Modrinth / CurseForge 网页或协议链接，统一解析并下载安装**模组、整合包、光影、材质包与数据包（Datapacks，可安装至指定存档或版本全局目录）**，全链路经过域名白名单与哈希/大小校验。
 - **跨搜索、跨分页批量安装队列**：在资源市场中连续勾选多个项目加入批量队列，系统自动按目标预设或游戏版本匹配最合适的 MC 版本与加载器，支持逐项覆写版本、自动解析并合并必需前置依赖、统一进度安装与随时取消，批量结束后仅执行一次目录同步。
 - **双平台更新与快照回滚** 通过 Modrinth SHA-512 与 CurseForge 文件指纹匹配已安装模组，按游戏版本和加载器筛选更新。可以批量补齐前置依赖，在更新前创建预设快照，查看增删、版本与启用状态差异后再决定是否回滚。
-- **统一下载调度器与任务中心（v1.1.0 规划）** 已有的 Rust 调度器支持限速、并发控制、续传和校验。接入任务中心后，可按任务查看进度、暂停或恢复下载，并根据结构化错误码判断哪些失败项可以单独重试。各流程的支持情况见[路线图](ROADMAP.md)。
+- **统一下载调度器与任务中心（v1.1.0）** 调度器支持限速、并发控制和哈希校验。在任务中心抽屉中可查看每个任务的进度，并在支持的阶段暂停、恢复或取消任务。重启后重新下载同一文件时可从有效断点续传。启动时会清理过期的任务记录和下载目录中的续传文件，默认保留期为 7 天。
+- **逐项重试** 结构化错误（`AppErrorDto`）包含错误码、错误消息和 `retryable` 标记。抽屉会显示错误码，可单独重试符合条件的失败项。
+- **多镜像可达性路由（v1.1.0 之后的 `master`）** [镜像路由器](src-tauri/src/core/mirror_router.rs) 探测 Java、Minecraft 和 Maven 下载源，结合可达性、延迟与用户偏好排序。近期请求失败的站点会暂时降低优先级，备用地址仍可用于回退。
 
 ### 3. 多加载器 `.jar` 并行解析与智能体检
 - **Rayon 多线程并行解析**：原生解析 **Fabric** (`fabric.mod.json`)、**Quilt** (`quilt.mod.json`)、**NeoForge** (`META-INF/neoforge.mods.toml`)、**Forge 1.13+** (`META-INF/mods.toml`，自动解析 `${file.jarVersion}`)、**Legacy Forge** (`mcmod.info`) 以及 **Jar-in-Jar 嵌套主模组**（如 `GAMELIBRARY` 封装的 NeoForge 模组，自动穿透 `META-INF/jarjar/metadata.json` 避免误判为旧版 Forge），并带无清单兜底与启动后台元数据缓存自动升级机制。
@@ -63,7 +65,7 @@
 - **多启动器目录自动发现**：自动扫描并兼容 **PCL2、HMCL、官方 `.minecraft`、PrismLauncher / MultiMC、Modrinth App** 等游戏根目录，支持多根目录自由切换与管理。
 - **完整版本与组件栈管理**：深度识别已安装版本的组件构成（**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**）与版本隔离状态；内置 **BMCLAPI 国内加速镜像 / 官方源** 切换，支持在线安装全新 MC 版本、为现有版本附加/升级/移除加载器或 OptiFine（含离线本地 `.jar` 安装包），并与 Mod 预设无重复联动。
 - **实时安装阶段步进器与取消**：整合包、版本与 Forge / NeoForge 补丁安装过程中展示阶段步进器、细粒度进度、可展开实时日志与一键取消，安全中止临时目录与子进程。
-- **Java 运行时探测与一键托管安装**：自动探测本机全部 Java（`JAVA_HOME`、`PATH`、Windows 注册表、主流发行商目录及 PCL2 内置 Java），提供系统内存建议与 MC–Java 版本兼容性诊断；Windows 支持从 **Adoptium / 清华 TUNA 镜像**在线下载、安装、取消与卸载内置托管 Java。
+- **Java 运行时探测与一键托管安装**：自动探测本机全部 Java（`JAVA_HOME`、`PATH`、Windows 注册表、主流发行商目录及 PCL2 内置 Java），提供系统内存建议与 MC–Java 版本兼容性诊断；Windows 支持从 **Adoptium 及其镜像（如清华 TUNA）**在线下载、安装、取消与卸载内置托管 Java。
 
 ### 5. 账号管理与游戏直接启动
 - **Yggdrasil / Authlib-Injector 外置登录** 在账号管理中选择外置登录，连接 LittleSkin 或自建认证服务器，选择游戏角色。启动时校验会话，必要时刷新令牌，再通过 Authlib-Injector 启动。密码仅用于向所选服务认证，请确认服务器可信。
@@ -150,14 +152,17 @@ Get-FileHash .\CraftShelf_1.1.0_x64-setup.exe -Algorithm SHA256
                                 │ Tauri v2 IPC (invoke / events)
 ┌───────────────────────────────▼──────────────────────────────────────┐
 │                   Backend (Rust + Tauri v2 Core)                     │
-│  commands/  → auth · config · env · launch · market · mods           │
-│               presets · protocol · share · updater · versions        │
-│  core/      → mod_parser (Rayon) · sync_engine (NTFS Hardlink)       │
+│  commands/  → assets · auth · config · crash · downloads · env       │
+│               launch · market · mods · presets · protocol · share    │
+│               tasks · updater · versions                             │
+│  core/      → download_scheduler/ · task_manager · mirror_router     │
+│               mod_parser (Rayon) · sync_engine (NTFS hard links)     │
 │               marketplace (Modrinth/CF) · dep_resolver · analyzer    │
-│               modpack/ (7 导入 / 5 导出) · link_resolver             │
-│               protocol_handler · version_installer (BMCLAPI)         │
-│               java_installer (TUNA) · game_launcher · ms_auth        │
-│               auth_crypto (OS)    · app_updater (Ed25519 + SHA-256)  │
+│               modpack/ (7 imports, 5 exports) · link_resolver        │
+│               protocol_handler · version_installer · java_installer  │
+│               game_launcher · crash_analyzer · instance_assets       │
+│               snapshots · destructive_guard · platform_capabilities  │
+│               ms_auth · auth_crypto (OS) · app_updater (Ed25519)     │
 └───────────────────┬───────────────────────────────┬──────────────────┘
                     │                               │
        ┌────────────▼────────────┐     ┌────────────▼────────────┐
@@ -190,9 +195,16 @@ CraftShelf 支持三种灵活的数据目录模式，并可在「设置 → 存�
 ```text
 <DataDir>/
 ├── craftshelf.db           # SQLite (WAL) 主数据库（预设、模组元数据、账号与设置）
-├── objects/                # CAS 内容寻址仓库（按 SHA-256 去重存储的 .jar 文件）
-├── icons/                  # 提取缓存的模组图标（供 modicon:// 协议直接读取）
-└── avatars/                # 玩家皮肤头像缓存（供 mcskin:// 协议直接读取）
+├── db_backups/             # 数据库 Schema 升级前自动验证备份（保留最近 5 份）
+├── vault/
+│   ├── blobs/              # CAS 内容寻址仓库（按 SHA-256 去重存储的 .jar 文件）
+│   └── icons/              # 提取缓存的模组图标（供 modicon:// 协议直接读取）
+├── quarantine/             # CAS 健康体检隔离的损坏模组文件
+├── world_backups/          # 独立世界存档备份库（默认位置，可自定义至其他目录）
+├── journals/               # 整合包升级事务崩溃恢复日志与备份
+├── avatars/                # 玩家皮肤头像缓存（供 mcskin:// 协议直接读取）
+├── downloads/              # 断点续传清单 download-resume.json
+└── tasks_state.json        # 重启后用于重试的任务记录
 ```
 
 ---
@@ -201,8 +213,10 @@ CraftShelf 支持三种灵活的数据目录模式，并可在「设置 → 存�
 
 ```text
 CraftShelf/
-├── .github/
-│   └── workflows/windows.yml          # Windows CI 门禁、签名接入与 Tag 自动发布流水线
+├── .github/workflows/
+│   ├── windows.yml                    # Windows 构建、签名与发布
+│   ├── cross-platform.yml             # Linux 与 macOS 构建和测试
+│   └── security.yml                   # 持续安全扫描与依赖审计
 ├── docs/
 │   ├── code-signing-policy.md         # 构建溯源、代码签名现状与零遥测隐私策略
 │   ├── configuration.md               # 三层配置解耦、本地环境与 CI/CD 完整指南
@@ -234,18 +248,22 @@ CraftShelf/
 │   │   ├── onboarding/                # 首次配置向导与功能导览
 │   │   ├── settings/                  # 设置页复用表单组件
 │   │   ├── ui/                        # ActionMenu、ContextMenu、Tooltip 等基础原语
+│   │   ├── TaskCenterDrawer.tsx       # 任务进度、操作与失败项重试
 │   │   └── *View.tsx                  # 资源市场、游戏版本、模组库、运行环境与预设工作区
 │   ├── config/                        # Java 推荐配置与导览步骤
 │   ├── hooks/                         # 自定义 React Hooks
+│   ├── i18n/                          # 中英文翻译与语言切换
 │   ├── store/                         # Zustand 全局状态管理
+│   │   └── useTaskStore.ts            # 任务状态、日志与失败下载记录
 │   ├── types/                         # 前后端 TypeScript 类型契约
 │   └── utils/                         # 格式化与通用工具
 └── src-tauri/                         # Tauri v2 + Rust 后端
     ├── capabilities/                  # Tauri v2 最小化权限声明
+    ├── deny.toml                      # cargo-deny 安全公告与依赖来源策略
     ├── icons/                         # 应用图标资源
     └── src/
-        ├── commands/                  # Tauri IPC 命令层（11 个领域模块）
-        ├── core/                      # 业务引擎（解析/同步/市场/整合包/协议/安装/启动/更新/加密）
+        ├── commands/                  # Tauri IPC 命令层（20 个 Rust 文件，含 mod.rs 和 19 个业务模块）
+        ├── core/                      # 下载调度、任务管理、镜像路由、安装、启动与诊断等
         ├── db/                        # SQLite (WAL) Schema 与查询层
         ├── error.rs                   # 统一结构化错误类型
         ├── models.rs                  # 前后端共享序列化模型
@@ -320,18 +338,18 @@ pwsh -File scripts/bump-version.ps1 minor -Commit -Tag
 pwsh -File scripts/bump-version.ps1 minor -Push
 ```
 
-[Windows 工作流](.github/workflows/windows.yml) 会在 PR、推送 `v*` 标签或更新 `master`、`main` 分支时运行，也可手动触发。
+在 `master` 上，Windows 与跨平台工作流先校验版本、审计依赖、构建前端并运行 `npm test`。`npm audit --omit=dev --audit-level=high` 或 `cargo audit` 失败会阻断构建。通过后，Rust 检查（格式、Clippy 和测试）与 Tauri 构建并行执行。发行包使用 ThinLTO，`--no-bundle` 快速编译检查关闭 LTO。
 
-- **合并前检查** 包括版本一致性、前端构建、`npm test`、`cargo fmt --check`、Clippy 和 Rust 测试。生产依赖的 `npm audit --omit=dev --audit-level=high` 与 `cargo audit` 均为阻断检查。
-- **打包与签名** PR 跳过打包和签名。发布构建生成 NSIS 安装包，独立作业负责打包便携 ZIP、签署更新清单，并将 CycloneDX 1.5 依赖清单（`*-sbom.cdx.json`）与其他产物一并纳入 `SHA256SUMS.txt`。
-- **发布通道** 标签推送发布正式版。符合条件的主分支提交更新 `ci-latest` 预发布版，先上传安装包、便携 ZIP 和依赖清单，再更新签名清单和校验和。
+- **[Windows 构建与发布](.github/workflows/windows.yml)** 在 PR、推送到 `master` 或 `main`、推送 `v*` 标签及手动触发时运行。PR 跳过打包与签名。标签推送发布正式版，符合条件的分支推送或手动启用 CI 发布时更新 `ci-latest`。两个通道均发布 NSIS 安装包、便携 ZIP、CycloneDX 1.5 依赖清单（SBOM）、已签名的更新清单和 `SHA256SUMS.txt`。
+- **[跨平台 CI](.github/workflows/cross-platform.yml)** 在 PR、推送 `v*` 标签或手动触发时验证 Linux x64 和 macOS Apple Silicon。标签构建和手动启用打包时上传 Linux DEB 与 AppImage 产物。macOS 因缺少 `icon.icns` 使用 `--no-bundle` 验证编译。
+- **[持续安全扫描](.github/workflows/security.yml)** 由面向 `master` 或 `main` 的推送和 PR 触发，也可手动或定时运行。每日运行 npm 与 RustSec 审计、OSV-Scanner 和 [cargo-deny](src-tauri/deny.toml) 安全公告与依赖来源检查。每周用 CodeQL 对 JavaScript/TypeScript 和 Rust 做静态安全分析（SAST），用 zizmor 审计 GitHub Actions。PR 还会检查依赖变更。
 
 ---
 
 ## 安全与隐私
 
 - **零遥测与本地优先**：CraftShelf 不收集任何遥测、统计、崩溃报告或广告标识，不运营任何自有后端服务器；所有模组库、预设和数据库完全保存在你的本地设备上。
-- **最小化外网连接**：仅在你主动发起搜索、安装、更新检测或开启对应功能时访问必要的第三方源（Modrinth、CurseForge、Mojang/BMCLAPI、Adoptium/TUNA、所选外置认证服务器、Authlib-Injector 下载源、可选微软官方登录、GitHub Releases 或你配置的加速镜像）。
+- **最小化外网连接**：仅在你主动发起搜索、安装、更新检测或开启对应功能时访问必要的第三方源（Modrinth、CurseForge、Minecraft、Maven 与 Java 官方源及镜像（含可达性探测）、所选外置认证服务器、Authlib-Injector 下载源、可选微软官方登录、GitHub Releases 或你配置的加速镜像）。
 - **本地凭证保护** CurseForge API Key、微软 OAuth 与外置登录令牌由 Windows DPAPI、macOS 钥匙串或 Linux Secret Service 保护。系统凭证服务不可用时拒绝明文存储。
 - **安全问题** 请按[安全政策](SECURITY.md)私下报告漏洞。第三方镜像、退出方式与更新验签详见[签名与隐私政策](docs/code-signing-policy.md)。
 

@@ -51,7 +51,9 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 - **In-App Link Import (Including Datapacks)**: Paste Modrinth or CurseForge web/protocol links to resolve and install **mods, modpacks, shaders, resource packs, and datapacks** (into a specific world's `saves/<world>/datapacks/` or version-global `datapacks/`), guarded by host allowlists and cryptographic hash/size verification.
 - **Cross-Search & Cross-Page Batch Install Queue**: Queue multiple mods across different queries and pages. CraftShelf automatically matches the target preset's Minecraft version and mod loader, allows per-item version overrides, resolves and deduplicates required dependencies, installs with unified progress and graceful cancellation, and runs a single directory sync at the end.
 - **Mod updates and preset rollback** — Match installed files by Modrinth SHA-512 or CurseForge fingerprint and filter updates by game version and loader. Install missing dependencies in bulk, take a preset snapshot before updating and review added, removed, changed or toggled mods before restoring it.
-- **Unified download scheduler and Task Center (planned for v1.1.0)** — The Rust scheduler already supports bandwidth and concurrency limits, resuming transfers and hash checks. The [v1.1.0 plan](ROADMAP.md) adds per-task progress, pause and resume controls, and structured error handling that identifies which failed files can be retried individually.
+- **Unified download scheduler and Task Center (v1.1.0)** — The scheduler enforces bandwidth and concurrency limits and verifies hashes. Track each task in the Task Center drawer and pause, resume or cancel where supported. After a restart, retrying a download can reuse valid partial files. At startup, CraftShelf clears expired task records and resume files in the downloads directory. The default retention period is seven days.
+- **Per-item retry** — Structured errors (`AppErrorDto`) include a code, a message and a `retryable` flag. The drawer shows the error code and lets you retry eligible failed items individually.
+- **Multi-mirror routing (`master` after v1.1.0)** — The [mirror router](src-tauri/src/core/mirror_router.rs) probes Java, Minecraft and Maven sources. It ranks candidates by reachability, latency and your source preference, temporarily lowers the priority of failing hosts and keeps fallback URLs available.
 
 ### 3. Parallel Multi-Loader `.jar` Parser & Smart Diagnostics
 - **Rayon Multi-Threaded Parsing**: Natively parses **Fabric** (`fabric.mod.json`), **Quilt** (`quilt.mod.json`), **NeoForge** (`META-INF/neoforge.mods.toml`), **Forge 1.13+** (`META-INF/mods.toml`, including `${file.jarVersion}` resolution), **Legacy Forge** (`mcmod.info`), and **Jar-in-Jar primary mods** (inspecting `META-INF/jarjar/metadata.json` for `GAMELIBRARY` wrappers so modern NeoForge libraries are not misclassified as legacy Forge), with safe fallback heuristics and background metadata cache upgrades on startup.
@@ -63,7 +65,7 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 - **Multi-Launcher Directory Discovery**: Automatically detects game roots from **PCL2, HMCL, Official `.minecraft`, PrismLauncher / MultiMC, and Modrinth App**, allowing seamless switching between multiple roots.
 - **Version & Component Stack Management**: Inspects installed game versions, component stacks (**Forge / NeoForge / Fabric / Quilt / OptiFine / LiteLoader**), and version isolation; supports **BMCLAPI / Official** mirror switching, installing fresh Minecraft versions, attaching/upgrading/removing loaders and OptiFine (including offline local `.jar` installers), and deduplicated linking with mod presets.
 - **Live Installer Stage Stepper & Cancellation**: Displays real-time installation stages, granular progress, expandable raw logs, and graceful cancellation across modpack, version, and Forge / NeoForge processor installations.
-- **Java Discovery & Managed Auto-Install**: Scans all local Java runtimes (`JAVA_HOME`, `PATH`, Windows Registry, vendor directories, and PCL2-bundled Java), recommends JVM memory settings, diagnoses MC–Java compatibility, and on Windows supports one-click download, cancellation, and removal of managed Java runtimes from **Adoptium / Tsinghua TUNA mirror**.
+- **Java Discovery & Managed Auto-Install**: Scans all local Java runtimes (`JAVA_HOME`, `PATH`, Windows Registry, vendor directories, and PCL2-bundled Java), recommends JVM memory settings, diagnoses MC–Java compatibility, and on Windows supports one-click download, cancellation, and removal of managed Java runtimes from **Adoptium and mirrors such as Tsinghua TUNA**.
 
 ### 5. Account Management & Direct Game Launching
 - **Yggdrasil / Authlib-Injector sign-in** — In Accounts, choose external sign-in, connect to LittleSkin or your own provider and select a player profile. CraftShelf validates the session at launch, refreshes tokens as needed and starts the game with Authlib-Injector. Only enter your password for a provider you trust.
@@ -150,14 +152,17 @@ Get-FileHash .\CraftShelf_1.1.0_x64-setup.exe -Algorithm SHA256
                                 │ Tauri v2 IPC (invoke / events)
 ┌───────────────────────────────▼──────────────────────────────────────┐
 │                   Backend (Rust + Tauri v2 Core)                     │
-│  commands/  → auth · config · env · launch · market · mods           │
-│               presets · protocol · share · updater · versions        │
-│  core/      → mod_parser (Rayon) · sync_engine (NTFS Hardlink)       │
+│  commands/  → assets · auth · config · crash · downloads · env       │
+│               launch · market · mods · presets · protocol · share    │
+│               tasks · updater · versions                             │
+│  core/      → download_scheduler/ · task_manager · mirror_router     │
+│               mod_parser (Rayon) · sync_engine (NTFS hard links)     │
 │               marketplace (Modrinth/CF) · dep_resolver · analyzer    │
-│               modpack/ (7 import / 5 export) · link_resolver         │
-│               protocol_handler · version_installer (BMCLAPI)         │
-│               java_installer (TUNA) · game_launcher · ms_auth        │
-│               auth_crypto (OS)    · app_updater (Ed25519 + SHA-256)  │
+│               modpack/ (7 imports, 5 exports) · link_resolver        │
+│               protocol_handler · version_installer · java_installer  │
+│               game_launcher · crash_analyzer · instance_assets       │
+│               snapshots · destructive_guard · platform_capabilities  │
+│               ms_auth · auth_crypto (OS) · app_updater (Ed25519)     │
 └───────────────────┬───────────────────────────────┬──────────────────┘
                     │                               │
        ┌────────────▼────────────┐     ┌────────────▼────────────┐
@@ -190,9 +195,16 @@ Directory layout:
 ```text
 <DataDir>/
 ├── craftshelf.db           # Primary SQLite (WAL) database (presets, mod metadata, accounts, settings)
-├── objects/                # SHA-256 content-addressable store for deduplicated .jar binaries
-├── icons/                  # Extracted mod icons served via modicon://
-└── avatars/                # Cached player avatars served via mcskin://
+├── db_backups/             # Verified pre-upgrade SQLite schema backups (latest 5 retained)
+├── vault/
+│   ├── blobs/              # SHA-256 content-addressable store for deduplicated .jar binaries
+│   └── icons/              # Extracted mod icons served via modicon://
+├── quarantine/             # Corrupted CAS blobs quarantined by integrity audit
+├── world_backups/          # Independent world save backup vault (default path, configurable)
+├── journals/               # Crash-recovery journals and backups for modpack upgrades
+├── avatars/                # Cached player avatars served via mcskin://
+├── downloads/              # Resume manifest (download-resume.json)
+└── tasks_state.json        # Task records for retry after restart
 ```
 
 ---
@@ -201,8 +213,10 @@ Directory layout:
 
 ```text
 CraftShelf/
-├── .github/
-│   └── workflows/windows.yml          # Windows CI checks, signing hook & automated tag release pipeline
+├── .github/workflows/
+│   ├── windows.yml                    # Windows builds, signing and releases
+│   ├── cross-platform.yml             # Linux and macOS builds and tests
+│   └── security.yml                   # Continuous security scans and dependency audits
 ├── docs/
 │   ├── code-signing-policy.md         # Build provenance, code-signing status & privacy policy
 │   ├── configuration.md               # Layered configuration, local env & CI/CD reference
@@ -234,18 +248,22 @@ CraftShelf/
 │   │   ├── onboarding/                # First-run setup wizard & interactive feature tour
 │   │   ├── settings/                  # Reusable settings form components
 │   │   ├── ui/                        # ActionMenu, ContextMenu, Tooltip primitives
+│   │   ├── TaskCenterDrawer.tsx       # Task progress, controls and per-item retry
 │   │   └── *View.tsx                  # Discover, Versions, Library, Environment & Preset views
 │   ├── config/                        # Java recommendations & onboarding definitions
 │   ├── hooks/                         # Custom React hooks
+│   ├── i18n/                          # Chinese and English translations and locale selection
 │   ├── store/                         # Zustand global store
+│   │   └── useTaskStore.ts            # Task state, logs and failed downloads
 │   ├── types/                         # Shared TypeScript interfaces
 │   └── utils/                         # Formatting & helper utilities
 └── src-tauri/                         # Tauri v2 + Rust backend
     ├── capabilities/                  # Minimal Tauri v2 capability grants
+    ├── deny.toml                      # cargo-deny policy for advisories and crate sources
     ├── icons/                         # Application icon assets
     └── src/
-        ├── commands/                  # Tauri IPC command handlers (11 domain modules)
-        ├── core/                      # Core engines (parser/sync/market/modpack/protocol/install/launch/update/crypto)
+        ├── commands/                  # Tauri IPC handlers (20 Rust files including mod.rs and 19 domain modules)
+        ├── core/                      # Download scheduling, tasks, mirror routing, installation, launch and diagnostics
         ├── db/                        # SQLite (WAL) schema & queries
         ├── error.rs                   # Unified structured error types
         ├── models.rs                  # Shared serialization models
@@ -320,18 +338,18 @@ pwsh -File scripts/bump-version.ps1 minor -Commit -Tag
 pwsh -File scripts/bump-version.ps1 minor -Push
 ```
 
-The [Windows workflow](.github/workflows/windows.yml) runs on pull requests, `v*` tag pushes, updates to `master` or `main`, and manual dispatches.
+On `master`, the Windows and cross-platform workflows check versions, audit dependencies, build the frontend and run `npm test`. Both `npm audit --omit=dev --audit-level=high` and `cargo audit` block the build on failure. Rust formatting, Clippy and tests then run in parallel with the Tauri build. Release packages use ThinLTO. Fast `--no-bundle` checks disable LTO.
 
-- **Checks** include version consistency, the frontend build, `npm test`, Rust formatting, Clippy and Rust tests. Both `npm audit --omit=dev --audit-level=high` and `cargo audit` block the build on failure.
-- **Packaging and signing** are skipped on pull requests. Release builds produce an NSIS installer. A separate job packages the portable ZIP, signs the update manifest and includes the CycloneDX 1.5 inventory (`*-sbom.cdx.json`) in `SHA256SUMS.txt` alongside the other assets.
-- **Publishing** uses tags for stable releases. Qualifying main branch pushes update the rolling `ci-latest` prerelease, uploading the installer, portable ZIP and SBOM before the signed manifest and checksums.
+- **[Windows CI and releases](.github/workflows/windows.yml)** run on PRs, pushes to `master` or `main`, `v*` tag pushes and manual dispatches. PRs skip packaging and signing. Tags publish stable releases. Qualifying branch pushes and manual runs with CI publishing enabled update `ci-latest`. Both channels publish an NSIS installer, portable ZIP, CycloneDX 1.5 SBOM, signed update manifest and `SHA256SUMS.txt`.
+- **[Cross-platform CI](.github/workflows/cross-platform.yml)** verifies Linux x64 and macOS Apple Silicon on PRs, `v*` tag pushes and manual runs. Tags and manual packaging runs upload Linux DEB and AppImage artifacts. macOS builds use `--no-bundle` while `icon.icns` is missing.
+- **[Continuous security scanning](.github/workflows/security.yml)** runs on pushes and PRs to `master` or `main`, on demand and on a schedule. Daily checks cover npm and RustSec audits, OSV-Scanner and [cargo-deny](src-tauri/deny.toml) advisory and source checks. Weekly checks run CodeQL SAST for JavaScript/TypeScript and Rust, plus zizmor for GitHub Actions. PRs also get a dependency review.
 
 ---
 
 ## Security & Privacy
 
 - **Zero Telemetry & Local-First**: CraftShelf collects no telemetry, analytics, crash reports, or usage metrics and operates no first-party backend server. All libraries, presets, and databases remain strictly on your local machine.
-- **Explicit Network Access Only**: Outbound requests are made exclusively to user-initiated or user-enabled services (Modrinth, CurseForge, Mojang/BMCLAPI, Adoptium/TUNA, your Yggdrasil provider, Authlib-Injector downloads, optional Microsoft Auth, and GitHub Releases or your chosen update mirror).
+- **Explicit Network Access Only**: Outbound requests are made exclusively to user-initiated or user-enabled services (Modrinth, CurseForge, Minecraft, Maven and Java sources and mirrors (including reachability probes), your Yggdrasil provider, Authlib-Injector downloads, optional Microsoft Auth, and GitHub Releases or your chosen update mirror).
 - **Credential storage** — Windows DPAPI, macOS Keychain or Linux Secret Service protects CurseForge API keys, Microsoft OAuth tokens and Yggdrasil tokens. CraftShelf refuses plaintext storage when the required service is unavailable.
 - **Security reports** — Follow the [security policy](SECURITY.md) to report vulnerabilities privately. See the [signing and privacy policy](docs/code-signing-policy.md) for mirror controls and update verification.
 
