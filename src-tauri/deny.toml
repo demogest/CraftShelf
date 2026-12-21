@@ -1,0 +1,26 @@
+# cargo-deny v2 policy for CraftShelf (advisories & crate sources)
+# Run with: cargo deny --manifest-path src-tauri/Cargo.toml check advisories sources
+
+[graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-apple-darwin" },
+    { triple = "x86_64-apple-darwin" },
+]
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = [
+    # Document any temporary upstream-blocked advisories with a reason:
+    # { id = "RUSTSEC-0000-0000", reason = "..." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

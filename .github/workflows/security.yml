@@ -1,0 +1,209 @@
+name: CraftShelf Security & Vulnerability Scan
+
+on:
+  push:
+    branches: ["master", "main"]
+  pull_request:
+    branches: ["master", "main"]
+  workflow_dispatch:
+  schedule:
+    # Daily dependency & OSV vulnerability audit (UTC 03:17)
+    - cron: "17 3 * * *"
+    # Weekly CodeQL SAST & GitHub Actions workflow audit (Monday UTC 04:17)
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  codeql:
+    name: CodeQL SAST (${{ matrix.language }})
+    if: github.event.schedule != '17 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: javascript-typescript
+            source-root: "."
+          - language: rust
+            source-root: "src-tauri"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux Tauri build headers for Rust analysis
+        if: matrix.language == 'rust'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+          mkdir -p dist
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          source-root: ${{ matrix.source-root }}
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  dependency-audit:
+    name: Dependency Audit (npm & RustSec)
+    if: github.event.schedule != '17 4 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Audit production npm dependencies (moderate+)
+        run: npm audit --package-lock-only --omit=dev --audit-level=moderate
+
+      - name: Audit all npm dependencies including devDependencies (high+)
+        run: npm audit --package-lock-only --audit-level=high
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Audit Rust lockfile against RustSec
+        run: cargo audit --file src-tauri/Cargo.lock
+
+      - name: Check Rust advisories and crate sources policy
+        run: cargo deny --manifest-path src-tauri/Cargo.toml check advisories sources
+
+  osv-scan:
+    name: OSV Vulnerability Scan (SARIF)
+    if: github.event.schedule != '17 4 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install osv-scanner
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: osv-scanner
+
+      - name: Scan npm and Cargo lockfiles with OSV-Scanner
+        id: osv
+        run: |
+          set +e
+          osv-scanner scan source \
+            --lockfile=package-lock.json \
+            --lockfile=src-tauri/Cargo.lock \
+            --format=sarif \
+            --output=osv-results.sarif
+          OSV_EXIT=$?
+          set -e
+          echo "osv_exit=${OSV_EXIT}" >> "${GITHUB_OUTPUT}"
+          if [ "${OSV_EXIT}" -ne 0 ] && [ "${OSV_EXIT}" -ne 1 ]; then
+            exit "${OSV_EXIT}"
+          fi
+
+      - name: Upload OSV SARIF results to GitHub Security
+        if: hashFiles('osv-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: osv-results.sarif
+          category: osv-scanner
+
+      - name: Report OSV findings and fail job
+        if: steps.osv.outputs.osv_exit == '1'
+        run: |
+          osv-scanner scan source \
+            --lockfile=package-lock.json \
+            --lockfile=src-tauri/Cargo.lock
+          exit 1
+
+  dependency-review:
+    name: PR Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Review dependency changes for known vulnerabilities
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        with:
+          fail-on-severity: high
+
+  workflow-audit:
+    name: GitHub Actions Security Audit (zizmor)
+    if: github.event.schedule != '17 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: zizmor
+
+      - name: Audit workflow files and generate SARIF
+        run: zizmor --offline --persona regular --format=sarif .github/workflows > zizmor-results.sarif
+
+      - name: Upload zizmor SARIF results to GitHub Security
+        if: hashFiles('zizmor-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: zizmor-results.sarif
+          category: zizmor
