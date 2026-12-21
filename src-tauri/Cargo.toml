@@ -23,7 +23,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 rayon = "1.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 toml = "1.2"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
