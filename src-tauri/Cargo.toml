@@ -29,7 +29,7 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 walkdir = "3"
-dirs = "6"
+dirs = "7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2", "gzip"] }
 futures-util = "0.3"
 percent-encoding = "2"
