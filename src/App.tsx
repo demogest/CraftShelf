@@ -19,6 +19,7 @@ import { AccountManagerModal } from "./components/modals/AccountManagerModal";
 import { AddFromLibraryModal } from "./components/modals/AddFromLibraryModal";
 import { AppUpdateModal } from "./components/modals/AppUpdateModal";
 import { CrashReportModal } from "./components/modals/CrashReportModal";
+import { DataDirRecoveryModal } from "./components/modals/DataDirRecoveryModal";
 import { ExportModal } from "./components/modals/ExportModal";
 import { ExternalLinkModal } from "./components/modals/ExternalLinkModal";
 import { ImportModal } from "./components/modals/ImportModal";
@@ -37,6 +38,7 @@ import { GlobalContextMenu } from "./components/ui/ContextMenu";
 import { useTranslation } from "./i18n/useTranslation";
 import { useAppStore } from "./store/useAppStore";
 import type { GameLogEvent, PresetSummary } from "./types";
+import { getErrorMessage } from "./utils/errors";
 
 export default function App() {
   const { t } = useTranslation();
@@ -134,7 +136,7 @@ export default function App() {
           setModpackFiles((queue) => [...pendingPacks, ...queue]);
         }
       } catch (e) {
-        if (!disposed) useAppStore.getState().pushToast("error", `接收启动链接或整合包失败：${String(e)}`);
+        if (!disposed) useAppStore.getState().pushToast("error", t("errors.deepLinkReceiveFailed", { error: getErrorMessage(e) }));
       } finally {
         if (!disposed) setLinksReady(true);
       }
@@ -639,6 +641,8 @@ export default function App() {
       {showCrashReportModal && crashReport && !linkDialogOpen && (
         <CrashReportModal report={crashReport} onClose={closeCrashReportModal} />
       )}
+
+      <DataDirRecoveryModal />
 
       <GlobalContextMenu
         onCreatePreset={() => setShowCreateModal(true)}

@@ -51,6 +51,24 @@ function runTriggerJson(dir, args) {
 }
 
 describe("evaluateCommitsAndFiles", () => {
+  it("recognizes the v1.0.2 combined bump only with all five version files", () => {
+    const commits = [{ subject: "fix(deps): upgrade ed25519-dalek and bump v1.0.2" }];
+    const files = [
+      "package.json", "package-lock.json", "src-tauri/Cargo.toml",
+      "src-tauri/Cargo.lock", "src-tauri/tauri.conf.json",
+    ];
+    assert.equal(evaluateCommitsAndFiles(commits, files).shouldRelease, false);
+    assert.equal(evaluateCommitsAndFiles(commits, ["src-tauri/Cargo.toml"]).shouldRelease, true);
+    assert.equal(evaluateCommitsAndFiles(commits, [...files, "src/app.ts"]).shouldRelease, true);
+  });
+
+  it("keeps runtime changes eligible even when the subject looks like a release", () => {
+    for (const subject of ["chore(release): adjust updater", "chore(release): bump version to v1.1.0"]) {
+      const result = evaluateCommitsAndFiles([{ subject }], ["package.json", "src-tauri/src/lib.rs"]);
+      assert.equal(result.shouldRelease, true, subject);
+    }
+  });
+
   it("skips when push range contains feature commits ending with a release bump commit", () => {
     const commits = [
       { fullHash: "7818988000", hash: "7818988", subject: "chore(release): bump version to v0.5.0" },
@@ -86,6 +104,75 @@ describe("evaluateCommitsAndFiles", () => {
 });
 
 describe("check-ci-release-trigger CLI git integration", () => {
+  it("recognizes a lightweight v* tag on a product commit but ignores ci-latest", () => {
+    const dir = initTempRepo();
+    try {
+      const before = writeAndCommit(dir, { "package.json": '{"version":"1.1.0"}' }, "init");
+      writeAndCommit(dir, { "src/app.ts": "change\n" }, "fix: correct updater");
+      git(dir, ["tag", "ci-latest"]);
+      assert.equal(runTriggerJson(dir, ["--before", before]).shouldRelease, true);
+
+      git(dir, ["tag", "v1.1.0"]);
+      const result = runTriggerJson(dir, ["--before", before]);
+      assert.equal(result.shouldRelease, false);
+      assert.equal(result.lastTag, "v1.1.0");
+      assert.equal(result.ciVersion, "");
+      assert.equal(result.seq, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reset the CI sequence for a bump that also changes runtime code", () => {
+    const dir = initTempRepo();
+    try {
+      const before = writeAndCommit(dir, { "package.json": '{"version":"1.0.0"}' }, "init");
+      git(dir, ["tag", "v1.0.0"]);
+      writeAndCommit(dir, { "src/app.ts": "first\n" }, "feat: add app");
+      writeAndCommit(
+        dir,
+        { "package.json": '{"version":"1.1.0"}', "src/app.ts": "second\n" },
+        "chore(release): bump version to v1.1.0",
+      );
+      const result = runTriggerJson(dir, ["--before", before]);
+      assert.equal(result.shouldRelease, true);
+      assert.equal(result.seq, 2);
+      assert.match(result.ciVersion, /^1\.1\.1-ci\.2\.g[0-9a-f]{7}$/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows --force on an ordinary docs commit following a version-only release", () => {
+    const dir = initTempRepo();
+    try {
+      const before = writeAndCommit(dir, { "package.json": '{"version":"1.0.0"}' }, "init");
+      writeAndCommit(
+        dir,
+        {
+          "package.json": '{"version":"1.1.0"}',
+          "package-lock.json": "{}",
+          "src-tauri/Cargo.toml": 'version = "1.1.0"',
+          "src-tauri/Cargo.lock": 'version = "1.1.0"',
+          "src-tauri/tauri.conf.json": '{"version":"1.1.0"}',
+        },
+        "chore(release): bump version to v1.1.0",
+      );
+      const bump = runTriggerJson(dir, ["--before", before]);
+      assert.equal(bump.shouldRelease, false);
+      assert.equal(bump.ciVersion, "");
+
+      writeAndCommit(dir, { "README.md": "notes\n" }, "docs: add release notes");
+      assert.equal(runTriggerJson(dir, ["--before", before]).shouldRelease, false);
+      const forced = runTriggerJson(dir, ["--force"]);
+      assert.equal(forced.shouldRelease, true);
+      assert.equal(forced.seq, 1);
+      assert.match(forced.ciVersion, /^1\.1\.1-ci\.1\.g[0-9a-f]{7}$/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("skips CI release and does not fall back to total commit count when HEAD is tagged v0.5.0", () => {
     const dir = initTempRepo();
     try {

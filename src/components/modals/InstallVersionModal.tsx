@@ -15,6 +15,7 @@ import { getRequiredJavaForMc, hasCompatibleJavaForMc } from "../../config/java"
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { RemoteAddonsBundle, RemoteMcVersion } from "../../types";
+import { getErrorMessage as formatAppError, isCancelledError } from "../../utils/errors";
 import { joinPath } from "../../utils/format";
 import {
   MIGRATION_LOCK_MESSAGE,
@@ -74,7 +75,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
         setSelectedMc(latestRel);
       })
       .catch((e) => {
-        if (!cancelled) pushToast("error", `拉取在线版本清单失败: ${String(e)}`);
+        if (!cancelled && !isCancelledError(e)) pushToast("error", `拉取在线版本清单失败: ${formatAppError(e)}`);
       })
       .finally(() => {
         if (!cancelled) setLoadingMc(false);
@@ -159,14 +160,13 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
       pushToast("info", MIGRATION_LOCK_MESSAGE);
       return;
     }
-    const picked = await api.pickFolder("选择游戏安装目录（.minecraft 根目录，可放 D:/E: 盘）");
-    if (picked) {
-      try {
-        await addGameRoot("", picked);
-        setTargetRoot(picked);
-      } catch (e) {
-        pushToast("error", `切换安装目录失败: ${String(e)}`);
-      }
+    try {
+      const picked = await api.pickFolder("选择游戏安装目录（.minecraft 根目录，可放 D:/E: 盘）");
+      if (!picked) return;
+      await addGameRoot("", picked);
+      setTargetRoot(picked);
+    } catch (e) {
+      if (!isCancelledError(e)) pushToast("error", `切换安装目录失败: ${formatAppError(e)}`);
     }
   };
 
@@ -181,7 +181,7 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
       await addGameRoot("当前程序目录 (.minecraft)", portableMc);
       setTargetRoot(portableMc);
     } catch (e) {
-      pushToast("error", `创建便携安装目录失败: ${String(e)}`);
+      if (!isCancelledError(e)) pushToast("error", `创建便携安装目录失败: ${formatAppError(e)}`);
     }
   };
 
@@ -220,10 +220,10 @@ export function InstallVersionModal({ rootPath, onClose }: InstallVersionModalPr
       }
       onClose();
     } catch (e) {
-      if (String(e).startsWith("已取消:")) {
+      if (isCancelledError(e)) {
         pushToast("info", "已取消安装并清理临时文件");
       } else {
-        pushToast("error", `安装失败: ${String(e)}`);
+        pushToast("error", `安装失败: ${formatAppError(e)}`);
       }
     } finally {
       setPhase(null);

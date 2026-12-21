@@ -1,7 +1,10 @@
-import { AlertCircle, CheckCircle2, Info, Loader2, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Info, ListChecks, Loader2, Pause, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore, type ToastItem } from "../store/useAppStore";
+import { useTaskStore } from "../store/useTaskStore";
 import type { ProgressEvent } from "../types";
+import { isActiveTask, TaskActionButton, useTaskErrorToast } from "./TaskCenterDrawer";
 
 /** Must match the auto-dismiss timeout in useAppStore.pushToast. */
 const TOAST_LIFETIME_MS = 4200;
@@ -11,31 +14,29 @@ type RenderedToast = ToastItem & { leaving?: boolean };
 
 const VARIANTS: Record<
   ToastItem["type"],
-  { icon: typeof Info; tile: string; bar: string; label: string }
+  { icon: typeof Info; tile: string; bar: string }
 > = {
   success: {
     icon: CheckCircle2,
     tile: "bg-emerald-500/15 text-emerald-500",
     bar: "bg-emerald-500",
-    label: "成功",
   },
   error: {
     icon: AlertCircle,
     tile: "bg-rose-500/15 text-rose-500",
     bar: "bg-rose-500",
-    label: "错误",
   },
   info: {
     icon: Info,
     tile: "bg-sky-500/15 text-sky-500",
     bar: "bg-sky-500",
-    label: "提示",
   },
 };
 
 export function CancelInstallButton({ cancel }: { cancel: () => Promise<boolean> }) {
+  const { t } = useTranslation();
   const [cancelling, setCancelling] = useState(false);
-  const pushToast = useAppStore((s) => s.pushToast);
+  const reportError = useTaskErrorToast();
 
   const requestCancel = async () => {
     if (cancelling) return;
@@ -45,7 +46,7 @@ export function CancelInstallButton({ cancel }: { cancel: () => Promise<boolean>
       if (!(await cancel())) setCancelling(false);
     } catch (error) {
       setCancelling(false);
-      pushToast("error", `请求取消安装失败: ${String(error)}`);
+      reportError(error);
     }
   };
 
@@ -57,7 +58,7 @@ export function CancelInstallButton({ cancel }: { cancel: () => Promise<boolean>
       onClick={() => void requestCancel()}
     >
       {cancelling ? <Loader2 className="animate-spin" /> : <X />}
-      {cancelling ? "正在取消..." : "取消安装"}
+      {cancelling ? t("taskCenter.cancelling") : t("taskCenter.cancel")}
     </button>
   );
 }
@@ -75,7 +76,11 @@ function useProgressEntries() {
       const key = event?.taskId;
       window.clearTimeout(timers.get(key));
       timers.delete(key);
-      if (!event || event.status === "completed") {
+      // Task snapshots own live cards. Keep short-lived legacy failure notices.
+      const tracked = key && useTaskStore.getState().tasks[key];
+      const terminalNotice = event?.status === "failed" || event?.status === "cancelled";
+      if (!event || event.status === "completed" || (tracked && !terminalNotice)) {
+        if (!active.has(key)) return;
         active.delete(key);
       } else {
         const previous = active.get(key);
@@ -86,7 +91,7 @@ function useProgressEntries() {
             : key ? Date.now() : startedAt ?? Date.now(),
         });
         const reachedTotal = key && !event.status && event.total > 0 && event.current >= event.total;
-        if (reachedTotal || event.status === "failed" || event.status === "cancelled") {
+        if (reachedTotal || terminalNotice) {
           timers.set(key, window.setTimeout(() => {
             active.delete(key);
             timers.delete(key);
@@ -110,7 +115,11 @@ function useProgressEntries() {
 }
 
 export function ProgressToast() {
-  const entries = useProgressEntries();
+  const { t } = useTranslation();
+  const legacyEntries = useProgressEntries();
+  const tasks = useTaskStore((s) => s.tasks);
+  const taskOrder = useTaskStore((s) => s.taskOrder);
+  const showTaskCenter = useTaskStore((s) => s.showTaskCenter);
   const pendingModpackPreview = useAppStore((s) => s.pendingModpackPreview);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
@@ -122,21 +131,43 @@ export function ProgressToast() {
   const [rendered, setRendered] = useState<RenderedToast[]>(toasts);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
-  const visibleEntries = entries.filter(({ event }) => {
+  const active = taskOrder.map((id) => tasks[id]).filter(isActiveTask);
+  const visibleEntries: ProgressEntry[] = legacyEntries.filter(({ event }) => {
     if (event.task === "install-modpack" && pendingModpackPreview !== null) return false;
+    const snapshot = event.taskId ? tasks[event.taskId] : undefined;
+    if (snapshot && isActiveTask(snapshot)) return false;
     // The modal may already be showing the same cancellation or error.
     if (event.status === "cancelled" || event.status === "failed") {
       return !rendered.some((toast) => event.label && toast.message.endsWith(event.label));
     }
-    return true;
+    if (showTaskCenter || snapshot) return false;
+    return Boolean(event.taskId) || !active.some((task) => task.kind === event.task);
   });
+  if (!showTaskCenter) {
+    for (const task of active) {
+      if (task.kind === "install-modpack" && pendingModpackPreview !== null) continue;
+      visibleEntries.push({
+        startedAt: Date.parse(task.createdAt),
+        event: {
+          task: task.kind,
+          taskId: task.taskId,
+          status: task.status,
+          cancellable: task.cancellable,
+          current: task.current,
+          total: task.total,
+          label: task.title || task.label,
+          detail: task.label && task.label !== task.title ? task.label : task.detail ?? task.stage ?? undefined,
+        },
+      });
+    }
+  }
 
   useEffect(() => {
-    if (!entries.length) return;
+    if (!visibleEntries.length) return;
     setNowTick(Date.now());
     const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [entries.length]);
+  }, [visibleEntries.length]);
 
   useEffect(() => {
     setRendered((prev) => {
@@ -177,16 +208,16 @@ export function ProgressToast() {
         <ProgressCard key={entry.event.taskId ? `task-${entry.event.taskId}` : "legacy"} {...entry} nowTick={nowTick} />
       ))}
 
-      {rendered.map((t) => {
-        const v = VARIANTS[t.type] ?? VARIANTS.info;
+      {rendered.map((toast) => {
+        const v = VARIANTS[toast.type] ?? VARIANTS.info;
         const Icon = v.icon;
         return (
           <div
-            key={t.id}
-            role={t.type === "error" ? "alert" : "status"}
-            aria-live={t.type === "error" ? "assertive" : "polite"}
+            key={toast.id}
+            role={toast.type === "error" ? "alert" : "status"}
+            aria-live={toast.type === "error" ? "assertive" : "polite"}
             className={`pointer-events-auto relative w-full flex items-start gap-2.5 pl-3 pr-2 py-2.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-lg)] text-xs overflow-hidden ${
-              t.leaving ? "animate-toast-out" : "animate-toast-in"
+              toast.leaving ? "animate-toast-out" : "animate-toast-in"
             }`}
           >
             <span
@@ -195,38 +226,38 @@ export function ProgressToast() {
             >
               <Icon className="w-3.5 h-3.5" />
             </span>
-            <span className="sr-only">{v.label}：</span>
+            <span className="sr-only">{t(`common.toast.${toast.type}`)} </span>
             <div className="flex-1 min-w-0 py-0.5 space-y-1.5">
-              <div className="leading-5 text-[var(--text-primary)] break-words">{t.message}</div>
-              {t.action && (
+              <div className="leading-5 text-[var(--text-primary)] break-words">{toast.message}</div>
+              {toast.action && (
                 <div>
                   <button
                     type="button"
                     onClick={() => {
-                      t.action?.onClick();
-                      dismissToast(t.id);
+                      toast.action?.onClick();
+                      dismissToast(toast.id);
                     }}
                     className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer"
                   >
-                    {t.action.label} →
+                    {toast.action.label} →
                   </button>
                 </div>
               )}
             </div>
             <button
               type="button"
-              aria-label="关闭通知"
-              onClick={() => dismissToast(t.id)}
+              aria-label={t("common.toast.dismiss")}
+              onClick={() => dismissToast(toast.id)}
               className="btn-icon btn-icon-sm -my-0.5"
             >
               <X />
             </button>
-            {!t.leaving && (
+            {!toast.leaving && (
               <span
                 aria-hidden="true"
                 className={`absolute left-0 bottom-0 h-0.5 w-full origin-left opacity-60 ${v.bar}`}
                 style={{
-                  animation: `toastCountdown ${t.durationMs ?? TOAST_LIFETIME_MS}ms linear both`,
+                  animation: `toastCountdown ${toast.durationMs ?? TOAST_LIFETIME_MS}ms linear both`,
                 }}
               />
             )}
@@ -238,6 +269,11 @@ export function ProgressToast() {
 }
 
 function ProgressCard({ event: visibleProgress, startedAt, nowTick }: ProgressEntry & { nowTick: number }) {
+  const { t } = useTranslation();
+  const openTaskCenter = useTaskStore((s) => s.openTaskCenter);
+  const cancelTask = useTaskStore((s) => s.cancelTask);
+  const { status, taskId } = visibleProgress;
+  const paused = status === "paused";
   if (visibleProgress.status === "cancelled" || visibleProgress.status === "failed") {
     const failed = visibleProgress.status === "failed";
     const variant = failed ? VARIANTS.error : VARIANTS.info;
@@ -249,7 +285,7 @@ function ProgressCard({ event: visibleProgress, startedAt, nowTick }: ProgressEn
       >
         <Icon className={`w-4 h-4 shrink-0 rounded ${variant.tile}`} />
         <span className="break-words min-w-0">
-          {failed ? "任务失败" : "已取消"} · {visibleProgress.label}
+          {t(`taskCenter.statuses.${visibleProgress.status}`)} · {visibleProgress.label}
         </span>
       </div>
     );
@@ -275,18 +311,18 @@ function ProgressCard({ event: visibleProgress, startedAt, nowTick }: ProgressEn
 
   return (
     <div
-      className="pointer-events-auto w-full rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] px-3.5 py-3 space-y-2 animate-toast-in"
+      className="pointer-events-auto relative w-full rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] px-3.5 py-3 space-y-2 animate-toast-in"
     >
       <div className="flex items-center gap-2.5 text-xs">
-        <span className="w-7 h-7 rounded-lg bg-emerald-500/15 text-emerald-500 grid place-items-center shrink-0">
-          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        <span className="w-7 h-7 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] grid place-items-center shrink-0">
+          {paused ? <Pause className="size-3.5" /> : <Loader2 className="size-3.5 motion-safe:animate-spin" />}
         </span>
         <div className="flex-1 min-w-0">
           <div className="font-medium text-[var(--text-primary)] truncate">
-            {visibleProgress.label || "正在处理..."}
+            {visibleProgress.label || t("common.processing")}
           </div>
           {visibleProgress.detail && visibleProgress.detail !== visibleProgress.label && (
-            <div className="text-[10px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+            <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate mt-0.5">
               {visibleProgress.detail}
             </div>
           )}
@@ -301,7 +337,7 @@ function ProgressCard({ event: visibleProgress, startedAt, nowTick }: ProgressEn
               </>
             )}
             {elapsedSecs >= 3 && (
-              <div className="text-[10px] text-[var(--text-muted)] opacity-80">
+              <div className="text-[10px] text-[var(--text-muted)]">
                 {elapsedText}
               </div>
             )}
@@ -311,22 +347,35 @@ function ProgressCard({ event: visibleProgress, startedAt, nowTick }: ProgressEn
       <div
         className="h-1.5 rounded-full bg-[var(--bg-elevated)] overflow-hidden"
         role="progressbar"
-        aria-label={visibleProgress.label || "正在处理"}
+        aria-label={visibleProgress.label || t("common.processing")}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={hasTotal ? pct : undefined}
       >
         {hasTotal ? (
           <div
-            className="relative h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-[width] duration-200 ease-out overflow-hidden"
+            className="relative h-full rounded-full bg-[var(--accent-text)] motion-safe:transition-[width] duration-200 ease-out overflow-hidden"
             style={{ width: `${pct}%` }}
           >
-            {pct > 0 && pct < 100 && (
+            {!paused && pct > 0 && pct < 100 && (
               <div className="absolute inset-0 w-1/2 bg-gradient-to-r from-transparent via-white/30 to-transparent motion-safe:animate-[progressShimmer_1.6s_ease-in-out_infinite]" />
             )}
           </div>
-        ) : (
-          <div className="h-full w-2/5 rounded-full bg-gradient-to-r from-emerald-500/0 via-emerald-500 to-emerald-500/0 motion-safe:animate-[progressIndeterminate_1.2s_ease-in-out_infinite]" />
+        ) : !paused && (
+          <div className="h-full w-2/5 rounded-full bg-[var(--accent-text)] motion-safe:animate-[progressIndeterminate_1.2s_ease-in-out_infinite]" />
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <button type="button" onClick={openTaskCenter}
+          className="flex h-7 items-center gap-1 font-medium text-[var(--accent-text)] hover:underline after:absolute after:inset-0 after:rounded-2xl">
+          <ListChecks className="size-3.5" />
+          {t("taskCenter.openCenter")}
+        </button>
+        {status && <span className="text-[var(--text-secondary)]">{t(`taskCenter.statuses.${status}`)}</span>}
+        {taskId && visibleProgress.cancellable && status !== "committing" && (
+          <TaskActionButton icon={X} className="relative ml-auto btn-danger-soft"
+            label={t("taskCenter.cancel")} busyLabel={t("taskCenter.cancelling")}
+            action={() => cancelTask(taskId)} />
         )}
       </div>
     </div>

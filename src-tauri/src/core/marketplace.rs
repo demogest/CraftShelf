@@ -9,11 +9,13 @@ use crate::core::{
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ApplyUpdateItem, ApplyUpdatesResult, DownloadMarketModpackRequest, InstallMarketItemRequest,
-    InstallMarketItemResult, MarketDependency, MarketProject, MarketSearchRequest,
-    MarketSearchResult, MarketVersionFile, ModInfo, ModLoader, ModUpdateItem, ModpackPreview,
-    PresetModItem, PresetSummary, WorldSaveInfo,
+    DownloadMarketModpackRequest, InstallMarketItemRequest, InstallMarketItemResult,
+    MarketDependency, MarketProject, MarketSearchRequest, MarketSearchResult, MarketVersionFile,
+    ModInfo, ModLoader, ModpackPreview, WorldSaveInfo,
 };
+#[cfg(test)]
+use crate::models::{PresetModItem, PresetSummary};
+#[cfg(test)]
 use rayon::prelude::*;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
@@ -2431,6 +2433,7 @@ pub(crate) async fn install_market_item(
     })
 }
 
+#[cfg(test)]
 fn hash_updates<'a>(
     storage: &CasStorage,
     summary: &'a PresetSummary,
@@ -2468,157 +2471,7 @@ fn hash_updates<'a>(
         .collect()
 }
 
-async fn lookup_updates<'a>(
-    storage: &CasStorage,
-    summary: &'a PresetSummary,
-    mods: &'a [PresetModItem],
-) -> AppResult<Vec<(&'a PresetModItem, String, Value)>> {
-    let hashed = {
-        let _guard = storage.begin_write()?;
-        hash_updates(storage, summary, mods)
-    };
-    if hashed.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut groups = HashMap::new();
-    for (loader, sha, item) in hashed {
-        groups
-            .entry(loader)
-            .or_insert_with(Vec::new)
-            .push((sha, item));
-    }
-    let client = build_client()?;
-    let versions: Vec<_> = Some(summary.mc_version.trim())
-        .filter(|s| !s.is_empty())
-        .into_iter()
-        .collect();
-    let mut out = Vec::new();
-    for (loader, group) in groups {
-        for batch in group.chunks(100) {
-            let hashes: Vec<_> = batch.iter().map(|(sha, _)| sha).collect();
-            let request = json!({
-                "hashes":hashes, "algorithm":"sha512",
-                "loaders":[loader], "game_versions":versions
-            });
-            let resp = client
-                .post(format!("{MODRINTH_API}/version_files/update"))
-                .json(&request)
-                .send()
-                .await
-                .map_err(network_error)?;
-            let mut results = checked_response(resp, "Modrinth")
-                .await?
-                .json::<HashMap<String, Value>>()
-                .await
-                .map_err(network_error)?;
-            for (sha, item) in batch {
-                // Unknown hashes (e.g. CurseForge-only mods) have no Modrinth release.
-                if let Some(doc) = results.remove(sha) {
-                    out.push((*item, sha.clone(), doc));
-                } else {
-                    eprintln!("{} 未检查：Modrinth 未返回匹配文件", item.file_name);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub async fn check_preset_updates(
-    db: &Database,
-    storage: &CasStorage,
-    preset_id: &str,
-) -> AppResult<Vec<ModUpdateItem>> {
-    let summary = db.get_preset_summary(preset_id)?;
-    let mods = db.get_preset_mods(preset_id)?;
-    if mods.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let checked = lookup_updates(storage, &summary, &mods).await?;
-    let mut updates = Vec::new();
-    for (item, old_sha512, ver_doc) in checked {
-        let parsed = (|| -> AppResult<Option<ModUpdateItem>> {
-            let old_sha256 = &item.mod_hash;
-            let mod_name = &item.mod_info.name;
-            let current_version = &item.mod_info.version;
-            let primary = ver_doc
-                .get("files")
-                .and_then(|f| f.as_array())
-                .and_then(|list| {
-                    list.iter()
-                        .find(|x| x.get("primary").and_then(|p| p.as_bool()) == Some(true))
-                        .or_else(|| list.first())
-                });
-            let file_obj = primary
-                .ok_or_else(|| AppError::Other(format!("{mod_name} 更新未检查：文件列表为空")))?;
-            Expected::modrinth(file_obj)?;
-            let new_sha512 = file_obj
-                .get("hashes")
-                .and_then(|h| h.get("sha512"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            if new_sha512.eq_ignore_ascii_case(&old_sha512) {
-                return Ok(None);
-            }
-            let download_url = file_obj["url"]
-                .as_str()
-                .ok_or_else(|| AppError::Other(format!("{mod_name} 更新缺少下载链接")))?;
-            validate_url(download_url)?;
-            let latest_file_name = file_obj
-                .get("filename")
-                .and_then(|f| f.as_str())
-                .ok_or_else(|| AppError::Other(format!("{mod_name} 更新缺少文件名")))?
-                .to_string();
-            validate_filename(&latest_file_name)?;
-            let file_size = file_obj.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-            let latest_version = ver_doc
-                .get("version_number")
-                .and_then(|v| v.as_str())
-                .unwrap_or("new")
-                .to_string();
-            let latest_version_id = ver_doc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let project_id = ver_doc
-                .get("project_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let changelog = ver_doc
-                .get("changelog")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(180)
-                .collect::<String>();
-
-            Ok(Some(ModUpdateItem {
-                mod_hash: old_sha256.clone(),
-                mod_name: mod_name.clone(),
-                current_version: current_version.clone(),
-                latest_version,
-                latest_version_id,
-                latest_file_name,
-                download_url: download_url.to_string(),
-                file_size,
-                project_id,
-                changelog_preview: changelog,
-            }))
-        })();
-        match parsed {
-            Ok(Some(update)) => updates.push(update),
-            Ok(None) => {}
-            Err(e) => eprintln!("{} 未检查：{e}", item.file_name),
-        }
-    }
-
-    updates.sort_by_key(|item| item.mod_name.to_lowercase());
-    Ok(updates)
-}
-
+#[cfg(test)]
 fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult<()> {
     let authors_json = serde_json::to_string(&info.authors)?;
     let deps_json = serde_json::to_string(&info.dependencies)?;
@@ -2686,114 +2539,6 @@ fn swap_update(db: &Database, pid: &str, old: &str, info: &ModInfo) -> AppResult
         )?;
         tx.commit()?;
         Ok(())
-    })
-}
-
-pub(crate) async fn apply_preset_updates(
-    job: &DownloadJob,
-    db: &Database,
-    storage: &CasStorage,
-    preset_id: &str,
-    items: &[ApplyUpdateItem],
-) -> AppResult<ApplyUpdatesResult> {
-    let start = Instant::now();
-    let selected: HashSet<_> = items
-        .iter()
-        .filter(|i| {
-            validate_url(&i.download_url).is_ok() && validate_filename(&i.file_name).is_ok()
-        })
-        .map(|i| i.old_mod_hash.as_str())
-        .collect();
-    let mods: Vec<_> = db
-        .get_preset_mods(preset_id)?
-        .into_iter()
-        .filter(|m| selected.contains(m.mod_hash.as_str()))
-        .collect();
-    let summary = db.get_preset_summary(preset_id)?;
-    let mut verified = HashMap::new();
-    for (item, old_sha, doc) in lookup_updates(storage, &summary, &mods).await? {
-        verified.insert(item.mod_hash.as_str(), (old_sha, doc));
-    }
-    let mut updated_count = 0;
-    let mut staged = Vec::new();
-    let mut failed_items = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        job.task.wait_if_paused().await?;
-        let result: AppResult<()> = async {
-            validate_filename(&item.file_name)?;
-            validate_url(&item.download_url)?;
-            let (old_sha, doc) = verified
-                .get(item.old_mod_hash.as_str())
-                .ok_or_else(|| AppError::NotFound("找不到原模组或兼容更新".into()))?;
-            let file = doc["files"]
-                .as_array()
-                .and_then(|files| {
-                    files
-                        .iter()
-                        .find(|f| f["primary"] == true)
-                        .or_else(|| files.first())
-                })
-                .filter(|f| f["filename"] == item.file_name && f["url"] == item.download_url)
-                .ok_or_else(|| AppError::InvalidInput("更新已变化，请重新检查".into()))?;
-            let expected = Expected::modrinth(file)?;
-            if expected
-                .sha512
-                .as_ref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(old_sha))
-            {
-                return Err(AppError::InvalidInput("已经是当前版本".into()));
-            }
-            let temp = TaskDir::create(std::env::temp_dir().join("craftshelf-updates"))?;
-            let path = temp.path.join(&item.file_name);
-            let sha256 = download_to_temp_file(
-                job,
-                &item.download_url,
-                &path,
-                expected,
-                (idx + 1, items.len()),
-            )
-            .await?;
-            staged.push((item, temp, sha256));
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
-            failed_items.push(format!("{}: {e}", item.file_name));
-        }
-    }
-    job.commit().await?;
-    for (item, temp, sha256) in staged {
-        let result = (|| -> AppResult<()> {
-            let _guard = storage.begin_write()?;
-            let path = temp.path.join(&item.file_name);
-            let (mut info, icon) = parse_download(&path, None, None)?;
-            info.hash = storage
-                .store_blob_from_reader(&mut File::open(path)?, MAX_DOWNLOAD, Some(&sha256))?
-                .0;
-            if let Some(icon) = icon {
-                storage.store_icon(&info.hash, &icon)?;
-            }
-            db.upsert_mod(&info)?;
-            swap_update(db, preset_id, &item.old_mod_hash, &info)
-        })();
-        match result {
-            Ok(()) => updated_count += 1,
-            Err(e) => failed_items.push(format!("{}: {e}", item.file_name)),
-        }
-    }
-    if updated_count > 0 {
-        if let Err(e) = sync_active(db, storage, preset_id) {
-            failed_items.push(format!("更新已提交，游戏目录同步失败：{e}"));
-        }
-    }
-
-    for msg in &failed_items {
-        job.failure(msg);
-    }
-    Ok(ApplyUpdatesResult {
-        updated_count,
-        failed_items,
-        elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }
 

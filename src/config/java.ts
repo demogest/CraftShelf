@@ -1,4 +1,5 @@
 import type { AppConfig, JavaRuntime } from "../types";
+import { getErrorMessage, isCancelledError } from "../utils/errors";
 import { joinPath } from "../utils/format";
 
 export type JavaImageType = "jre" | "jdk";
@@ -190,12 +191,11 @@ export function formatManagedJavaSubdir(
 }
 
 export function isJavaInstallCancelledError(err: unknown): boolean {
-  const msg = String(err ?? "");
-  return msg.includes(JAVA_STORAGE_CONFIG.cancelledErrorPrefix) || msg.includes("用户已取消");
+  return isCancelledError(err);
 }
 
 export function extractMissingJavaMajorFromError(err: unknown): number | null {
-  const msg = String(err ?? "");
+  const msg = getErrorMessage(err, "");
   if (!msg.includes("缺少兼容环境") && !msg.includes("建议使用 Java")) {
     return null;
   }

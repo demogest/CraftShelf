@@ -1,3 +1,4 @@
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
   Check,
@@ -12,7 +13,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api } from "../../api/tauri";
 import {
   formatManagedJavaSubdir,
@@ -27,8 +28,11 @@ import {
   resolveInstallableJavaMajor,
 } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
-import type { InstallJavaResult, RemoteJavaRelease } from "../../types";
+import { useTaskStore } from "../../store/useTaskStore";
+import type { InstallJavaResult, PlatformCapabilities, RemoteJavaRelease } from "../../types";
+import { getErrorMessage as formatAppError } from "../../utils/errors";
 import { formatBytes, joinPath, normalizePathForCompare } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
 
@@ -40,7 +44,91 @@ interface InstallJavaModalProps {
 
 const releaseCache = new Map<string, RemoteJavaRelease[]>();
 
-export function InstallJavaModal({ initialMajor, onClose, onInstalled }: InstallJavaModalProps) {
+export function ManualJavaButton({ onAdded }: { onAdded?: () => void }) {
+  const { t } = useTranslation();
+  const addCustomJava = useAppStore((s) => s.addCustomJava);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const [busy, setBusy] = useState(false);
+  const label = t("platformGuards.manualAddJavaBtn");
+
+  const pickJava = async () => {
+    setBusy(true);
+    try {
+      // Unix Java executables have no .exe extension.
+      const path = await open({ title: label, directory: false, multiple: false });
+      if (typeof path === "string" && await addCustomJava(path)) onAdded?.();
+    } catch (error) {
+      pushToast("error", formatAppError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <button type="button" disabled={busy} onClick={() => void pickJava()} className="btn btn-primary">
+      {busy ? <Loader2 className="animate-spin" /> : <FolderOpen />}
+      {label}
+    </button>
+  );
+}
+
+export function JavaAutoInstallNotice({ capabilities }: { capabilities: PlatformCapabilities }) {
+  const { t } = useTranslation();
+  const { os, arch } = capabilities;
+  return (
+    <div role="status" className="callout callout-warning">
+      <AlertCircle />
+      <div className="min-w-0 space-y-1 text-xs leading-relaxed">
+        <h3 className="font-semibold">{t("platformGuards.javaAutoInstallUnsupportedTitle")}</h3>
+        <p>{t("platformGuards.javaAutoInstallUnsupportedDesc", { os, arch })}</p>
+      </div>
+    </div>
+  );
+}
+
+export function ManualJavaModal({ capabilities, onClose, children }: {
+  capabilities: PlatformCapabilities | null;
+  onClose: () => void;
+  children?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  useEscapeKey(onClose);
+
+  return (
+    <div role="dialog" aria-modal="true" aria-labelledby="manual-java-title" className="modal-backdrop"
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <div className="modal-panel max-w-lg">
+        <div className="modal-header">
+          <h2 id="manual-java-title" className="modal-title">{t("environment.javaSection.title")}</h2>
+          <button type="button" aria-label={t("common.close")} onClick={onClose} className="modal-close">
+            <X />
+          </button>
+        </div>
+        <div className="modal-body space-y-3">
+          {capabilities ? <JavaAutoInstallNotice capabilities={capabilities} /> : (
+            <p role="status" className="field-hint">{t("common.loading")}</p>
+          )}
+          {children}
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>{t("common.cancel")}</button>
+          <ManualJavaButton onAdded={onClose} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function InstallJavaModal(props: InstallJavaModalProps) {
+  const platformCapabilities = useTaskStore((s) => s.platformCapabilities);
+  if (!platformCapabilities?.javaAutoInstallSupported) {
+    return <ManualJavaModal capabilities={platformCapabilities} onClose={props.onClose} />;
+  }
+  return <OnlineJavaModal {...props} />;
+}
+
+function OnlineJavaModal({ initialMajor, onClose, onInstalled }: InstallJavaModalProps) {
   const config = useAppStore((s) => s.config);
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
   const systemEnv = useAppStore((s) => s.systemEnv);
@@ -101,7 +189,7 @@ export function InstallJavaModal({ initialMajor, onClose, onInstalled }: Install
       })
       .catch((e) => {
         if (!cancelled) {
-          setFetchError(String(e));
+          setFetchError(formatAppError(e));
         }
       })
       .finally(() => {
@@ -183,7 +271,7 @@ export function InstallJavaModal({ initialMajor, onClose, onInstalled }: Install
       onInstalled?.(outcome.result);
       onClose();
     } else if (!outcome.cancelled && outcome.error) {
-      setInstallError(outcome.error);
+      setInstallError(formatAppError(outcome.error));
     }
   };
 

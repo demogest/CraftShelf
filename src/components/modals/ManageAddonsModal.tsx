@@ -4,6 +4,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { InstalledVersion, RemoteAddonsBundle } from "../../types";
+import { getErrorMessage as formatAppError, isCancelledError } from "../../utils/errors";
 import { CancelInstallButton } from "../ProgressToast";
 import { Tooltip } from "../ui/Tooltip";
 
@@ -41,7 +42,7 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
         setSelectedVer(first);
       })
       .catch((e) => {
-        if (!cancelled) pushToast("error", `拉取组件列表失败: ${String(e)}`);
+        if (!cancelled && !isCancelledError(e)) pushToast("error", `拉取组件列表失败: ${formatAppError(e)}`);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -72,10 +73,10 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
       await refreshInstalledVersions(version.rootPath);
       pushToast("success", res.message);
     } catch (e) {
-      if (String(e).startsWith("已取消:")) {
+      if (isCancelledError(e)) {
         pushToast("info", "已取消安装并清理临时文件");
       } else {
-        pushToast("error", `安装组件失败: ${String(e)}`);
+        pushToast("error", `安装组件失败: ${formatAppError(e)}`);
       }
     } finally {
       setPhase(null);
@@ -83,8 +84,12 @@ export function ManageAddonsModal({ version, onClose }: ManageAddonsModalProps) 
   };
 
   const handleInstallLocalJar = async () => {
-    const jarPath = await api.pickLocalAddonJar();
-    if (jarPath) await handleInstall(jarPath);
+    try {
+      const jarPath = await api.pickLocalAddonJar();
+      if (jarPath) await handleInstall(jarPath);
+    } catch (e) {
+      if (!isCancelledError(e)) pushToast("error", formatAppError(e));
+    }
   };
 
   const handleRemoveAddon = async (addonKind: string) => {

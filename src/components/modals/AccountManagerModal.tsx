@@ -22,6 +22,7 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { AccountSummary, AccountTab, DeviceCodeStartInfo, YggdrasilProfile, YggdrasilServer } from "../../types";
+import { getErrorMessage as formatAppError, isCancelledError } from "../../utils/errors";
 import {
   isMigrationLocked,
   MIGRATION_LOCK_MESSAGE,
@@ -107,7 +108,7 @@ function ExternalLoginForm({ busy, setBusy }: { busy: boolean; setBusy: (busy: b
     } catch (err) {
       setPassword("");
       setProfiles([]);
-      setError(String(err));
+      if (!isCancelledError(err)) setError(formatAppError(err));
     } finally {
       setBusy(false);
     }
@@ -395,33 +396,27 @@ export function AccountManagerModal({
       }
 
       pollingRef.current = true;
-      try {
-        const account = await api.pollMicrosoftLogin(
-          info.deviceCode,
-          info.interval,
-          info.expiresIn,
-        );
-        pollingRef.current = false;
-        setDeviceInfo(null);
-        setStageLabel("");
-        await loadAccounts();
-        bumpAvatarVersion();
-        pushToast("success", `微软正版账号「${account.username}」登录成功！`);
-      } catch (pollErr) {
-        pollingRef.current = false;
-        setDeviceInfo(null);
-        setStageLabel("");
-        const msg = String(pollErr);
-        if (msg.includes("已取消")) {
-          pushToast("info", "已取消微软正版登录");
-        } else {
-          setLoginError(msg);
-        }
-      }
-    } catch (startErr) {
+      const account = await api.pollMicrosoftLogin(
+        info.deviceCode,
+        info.interval,
+        info.expiresIn,
+      );
+      pollingRef.current = false;
+      setDeviceInfo(null);
+      setStageLabel("");
+      await loadAccounts();
+      bumpAvatarVersion();
+      pushToast("success", `微软正版账号「${account.username}」登录成功！`);
+    } catch (e) {
+      pollingRef.current = false;
+      setDeviceInfo(null);
       setStartingLogin(false);
       setStageLabel("");
-      setLoginError(String(startErr));
+      if (isCancelledError(e)) {
+        pushToast("info", "已取消微软正版登录");
+      } else {
+        setLoginError(formatAppError(e));
+      }
     }
   };
 
@@ -455,7 +450,7 @@ export function AccountManagerModal({
         await api.openExternalUrl(deviceInfo.verificationUri);
         pushToast("info", "已复制设备码并在浏览器中打开微软登录页，粘贴代码即可授权");
       } catch (e) {
-        pushToast("error", `打开浏览器失败: ${String(e)}`);
+        if (!isCancelledError(e)) pushToast("error", `打开浏览器失败: ${formatAppError(e)}`);
       }
     }
   };
@@ -483,7 +478,7 @@ export function AccountManagerModal({
         await refreshMicrosoftAccount(acc.id);
       }
     } catch (err) {
-      pushToast("error", String(err));
+      if (!isCancelledError(err)) pushToast("error", formatAppError(err));
     } finally {
       setRefreshingId(null);
     }

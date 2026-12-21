@@ -25,9 +25,13 @@ import {
   resolveDefaultJavaInstallRoot,
   resolveEffectiveJavaInstallRoot,
 } from "../config/java";
+import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
+import { useTaskStore } from "../store/useTaskStore";
+import { getErrorMessage as formatAppError } from "../utils/errors";
 import { normalizePathForCompare } from "../utils/format";
 import { PageHeader } from "./layout/PageHeader";
+import { JavaAutoInstallNotice, ManualJavaButton } from "./modals/InstallJavaModal";
 import { ActionMenu } from "./ui/ActionMenu";
 import { Tooltip } from "./ui/Tooltip";
 
@@ -41,6 +45,9 @@ const LAUNCHER_BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 export function EnvironmentView() {
+  const { t } = useTranslation();
+  const platformCapabilities = useTaskStore((s) => s.platformCapabilities);
+  const canInstallJava = platformCapabilities?.javaAutoInstallSupported === true;
   const config = useAppStore((s) => s.config);
   const systemEnv = useAppStore((s) => s.systemEnv);
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
@@ -64,9 +71,11 @@ export function EnvironmentView() {
   const [busyUninstallPath, setBusyUninstallPath] = useState<string | null>(null);
 
   const handleAddJava = async () => {
-    const picked = await api.pickJavaExe();
-    if (picked) {
-      await addCustomJava(picked);
+    try {
+      const picked = await api.pickJavaExe();
+      if (picked) await addCustomJava(picked);
+    } catch (error) {
+      pushToast("error", formatAppError(error));
     }
   };
 
@@ -83,7 +92,7 @@ export function EnvironmentView() {
       try {
         await addGameRoot("", picked);
       } catch (e) {
-        pushToast("error", String(e));
+        pushToast("error", formatAppError(e));
       }
     }
   };
@@ -123,39 +132,46 @@ export function EnvironmentView() {
               <RefreshCw className={envLoading ? "animate-spin" : ""} />
               {envLoading ? "检测中..." : "重新检测"}
             </button>
-            <ActionMenu
-              trigger={
-                <>
-                  <Plus />
-                  <span>添加 Java</span>
-                  <ChevronDown className="w-3.5 h-3.5 opacity-80" />
-                </>
-              }
-              triggerLabel="添加 Java"
-              triggerClassName="btn btn-primary"
-              align="right"
-              widthClass="w-52"
-              items={[
-                {
-                  id: "install-online",
-                  label: "在线安装 Java (Temurin)",
-                  icon: <Download />,
-                  onSelect: () => openInstallJavaModal(null),
-                },
-                {
-                  id: "add-manual",
-                  label: "手动添加 java.exe",
-                  icon: <FolderOpen />,
-                  onSelect: () => void handleAddJava(),
-                },
-              ]}
-            />
+            {canInstallJava ? (
+              <ActionMenu
+                trigger={
+                  <>
+                    <Plus />
+                    <span>{t("environment.addJava")}</span>
+                    <ChevronDown className="w-3.5 h-3.5 opacity-80" />
+                  </>
+                }
+                triggerLabel={t("environment.addJava")}
+                triggerClassName="btn btn-primary"
+                align="right"
+                widthClass="w-52"
+                items={[
+                  {
+                    id: "install-online",
+                    label: t("environment.installJavaOnline"),
+                    icon: <Download />,
+                    onSelect: () => openInstallJavaModal(null),
+                  },
+                  {
+                    id: "add-manual",
+                    label: t("environment.addJavaManual"),
+                    icon: <FolderOpen />,
+                    onSelect: () => void handleAddJava(),
+                  },
+                ]}
+              />
+            ) : (
+              <ManualJavaButton />
+            )}
           </>
         }
       />
 
       {/* Single-column stacked workspace */}
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4" aria-busy={envLoading}>
+        {platformCapabilities && !canInstallJava && (
+          <JavaAutoInstallNotice capabilities={platformCapabilities} />
+        )}
         {/* Section 1: Java Runtimes (top, immediately visible) */}
         <section className="card overflow-hidden">
           <div className="h-11 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
@@ -196,24 +212,28 @@ export function EnvironmentView() {
                 <div className="empty-state-icon">
                   <Cpu />
                 </div>
-                <p className="empty-state-title">未检测到本机 Java 环境</p>
-                <p className="max-w-md">
-                  可在线安装 Eclipse Temurin 绿色版 Java 21 / 17 / 8，或手动指定已有 java.exe 路径。
-                </p>
-                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openInstallJavaModal(JAVA_STORAGE_CONFIG.defaultRecommendedMajor)}
-                    className="btn btn-soft"
-                  >
-                    <Download />
-                    在线安装 Java
-                  </button>
-                  <button type="button" onClick={() => void handleAddJava()} className="btn btn-secondary">
-                    <FolderOpen />
-                    手动添加 Java
-                  </button>
-                </div>
+                <p className="empty-state-title">{t("environment.javaSection.emptyTitle")}</p>
+                {canInstallJava ? (
+                  <>
+                    <p className="max-w-md">{t("environment.javaSection.emptyDesc")}</p>
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openInstallJavaModal(JAVA_STORAGE_CONFIG.defaultRecommendedMajor)}
+                        className="btn btn-soft"
+                      >
+                        <Download />
+                        {t("environment.installJavaOnline")}
+                      </button>
+                      <button type="button" onClick={() => void handleAddJava()} className="btn btn-secondary">
+                        <FolderOpen />
+                        {t("platformGuards.manualAddJavaBtn")}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <ManualJavaButton />
+                )}
               </div>
             )
           ) : (
@@ -290,7 +310,7 @@ export function EnvironmentView() {
                           onClick={() =>
                             void api
                               .openFolderInExplorer(openTargetDir)
-                              .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
+                              .catch((e) => pushToast("error", `打开目录失败: ${formatAppError(e)}`))
                           }
                           className="btn-icon"
                         >
@@ -432,7 +452,7 @@ export function EnvironmentView() {
                           onClick={() =>
                             void api
                               .openFolderInExplorer(root.path)
-                              .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
+                              .catch((e) => pushToast("error", `打开目录失败: ${formatAppError(e)}`))
                           }
                           className="btn-icon"
                         >
@@ -529,7 +549,7 @@ export function EnvironmentView() {
           </details>
 
           {/* Collapsible: Managed Java Install Directory */}
-          {effectiveJavaRoot && (
+          {canInstallJava && effectiveJavaRoot && (
             <details className="card group overflow-hidden">
               <summary className="px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer list-none [&::-webkit-details-marker]:hidden select-none hover:bg-[var(--bg-hover)]/50 transition-colors text-xs">
                 <span className="flex items-center gap-2 font-medium text-[var(--text-primary)] shrink-0">
@@ -562,7 +582,7 @@ export function EnvironmentView() {
                     onClick={() =>
                       void api
                         .openFolderInExplorer(effectiveJavaRoot)
-                        .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
+                        .catch((e) => pushToast("error", `打开目录失败: ${formatAppError(e)}`))
                     }
                     className="btn btn-sm btn-ghost"
                   >

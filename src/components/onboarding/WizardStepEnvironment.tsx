@@ -18,18 +18,24 @@ import {
   JAVA_VERSION_CATALOG,
   resolveEffectiveJavaInstallRoot,
 } from "../../config/java";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
+import { useTaskStore } from "../../store/useTaskStore";
 
 export function WizardStepEnvironment() {
+  const { t } = useTranslation();
   const config = useAppStore((s) => s.config);
   const javaRuntimes = useAppStore((s) => s.javaRuntimes);
   const envLoading = useAppStore((s) => s.envLoading);
   const installingJava = useAppStore((s) => s.installingJava);
   const progress = useAppStore((s) => s.progress);
   const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
+  const addCustomJava = useAppStore((s) => s.addCustomJava);
   const installJavaRuntime = useAppStore((s) => s.installJavaRuntime);
   const cancelJavaInstall = useAppStore((s) => s.cancelJavaInstall);
   const setDownloadMirror = useAppStore((s) => s.setDownloadMirror);
+  const platformCapabilities = useTaskStore((s) => s.platformCapabilities);
+  const javaAutoInstallSupported = platformCapabilities?.javaAutoInstallSupported ?? true;
 
   const usableJavas = useMemo(() => javaRuntimes.filter(isUsableJavaRuntime), [javaRuntimes]);
   const primaryCatalog = useMemo(() => JAVA_VERSION_CATALOG.filter((e) => e.primary), []);
@@ -61,7 +67,15 @@ export function WizardStepEnvironment() {
     }
   };
 
+  const handleAddCustomJava = async () => {
+    const picked = await api.pickJavaExe();
+    if (picked) {
+      await addCustomJava(picked);
+    }
+  };
+
   const handleInstallJava = async () => {
+    if (!javaAutoInstallSupported) return;
     setInstallError(null);
     const outcome = await installJavaRuntime({
       majorVersion: selectedMajor,
@@ -84,7 +98,8 @@ export function WizardStepEnvironment() {
       : 0;
 
   const mirror = config?.downloadMirror === "official" ? "official" : "bmclapi";
-  const showInstallerPanel = usableJavas.length === 0 || showExtraInstaller || installingJava;
+  const showInstallerPanel =
+    javaAutoInstallSupported && (usableJavas.length === 0 || showExtraInstaller || installingJava);
 
   return (
     <div className="space-y-5">
@@ -96,7 +111,7 @@ export function WizardStepEnvironment() {
             Java 运行环境
           </div>
           <div className="flex items-center gap-1">
-            {usableJavas.length > 0 && !installingJava && (
+            {javaAutoInstallSupported && usableJavas.length > 0 && !installingJava && (
               <button
                 type="button"
                 onClick={() => setShowExtraInstaller((v) => !v)}
@@ -104,6 +119,16 @@ export function WizardStepEnvironment() {
               >
                 <Plus />
                 {showExtraInstaller ? "收起安装器" : "安装其他版本"}
+              </button>
+            )}
+            {!javaAutoInstallSupported && (
+              <button
+                type="button"
+                onClick={() => void handleAddCustomJava()}
+                className="btn btn-ghost btn-sm text-[var(--accent-text)]"
+              >
+                <FolderOpen />
+                {t("platformGuards.manualAddJavaBtn")}
               </button>
             )}
             <button
@@ -144,11 +169,31 @@ export function WizardStepEnvironment() {
         ) : (
           <div className="callout callout-warning text-xs">
             <AlertTriangle />
-            <div className="space-y-0.5 min-w-0">
-              <div className="font-semibold text-[var(--text-primary)]">未检测到本机可用的 Java 环境</div>
+            <div className="space-y-1.5 min-w-0">
+              <div className="font-semibold text-[var(--text-primary)]">
+                {javaAutoInstallSupported
+                  ? "未检测到本机可用的 Java 环境"
+                  : t("platformGuards.javaAutoInstallUnsupportedTitle")}
+              </div>
               <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
-                Minecraft 与加载器安装需要 Java。你可以在下方一键安装绿色版 Eclipse Temurin JRE（不污染系统环境变量），或先跳过稍后在「运行环境」页处理。
+                {javaAutoInstallSupported
+                  ? "Minecraft 与加载器安装需要 Java。你可以在下方一键安装绿色版 Eclipse Temurin JRE（不污染系统环境变量），或先跳过稍后在「运行环境」页处理。"
+                  : platformCapabilities?.javaAutoInstallReason ||
+                    t("platformGuards.javaAutoInstallUnsupportedDesc", {
+                      os: platformCapabilities?.os ?? "",
+                      arch: platformCapabilities?.arch ?? "",
+                    })}
               </p>
+              {!javaAutoInstallSupported && (
+                <button
+                  type="button"
+                  onClick={() => void handleAddCustomJava()}
+                  className="btn btn-secondary btn-sm"
+                >
+                  <FolderOpen />
+                  {t("platformGuards.manualAddJavaBtn")}
+                </button>
+              )}
             </div>
           </div>
         )}

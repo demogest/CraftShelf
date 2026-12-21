@@ -20,6 +20,7 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { DependencyPlan, MarketProject, MarketVersionFile, WorldSaveInfo } from "../../types";
 import { datapackSaveTarget, effectiveMarketLoader, matchesMarketFileMode } from "../../types";
+import { getErrorMessage as formatAppError, isCancelledError } from "../../utils/errors";
 import { formatBytes, formatCount, formatDateTime, getAvatarGradient } from "../../utils/format";
 import { buildInstallTargetOptions, type InstallTargetOption } from "../../utils/installTargets";
 import { Tooltip } from "../ui/Tooltip";
@@ -99,7 +100,7 @@ export function ProjectDetailModal({
       if (cancelled) return;
       setSaveList({ dir: saveDir, target: target.value, worlds });
     }).catch((e) => {
-      if (!cancelled) setSaveError(String(e));
+      if (!cancelled) setSaveError(formatAppError(e));
     });
     return () => { cancelled = true; };
   }, [saveDir, target.value, saveRetry]);
@@ -125,7 +126,9 @@ export function ProjectDetailModal({
   useEscapeKey(onClose, installing);
 
   const openExternalSafe = (url: string) => {
-    void api.openExternalUrl(url).catch((e) => pushToast("error", `无法打开链接: ${String(e)}`));
+    void api.openExternalUrl(url).catch((e) => {
+      if (!isCancelledError(e)) pushToast("error", `无法打开链接: ${formatAppError(e)}`);
+    });
   };
 
   useEffect(() => {
@@ -155,7 +158,7 @@ export function ProjectDetailModal({
       .catch((e) => {
         if (cancelled) return;
         if (pinnedVersion) setVersions([pinnedVersion]);
-        pushToast("error", `拉取文件列表失败: ${String(e)}`);
+        if (!isCancelledError(e)) pushToast("error", `拉取文件列表失败: ${formatAppError(e)}`);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -241,7 +244,7 @@ export function ProjectDetailModal({
       .catch((e) => {
         if (!cancelled) {
           setDepPlan(null);
-          setDepError(String(e));
+          setDepError(formatAppError(e));
         }
       })
       .finally(() => {
@@ -291,7 +294,7 @@ export function ProjectDetailModal({
       if (!await api.cancelMarketModpackDownload()) setCancelling(false);
     } catch (e) {
       setCancelling(false);
-      pushToast("error", `取消下载失败：${String(e)}`);
+      if (!isCancelledError(e)) pushToast("error", `取消下载失败：${formatAppError(e)}`);
     }
   };
 
@@ -369,8 +372,11 @@ export function ProjectDetailModal({
       }
       onClose();
     } catch (e) {
-      if (isModpack && String(e).includes("已取消")) pushToast("info", "整合包下载已取消");
-      else pushToast("error", `下载安装失败: ${String(e)}`);
+      if (isCancelledError(e)) {
+        pushToast("info", isModpack ? "整合包下载已取消" : "已取消安装");
+      } else {
+        pushToast("error", `下载安装失败: ${formatAppError(e)}`);
+      }
     } finally {
       setProgress(null);
       setCancelling(false);

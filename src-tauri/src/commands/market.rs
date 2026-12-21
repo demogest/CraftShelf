@@ -3,10 +3,9 @@ use crate::core::modpack::remote::DownloadJob;
 use crate::core::{app_config, dep_resolver, marketplace};
 use crate::error::AppResult;
 use crate::models::{
-    AppConfig, ApplyUpdateItem, ApplyUpdatesResult, DependencyPlan, DownloadMarketModpackRequest,
-    InstallMarketItemRequest, InstallMarketItemResult, MarketSearchRequest, MarketSearchResult,
-    MarketVersionFile, ModUpdateItem, ModpackPreview, ResolveDependenciesRequest,
-    ResolvedDependencyItem, WorldSaveInfo,
+    AppConfig, DependencyPlan, DownloadMarketModpackRequest, InstallMarketItemRequest,
+    InstallMarketItemResult, MarketSearchRequest, MarketSearchResult, MarketVersionFile,
+    ModpackPreview, ResolveDependenciesRequest, ResolvedDependencyItem, WorldSaveInfo,
 };
 use crate::AppState;
 use tauri::{AppHandle, State};
@@ -124,34 +123,6 @@ pub async fn apply_preset_updates_v2(
         &cfg.disabled_mode,
     )
     .await;
-    job.finish(result)
-}
-
-#[tauri::command]
-pub async fn check_preset_updates(
-    state: State<'_, AppState>,
-    preset_id: String,
-) -> AppResult<Vec<ModUpdateItem>> {
-    marketplace::check_preset_updates(&state.db, &state.storage, &preset_id).await
-}
-
-#[tauri::command]
-pub async fn apply_preset_updates(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    preset_id: String,
-    items: Vec<ApplyUpdateItem>,
-) -> AppResult<ApplyUpdatesResult> {
-    let job = DownloadJob::start(
-        &state,
-        app,
-        "mod-updates",
-        "应用模组更新",
-        Some(&format!("mod-updates:{preset_id}")),
-    )?;
-    let result =
-        marketplace::apply_preset_updates(&job, &state.db, &state.storage, &preset_id, &items)
-            .await;
     job.finish(result)
 }
 

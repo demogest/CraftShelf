@@ -3,6 +3,7 @@ import {
   Box,
   Compass,
   HelpCircle,
+  ListChecks,
   Loader2,
   Maximize2,
   Minimize2,
@@ -15,6 +16,8 @@ import { useEffect, useRef, useState } from "react";
 import { TOUR_ANCHORS } from "../config/onboarding";
 import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
+import { useTaskStore } from "../store/useTaskStore";
+import { isActiveTask, TaskCenterDrawer } from "./TaskCenterDrawer";
 import { Tooltip } from "./ui/Tooltip";
 
 const toolBtn =
@@ -23,6 +26,49 @@ const winBtn =
   "h-full w-11 flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-visible:outline-offset-[-2px]";
 
 export function TitleBar() {
+  return (
+    <>
+      <WindowHeader />
+      <TaskCenterDrawer />
+    </>
+  );
+}
+
+function TaskCenterButton() {
+  const { t } = useTranslation();
+  const toggleTaskCenter = useTaskStore((s) => s.toggleTaskCenter);
+  const open = useTaskStore((s) => s.showTaskCenter);
+  const count = useTaskStore((s) => s.taskOrder.filter((id) => isActiveTask(s.tasks[id])).length);
+  const hasFailures = useTaskStore((s) =>
+    s.failedDownloads.length > 0 ||
+    s.taskOrder.some((id) => s.tasks[id].status === "failed" || s.tasks[id].failedItems.length > 0),
+  );
+  const tooltip = count > 0 ? t("taskCenter.openTooltip", { count }) : t("taskCenter.openIdleTooltip");
+
+  return (
+    <Tooltip side="bottom" content={tooltip}>
+      <button type="button" onClick={toggleTaskCenter} aria-expanded={open}
+        aria-label={hasFailures && !count ? `${tooltip} · ${t("taskCenter.statuses.failed")}` : tooltip}
+        className={`${toolBtn} relative ${open ? "bg-[var(--bg-hover)] text-[var(--text-primary)]" : ""}`}>
+        {count > 0 ? (
+          <>
+            <Loader2 className="size-4 motion-safe:animate-spin text-[var(--accent-text)]" />
+            <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 min-w-3.5 rounded-full bg-[var(--accent-text)] px-0.5 text-[10px] leading-3.5 font-semibold tabular-nums text-[var(--bg-surface)]">
+              {count > 99 ? "99+" : count}
+            </span>
+          </>
+        ) : (
+          <>
+            <ListChecks className="size-4" />
+            {hasFailures && <span aria-hidden="true" className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-[var(--warning)]" />}
+          </>
+        )}
+      </button>
+    </Tooltip>
+  );
+}
+
+function WindowHeader() {
   const { t } = useTranslation();
   const openSettings = useAppStore((s) => s.openSettings);
   const startFeatureTour = useAppStore((s) => s.startFeatureTour);
@@ -159,6 +205,8 @@ export function TitleBar() {
             </button>
           </Tooltip>
         )}
+
+        <TaskCenterButton />
 
         <div ref={helpMenuRef} className="relative">
           <Tooltip side="bottom" content={helpOpen ? null : t("titleBar.helpTooltip")}>

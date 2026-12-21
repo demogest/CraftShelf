@@ -19,8 +19,11 @@ import {
 import { useEffect, useState } from "react";
 import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
-import type { AppUpdateInfo, AppUpdateProgressEvent, ChangelogSection } from "../../types";
+import { useTaskStore } from "../../store/useTaskStore";
+import type { AppUpdateInfo, AppUpdateProgressEvent, ChangelogSection, PlatformCapabilities } from "../../types";
+import { getErrorMessage as formatAppError } from "../../utils/errors";
 import { formatBytes, formatDateTime } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
 
@@ -109,7 +112,39 @@ function formatSpeed(bytesPerSec: number): string {
   return `${Math.round(bytesPerSec)} B/s`;
 }
 
+export function ManualUpdateNotice({ capabilities, releaseUrl }: {
+  capabilities: PlatformCapabilities;
+  releaseUrl?: string | null;
+}) {
+  const { t } = useTranslation();
+  const pushToast = useAppStore((s) => s.pushToast);
+  const { os, arch, appUpdaterReason } = capabilities;
+  const url = releaseUrl?.trim() || "https://github.com/demogest/CraftShelf/releases";
+
+  return (
+    <div role="status" className="callout callout-warning">
+      <AlertTriangle />
+      <div className="min-w-0 space-y-2 text-xs leading-relaxed">
+        <h3 className="font-semibold">{t("platformGuards.updaterUnsupportedTitle")}</h3>
+        <p>{t("platformGuards.updaterUnsupportedDesc", { os, arch })}</p>
+        {appUpdaterReason && <p className="text-[var(--text-secondary)]">{appUpdaterReason}</p>}
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          onClick={() => void api.openExternalUrl(url).catch((e) => pushToast("error", formatAppError(e)))}
+        >
+          <ExternalLink />
+          {t("platformGuards.openReleasesBtn")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModalProps) {
+  const { t } = useTranslation();
+  const platformCapabilities = useTaskStore((s) => s.platformCapabilities);
+  const canUpdate = platformCapabilities?.appUpdaterSupported === true;
   const updatingApp = useAppStore((s) => s.updatingApp);
   const appUpdateProgress = useAppStore((s) => s.appUpdateProgress);
   const appUpdateError = useAppStore((s) => s.appUpdateError);
@@ -146,10 +181,11 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
     if (!info.releaseUrl) return;
     void api
       .openExternalUrl(info.releaseUrl)
-      .catch((e) => pushToast("error", `打开链接失败: ${String(e)}`));
+      .catch((e) => pushToast("error", formatAppError(e)));
   };
 
   const handleStartUpdate = async () => {
+    if (!canUpdate) return;
     if (runningGames.length > 0 && !confirmUpdateWithGames) {
       setConfirmUpdateWithGames(true);
       return;
@@ -168,7 +204,7 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
   const handleOpenCommit = (hash: string) => {
     if (!repoBaseUrl || !/^[0-9a-fA-F]{7,40}$/.test(hash)) return;
     void api.openExternalUrl(`${repoBaseUrl}/commit/${hash}`).catch((e) => {
-      pushToast("error", `打开提交链接失败: ${String(e)}`);
+      pushToast("error", formatAppError(e));
     });
   };
 
@@ -276,6 +312,9 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
 
         {/* Body */}
         <div className="modal-body space-y-4">
+          {platformCapabilities && !canUpdate && (
+            <ManualUpdateNotice capabilities={platformCapabilities} releaseUrl={info.releaseUrl} />
+          )}
           {/* Version summary card */}
           <div className="p-3.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] space-y-2.5">
             <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -288,7 +327,7 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
                   v{info.latestVersion}
                 </span>
               </div>
-              {info.assetSize > 0 && (
+              {canUpdate && info.assetSize > 0 && (
                 <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
                   安装包 {formatBytes(info.assetSize)}
                 </span>
@@ -302,12 +341,14 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
                   : "Stable 正式版"}
               </span>
 
-              <span className={`badge ${isNsis ? "badge-info" : "badge-accent"}`}>
-                <Package />
-                {isNsis ? "安装版 · 自动覆盖升级" : "便携版 · 原地替换并保留数据"}
-              </span>
+              {canUpdate && (
+                <span className={`badge ${isNsis ? "badge-info" : "badge-accent"}`}>
+                  <Package />
+                  {isNsis ? "安装版 · 自动覆盖升级" : "便携版 · 原地替换并保留数据"}
+                </span>
+              )}
 
-              {info.signatureVerified && (
+              {canUpdate && info.signatureVerified && (
                 <Tooltip content="清单已通过内置 Ed25519 公钥严格验签，安装包还将校验 SHA-256">
                   <span className="badge badge-accent">
                     <ShieldCheck />
@@ -323,7 +364,7 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
                 </span>
               )}
 
-              {info.isDevBuild && (
+              {canUpdate && info.isDevBuild && (
                 <Tooltip content="当前为开发调试构建，将校验完整下载流程但不会覆写本地调试程序">
                   <span className="badge badge-warning">开发构建</span>
                 </Tooltip>
@@ -337,7 +378,7 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
               <h3 id="app-update-changelog-heading" className="section-label">
                 更新内容
               </h3>
-              {info.releaseUrl && (
+              {canUpdate && info.releaseUrl && (
                 <button
                   type="button"
                   onClick={handleOpenReleaseUrl}
@@ -365,7 +406,7 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
           </section>
 
           {/* Running games warning */}
-          {runningGames.length > 0 && !updatingApp && (
+          {canUpdate && runningGames.length > 0 && !updatingApp && (
             <div className="callout callout-warning" role="alert">
               <AlertTriangle />
               <div className="min-w-0 space-y-0.5 text-[11px] leading-relaxed">
@@ -380,7 +421,7 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
           )}
 
           {/* Download / Verify / Apply progress panel */}
-          {updatingApp && (
+          {canUpdate && updatingApp && (
             <div
               className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent-border)] space-y-2 animate-fade-in"
               role="status"
@@ -425,14 +466,14 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
           )}
 
           {/* Error panel */}
-          {appUpdateError && !updatingApp && (
+          {canUpdate && appUpdateError && !updatingApp && (
             <div className="callout callout-danger flex-col gap-2.5" role="alert">
               <div className="flex items-start gap-2 w-full">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--danger)]" />
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="font-semibold text-[var(--danger)]">更新下载或应用失败</div>
                   <div className="text-[11px] leading-relaxed break-words text-[var(--text-secondary)]">
-                    {appUpdateError}
+                    {formatAppError(appUpdateError)}
                   </div>
                 </div>
               </div>
@@ -460,7 +501,11 @@ export function AppUpdateModal({ info, onClose, onOpenSettings }: AppUpdateModal
 
         {/* Footer */}
         <div className="modal-footer justify-between">
-          {updatingApp ? (
+          {!canUpdate ? (
+            <button type="button" onClick={onClose} className="btn btn-secondary ml-auto">
+              {t("common.close")}
+            </button>
+          ) : updatingApp ? (
             <>
               <span className="text-[11px] text-[var(--text-muted)] truncate max-w-[260px] font-mono">
                 {info.assetFilename}

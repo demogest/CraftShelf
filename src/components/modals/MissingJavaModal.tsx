@@ -17,8 +17,12 @@ import {
   resolveInstallableJavaMajor,
 } from "../../config/java";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
+import { useTaskStore } from "../../store/useTaskStore";
 import type { MissingJavaPrompt } from "../../types";
+import { getErrorMessage as formatAppError } from "../../utils/errors";
+import { ManualJavaModal } from "./InstallJavaModal";
 
 interface MissingJavaModalProps {
   prompt: MissingJavaPrompt;
@@ -26,6 +30,34 @@ interface MissingJavaModalProps {
 }
 
 export function MissingJavaModal({ prompt, onClose }: MissingJavaModalProps) {
+  const { t } = useTranslation();
+  const platformCapabilities = useTaskStore((s) => s.platformCapabilities);
+  const [suppressFuture, setSuppressFuture] = useState(false);
+  if (!platformCapabilities?.javaAutoInstallSupported) {
+    return (
+      <ManualJavaModal capabilities={platformCapabilities} onClose={() => onClose(suppressFuture)}>
+        {prompt.reason === "launch" ? (
+          <p className="text-xs text-[var(--text-secondary)]">
+            {t("environment.missingJavaModal.subtitle", { major: prompt.requiredMajor || prompt.recommendedMajor })}
+          </p>
+        ) : (
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={suppressFuture}
+              onChange={(e) => setSuppressFuture(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            {t("environment.missingJavaModal.dontAskAgain")}
+          </label>
+        )}
+      </ManualJavaModal>
+    );
+  }
+  return <QuickInstallJavaModal prompt={prompt} onClose={onClose} />;
+}
+
+function QuickInstallJavaModal({ prompt, onClose }: MissingJavaModalProps) {
   const config = useAppStore((s) => s.config);
   const installingJava = useAppStore((s) => s.installingJava);
   const progress = useAppStore((s) => s.progress);
@@ -75,7 +107,7 @@ export function MissingJavaModal({ prompt, onClose }: MissingJavaModalProps) {
         void launchGameVersion(pendingLaunch);
       }
     } else if (!outcome.cancelled && outcome.error) {
-      setInstallError(outcome.error);
+      setInstallError(formatAppError(outcome.error));
     }
   };
 

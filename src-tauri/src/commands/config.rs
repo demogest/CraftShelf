@@ -87,7 +87,18 @@ fn resolve_recovery(
             }
         }
         "use_default" => {
+            let was_portable_auto = result.source == "portable_auto";
             storage::clear_custom_data_dir_pointers(default_dir)?;
+            if was_portable_auto
+                || storage::resolve_data_dir_detailed(default_dir).source
+                    == DataDirSource::PortableAuto
+            {
+                storage::update_custom_data_dir_pointer(
+                    default_dir,
+                    default_dir,
+                    DataDirSource::AppDataPointer,
+                )?;
+            }
             result.configured_dir.clone_from(&result.default_dir);
             result.source = "default".into();
             result.pointer_file = None;

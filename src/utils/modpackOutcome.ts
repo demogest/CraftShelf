@@ -3,6 +3,7 @@ import type {
   InstallModpackResult,
   ManualModItem,
 } from "../types";
+import { getErrorMessage, isCancelledError } from "./errors.ts";
 
 export type ModpackInstallOutcome =
   | "success"
@@ -25,7 +26,8 @@ export interface ModpackOutcomeSummary {
 
 export function isModpackCancelError(error: unknown): boolean {
   if (error === null || error === undefined) return false;
-  const msg = String(error).trim();
+  if (isCancelledError(error)) return true;
+  const msg = getErrorMessage(error, "").trim();
   if (!msg) return false;
   const lower = msg.toLowerCase();
   return msg.includes("已取消") || lower.includes("cancel") || lower.includes("aborted");
@@ -202,7 +204,7 @@ export function classifyModpackInstallResult(
   error?: unknown,
 ): ModpackOutcomeSummary {
   if (error !== undefined && error !== null) {
-    const rawMsg = String(error).trim() || "未知错误";
+    const rawMsg = getErrorMessage(error, "未知错误");
     if (isModpackCancelError(error)) {
       return {
         outcome: "cancelled",

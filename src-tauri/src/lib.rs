@@ -394,8 +394,6 @@ pub fn run() {
             commands::market::search_market,
             commands::market::get_market_project_versions,
             commands::market::install_market_item,
-            commands::market::check_preset_updates,
-            commands::market::apply_preset_updates,
             commands::market::check_preset_updates_v2,
             commands::market::apply_preset_updates_v2,
             commands::market::resolve_market_dependencies,

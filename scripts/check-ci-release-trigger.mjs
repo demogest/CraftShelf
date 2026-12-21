@@ -6,10 +6,10 @@
  * Rules:
  * - `stable` only publishes on `v*` tags (bump-version).
  * - `ci` publishes on pushes containing non-doc product changes (`feat`, `fix`, `perf`,
- *   `refactor`, `revert`, breaking changes, or non-doc code changes outside `chore(release)` /
+ *   `refactor`, `revert`, breaking changes, or non-doc code changes outside
  *   `docs` / `style` / `test` / `ci`).
  * - Pure documentation updates (`*.md`, `docs/**`, `LICENSE`) or release-bump-only pushes
- *   (`chore(release): ...`) are skipped.
+ *   are skipped. Exact v* tags and version-only bumps also block --force.
  *
  * Zero external dependencies (Node.js built-ins only).
  */
@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { VERSION_FILES } from "./bump-version.mjs";
 
 const ZERO_SHA = /^0+$/;
 const CONVENTIONAL_RE = /^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/;
@@ -88,7 +89,7 @@ export function isRuntimeProductFile(filePath) {
   );
 }
 
-export function classifyCommitForCi(subject) {
+export function classifyCommitForCi(subject, files) {
   const trimmed = subject.trim();
   const match = CONVENTIONAL_RE.exec(trimmed);
   if (!match) {
@@ -98,8 +99,13 @@ export function classifyCommitForCi(subject) {
   const scope = (match[2] || "").trim().toLowerCase();
   const breaking = Boolean(match[3]);
   const summary = match[4].trim().toLowerCase();
+  const versionBump = type === "chore" && /^bump version to v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(summary);
+  // v1.0.2 used "fix(deps): ... and bump v1.0.2". Require the full set of
+  // version files for this form so an ordinary dependency update still runs.
+  const combinedBump = /\band bump v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(summary);
   const isReleaseBump =
-    type === "chore" && (scope === "release" || summary.startsWith("bump version"));
+    (versionBump || (combinedBump && (!files || files.length === VERSION_FILES.length))) &&
+    (!files || (files.length > 0 && files.every((file) => VERSION_FILES.includes(file))));
   return { type, scope, breaking, isReleaseBump };
 }
 
@@ -122,7 +128,12 @@ export function evaluateCommitsAndFiles(commits, changedFiles) {
     return { shouldRelease: false, reason: "No commits found in range." };
   }
 
-  const classifiedAll = commits.map((c) => ({ ...c, meta: classifyCommitForCi(c.subject) }));
+  // A push's combined diff may include product changes preceding the bump.
+  const classifiedAll = commits.map((c) => {
+    if (c.meta) return c;
+    const files = c.files ?? (commits.length === 1 ? changedFiles : undefined);
+    return { ...c, meta: classifyCommitForCi(c.subject, files) };
+  });
   const latestReleaseBumpIdx = classifiedAll.findIndex((c) => c.meta.isReleaseBump);
 
   if (latestReleaseBumpIdx === 0) {
@@ -206,148 +217,31 @@ function getExactStableTagsAt(afterRef) {
   }
 }
 
-function findLatestReleaseBumpCommit(afterRef, baseVersion, sinceRef) {
-  const range = sinceRef ? `${sinceRef}..${afterRef}` : afterRef;
-  try {
-    const raw = runGit(["log", "--no-merges", "--format=%H%x1f%h%x1f%s%x1e", range]);
-    const cleanBase = baseVersion.trim().replace(/^v/i, "");
-    let firstAnyBump = null;
-    for (const rec of raw.split("\x1e")) {
-      const t = rec.replace(/^\r?\n+/, "");
-      if (!t) continue;
-      const [fullHash, hash, subject] = t.split("\x1f");
-      if (!fullHash || !subject) continue;
-      const meta = classifyCommitForCi(subject);
-      if (!meta.isReleaseBump) continue;
-      const item = {
-        fullHash: fullHash.trim(),
-        hash: (hash || fullHash.slice(0, 7)).trim(),
-        subject: subject.trim(),
-      };
-      if (!firstAnyBump) firstAnyBump = item;
-      if (cleanBase && subject.includes(cleanBase)) {
-        return item;
-      }
-    }
-    return firstAnyBump;
-  } catch {
-    return null;
-  }
-}
-
-function resolveReleaseBaseline(afterRef, baseVersion) {
-  const exactTags = getExactStableTagsAt(afterRef);
-  if (exactTags.length > 0) {
-    return {
-      seq: 0,
-      lastTag: exactTags[0],
-      baselineRef: exactTags[0],
-      isExactStableRelease: true,
-      exactReleaseReason: `Target commit is already tagged as stable release ${exactTags[0]}.`,
-    };
-  }
-
-  let lastTag = "";
-  try {
-    lastTag = runGit(["describe", "--tags", "--abbrev=0", "--match", "v*", afterRef]);
-  } catch {
-    lastTag = "";
-  }
-
-  if (lastTag) {
-    const countStr = runGit(["rev-list", "--count", `${lastTag}..${afterRef}`]);
-    const n = Number.parseInt(countStr, 10);
-    if (Number.isFinite(n) && n === 0) {
-      return {
-        seq: 0,
-        lastTag,
-        baselineRef: lastTag,
-        isExactStableRelease: true,
-        exactReleaseReason: `Target commit is already tagged as stable release ${lastTag}.`,
-      };
-    }
-
-    const pendingBump = findLatestReleaseBumpCommit(afterRef, baseVersion, lastTag);
-    if (pendingBump) {
-      const afterBumpCount = Number.parseInt(
-        runGit(["rev-list", "--count", `${pendingBump.fullHash}..${afterRef}`]),
-        10,
-      );
-      if (Number.isFinite(afterBumpCount) && afterBumpCount === 0) {
-        return {
-          seq: 0,
-          lastTag,
-          baselineRef: pendingBump.fullHash,
-          isExactStableRelease: true,
-          exactReleaseReason: `Target commit is a release version-bump commit (${pendingBump.subject}) handled by stable tag.`,
-        };
-      }
-      if (Number.isFinite(afterBumpCount) && afterBumpCount >= 1) {
-        return {
-          seq: afterBumpCount,
-          lastTag,
-          baselineRef: pendingBump.fullHash,
-          isExactStableRelease: false,
-          exactReleaseReason: "",
-        };
-      }
-    }
-
-    if (Number.isFinite(n) && n >= 1) {
-      return {
-        seq: n,
-        lastTag,
-        baselineRef: lastTag,
-        isExactStableRelease: false,
-        exactReleaseReason: "",
-      };
+function resolveReleaseBaseline(afterRef) {
+  let lastTag = getExactStableTagsAt(afterRef)[0];
+  if (!lastTag) {
+    try {
+      lastTag = runGit(["describe", "--tags", "--abbrev=0", "--match", "v*", afterRef]);
+    } catch {
+      lastTag = "";
     }
   }
 
-  const pendingBump = findLatestReleaseBumpCommit(afterRef, baseVersion, "");
-  if (pendingBump) {
-    const afterBumpCount = Number.parseInt(
-      runGit(["rev-list", "--count", `${pendingBump.fullHash}..${afterRef}`]),
-      10,
-    );
-    if (Number.isFinite(afterBumpCount) && afterBumpCount === 0) {
-      return {
-        seq: 0,
-        lastTag: "",
-        baselineRef: pendingBump.fullHash,
-        isExactStableRelease: true,
-        exactReleaseReason: `Target commit is a release version-bump commit (${pendingBump.subject}) handled by stable tag.`,
-      };
-    }
-    if (Number.isFinite(afterBumpCount) && afterBumpCount >= 1) {
-      return {
-        seq: afterBumpCount,
-        lastTag: "",
-        baselineRef: pendingBump.fullHash,
-        isExactStableRelease: false,
-        exactReleaseReason: "",
-      };
-    }
+  // The branch push can arrive before its tag. Only a verified version-only
+  // commit can stand in for the missing tag, including for subsequent CI builds.
+  const range = lastTag ? `${lastTag}..${afterRef}` : afterRef;
+  const bump = readRangeCommits(range).find((c) => c.meta.isReleaseBump);
+  const baselineRef = bump?.fullHash || lastTag;
+  const countRange = baselineRef ? `${baselineRef}..${afterRef}` : afterRef;
+  const seq = Number(runGit(["rev-list", "--count", countRange]));
+  const isExactStableRelease = seq === 0;
+  let exactReleaseReason = "";
+  if (isExactStableRelease) {
+    exactReleaseReason = bump
+      ? `Target commit is a release version-bump commit (${bump.subject}) handled by stable tag.`
+      : `Target commit is already tagged as stable release ${lastTag}.`;
   }
-
-  try {
-    const total = Number.parseInt(runGit(["rev-list", "--count", afterRef]), 10);
-    return {
-      seq: Number.isFinite(total) && total > 0 ? total : 1,
-      lastTag: "",
-      baselineRef: "",
-      isExactStableRelease: false,
-      exactReleaseReason: "",
-    };
-  } catch {
-    return {
-      seq: 1,
-      lastTag: "",
-      baselineRef: "",
-      isExactStableRelease: false,
-      exactReleaseReason: "",
-    };
-  }
+  return { seq, lastTag, baselineRef, isExactStableRelease, exactReleaseReason };
 }
 
 function resolveCommitRange(before, after, baselineRef) {
@@ -387,7 +281,11 @@ function readRangeCommits(range) {
     if (!t) continue;
     const [fullHash, hash, subject] = t.split("\x1f");
     if (hash && subject) {
-      commits.push({ fullHash: fullHash.trim(), hash: hash.trim(), subject: subject.trim() });
+      let meta = classifyCommitForCi(subject);
+      if (meta.isReleaseBump) {
+        meta = classifyCommitForCi(subject, readRangeChangedFiles(fullHash));
+      }
+      commits.push({ fullHash: fullHash.trim(), hash: hash.trim(), subject: subject.trim(), meta });
     }
   }
   return commits;
@@ -396,7 +294,7 @@ function readRangeCommits(range) {
 function readRangeChangedFiles(range) {
   const args = range.includes("..")
     ? ["diff", "--name-only", range]
-    : ["diff-tree", "--no-commit-id", "--name-only", "-r", range];
+    : ["diff-tree", "--root", "--no-renames", "--no-commit-id", "--name-only", "-r", range];
   const raw = runGit(args);
   return raw
     .split(/\r?\n/)
@@ -408,7 +306,7 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   const baseVersion = readPackageVersion();
   const shortSha = runGit(["rev-parse", "--short=7", opts.after]);
-  const baseline = resolveReleaseBaseline(opts.after, baseVersion);
+  const baseline = resolveReleaseBaseline(opts.after);
   const { seq, lastTag } = baseline;
   const ciVersion = baseline.isExactStableRelease
     ? ""

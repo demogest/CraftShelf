@@ -35,6 +35,7 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { resolveLocale, type LocalePreference, type TranslationKey } from "../../i18n";
 import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
+import { useTaskStore } from "../../store/useTaskStore";
 import type {
   DetectedMcDir,
   MirrorTestResult,
@@ -42,10 +43,13 @@ import type {
   SettingsTab,
   ThemePreference,
 } from "../../types";
+import { getErrorMessage as formatAppError } from "../../utils/errors";
 import { normalizePathForCompare } from "../../utils/format";
 import { CurseForgeKeyField } from "../settings/CurseForgeKeyField";
+import { DownloadPolicySettings } from "../settings/DownloadPolicySettings";
 import { ProtocolSettings } from "../settings/ProtocolSettings";
 import { Tooltip } from "../ui/Tooltip";
+import { ManualUpdateNotice } from "./AppUpdateModal";
 
 export interface SettingsModalProps {
   initialTab?: SettingsTab;
@@ -100,6 +104,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
   const startSetupWizard = useAppStore((s) => s.startSetupWizard);
   const pushToast = useAppStore((s) => s.pushToast);
   const appUpdateInfo = useAppStore((s) => s.appUpdateInfo);
+  const platformCapabilities = useTaskStore((s) => s.platformCapabilities);
   const checkingAppUpdate = useAppStore((s) => s.checkingAppUpdate);
   const updatingApp = useAppStore((s) => s.updatingApp);
   const checkForAppUpdates = useAppStore((s) => s.checkForAppUpdates);
@@ -196,7 +201,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
         }
       })
       .catch((e) => {
-        if (!cancelled) pushToast("error", `探测 Minecraft 目录失败: ${String(e)}`);
+        if (!cancelled) pushToast("error", `探测 Minecraft 目录失败: ${formatAppError(e)}`);
       })
       .finally(() => {
         if (!cancelled) setDetecting(false);
@@ -280,7 +285,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
     try {
       await api.restartApp();
     } catch (e) {
-      pushToast("error", `重启应用失败: ${String(e)}`);
+      pushToast("error", `重启应用失败: ${formatAppError(e)}`);
     }
   };
 
@@ -301,7 +306,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
         { durationMs: 8000 },
       );
     } catch (e) {
-      pushToast("error", `迁移失败: ${String(e)}`);
+      pushToast("error", `迁移失败: ${formatAppError(e)}`);
     } finally {
       setMigrating(false);
     }
@@ -425,7 +430,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
         sourceLabel: mirrorMode === "custom" ? trimmed : mirrorMode,
         latencyMs: 0,
         latestVersion: null,
-        error: String(e),
+        error: formatAppError(e),
       });
     } finally {
       setTestingMirror(false);
@@ -1224,6 +1229,8 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                   </div>
                 </section>
 
+                <DownloadPolicySettings />
+
                 <section
                   className="pt-5 border-t border-[var(--border-subtle)]"
                   aria-label="CurseForge API Key 配置"
@@ -1262,7 +1269,7 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                           onClick={() =>
                             void api
                               .openFolderInExplorer(config.dataDir)
-                              .catch((e) => pushToast("error", `打开目录失败: ${String(e)}`))
+                              .catch((e) => pushToast("error", `打开目录失败: ${formatAppError(e)}`))
                           }
                           className="btn btn-secondary btn-sm shrink-0"
                         >
@@ -1345,7 +1352,18 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
             )}
 
             {/* ── Tab 6: App Updates ── */}
-            {activeTab === "updates" && (
+            {activeTab === "updates" && !platformCapabilities && (
+              <p role="status" className="field-hint">{t("common.loading")}</p>
+            )}
+            {activeTab === "updates" && platformCapabilities && !platformCapabilities.appUpdaterSupported && (
+              <div className="space-y-3">
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                  CraftShelf v{config?.appVersion || "—"}
+                </h3>
+                <ManualUpdateNotice capabilities={platformCapabilities} />
+              </div>
+            )}
+            {activeTab === "updates" && platformCapabilities?.appUpdaterSupported && (
               <div className="space-y-4">
                 <div className="space-y-0.5">
                   <h3 className="text-xs font-semibold text-[var(--text-primary)]">应用更新与加速镜像</h3>
