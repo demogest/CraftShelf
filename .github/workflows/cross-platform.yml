@@ -19,60 +19,16 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build-and-verify:
-    name: ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: macos-arm64
-            label: Build & Verify (macOS Apple Silicon)
-            bundles: app,dmg
-            bundle_glob: |
-              src-tauri/target/release/bundle/dmg/*.dmg
-              src-tauri/target/release/bundle/macos/*.app
-          - os: ubuntu-22.04
-            platform: linux-x64
-            label: Build & Verify (Ubuntu 22.04 x64)
-            bundles: deb,appimage
-            bundle_glob: |
-              src-tauri/target/release/bundle/deb/*.deb
-              src-tauri/target/release/bundle/appimage/*.AppImage
-
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
+  verify-shared:
+    name: Shared Audit, Version & Frontend (Ubuntu)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
-
-      - name: Install Linux Tauri system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libsecret-tools \
-            gnome-keyring \
-            dbus-x11 \
-            patchelf \
-            libfuse2
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -80,18 +36,6 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: package-lock.json
-
-      - name: Setup Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
-          rustc -Vv
-          cargo -V
-
-      - name: Cache Rust dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: "src-tauri -> target"
 
       - name: Validate version consistency
         shell: pwsh
@@ -122,6 +66,62 @@ jobs:
 
       - name: Run frontend unit tests
         run: npm test
+
+  verify-rust:
+    name: Verify Rust (${{ matrix.label }})
+    needs: verify-shared
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos-arm64
+            label: macOS Apple Silicon
+          - os: ubuntu-22.04
+            platform: linux-x64
+            label: Ubuntu 22.04 x64
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux Tauri & keyring dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsecret-tools \
+            gnome-keyring \
+            dbus-x11
+
+      - name: Ensure Rust toolchain components
+        run: |
+          if ! command -v cargo-clippy >/dev/null 2>&1 || ! command -v rustfmt >/dev/null 2>&1; then
+            rustup component add rustfmt clippy
+          fi
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust verification artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: "${{ matrix.platform }}-verify"
 
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
@@ -155,6 +155,65 @@ jobs:
             cargo test --manifest-path src-tauri/Cargo.toml --locked
           '
 
+  build-bundle:
+    name: Build Tauri (${{ matrix.label }})
+    needs: verify-shared
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos-arm64
+            label: macOS Apple Silicon
+            bundles: app,dmg
+            bundle_glob: |
+              src-tauri/target/release/bundle/dmg/*.dmg
+              src-tauri/target/release/bundle/macos/*.app
+          - os: ubuntu-22.04
+            platform: linux-x64
+            label: Ubuntu 22.04 x64
+            bundles: deb,appimage
+            bundle_glob: |
+              src-tauri/target/release/bundle/deb/*.deb
+              src-tauri/target/release/bundle/appimage/*.AppImage
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux Tauri build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
       - name: Resolve packaging mode
         id: pkg_mode
         run: |
@@ -174,6 +233,15 @@ jobs:
           echo "should_bundle=${SHOULD_BUNDLE}" >> "${GITHUB_OUTPUT}"
           echo "build_commit=${BUILD_COMMIT}" >> "${GITHUB_OUTPUT}"
 
+      - name: Cache Rust release artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: "${{ matrix.platform }}-${{ steps.pkg_mode.outputs.should_bundle == 'true' && 'release-thinlto' || 'release-check' }}"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
       - name: Build Tauri installer bundles
         if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.should_bundle == 'true'
         env:
@@ -191,9 +259,11 @@ jobs:
           fi
           npm run tauri -- build --ci --bundles "${{ matrix.bundles }}" -- --locked
 
-      - name: Verify Tauri release build (--no-bundle)
+      - name: Verify Tauri release build (--no-bundle fast non-LTO)
         if: steps.pkg_mode.outputs.should_bundle != 'true'
         env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           APPIMAGE_EXTRACT_AND_RUN: "1"
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}

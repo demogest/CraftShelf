@@ -49,7 +49,7 @@ tempfile = "3"
 
 [profile.release]
 panic = "abort"
-codegen-units = 1
-lto = true
+codegen-units = 8
+lto = "thin"
 opt-level = "s"
 strip = true

@@ -20,13 +20,13 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build & Verify (Windows x64)
-    runs-on: windows-latest
-    timeout-minutes: 60
+  prepare-and-frontend:
+    name: Prepare, Audit & Frontend (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     concurrency:
-      group: windows-build-${{ github.workflow }}-${{ github.ref }}
+      group: windows-prep-${{ github.workflow }}-${{ github.ref }}
       cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
     outputs:
@@ -34,18 +34,10 @@ jobs:
       ci_version: ${{ steps.ci_channel.outputs.ci_version }}
       is_package: ${{ steps.pkg_mode.outputs.is_package }}
       is_stable_release: ${{ steps.pkg_mode.outputs.is_stable_release }}
+      skip_duplicate_branch_build: ${{ steps.pkg_mode.outputs.skip_duplicate_branch_build }}
       effective_version: ${{ steps.pkg_mode.outputs.effective_version }}
       release_channel: ${{ steps.pkg_mode.outputs.release_channel }}
       build_commit: ${{ steps.pkg_mode.outputs.build_commit }}
-      unsigned_id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
-
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-
-    defaults:
-      run:
-        shell: pwsh
 
     steps:
       - name: Checkout repository
@@ -61,21 +53,9 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Setup Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup default stable
-          rustc -Vv
-          cargo -V
-
-      - name: Cache Rust dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: "src-tauri -> target"
-
       - name: Validate version consistency
         id: version
+        shell: pwsh
         run: |
           if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag") {
             pwsh -NoProfile -File scripts/check-version.ps1 -ExpectedTag $env:GITHUB_REF_NAME
@@ -86,6 +66,7 @@ jobs:
 
       - name: Evaluate CI channel release trigger
         id: ci_channel
+        shell: pwsh
         env:
           EVENT_BEFORE: ${{ github.event.before || '' }}
           FORCE_CI_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ci_release == true }}
@@ -109,6 +90,7 @@ jobs:
 
       - name: Resolve packaging mode
         id: pkg_mode
+        shell: pwsh
         env:
           BASE_VERSION: ${{ steps.version.outputs.version }}
           CI_SHOULD_RELEASE: ${{ steps.ci_channel.outputs.should_release }}
@@ -121,13 +103,17 @@ jobs:
           $channel = if ($isCi) { "ci" } else { "stable" }
           $effectiveVersion = if ($isCi -and -not [string]::IsNullOrWhiteSpace($env:CI_VERSION)) { $env:CI_VERSION } else { $env:BASE_VERSION }
           $buildCommit = (git rev-parse --short=7 HEAD).Trim()
+          $headReleaseTags = @(git tag --points-at HEAD "v*" 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          $isBranchPush = ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "branch" -and ($env:GITHUB_REF_NAME -eq "master" -or $env:GITHUB_REF_NAME -eq "main"))
+          $skipDuplicateBranchBuild = $isBranchPush -and (-not $isPackage) -and ($headReleaseTags.Count -gt 0)
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_stable_release=" + ($isStable.ToString().ToLowerInvariant()))
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_ci_release=" + ($isCi.ToString().ToLowerInvariant()))
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("is_package=" + ($isPackage.ToString().ToLowerInvariant()))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ("skip_duplicate_branch_build=" + ($skipDuplicateBranchBuild.ToString().ToLowerInvariant()))
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("release_channel=" + $channel)
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("effective_version=" + $effectiveVersion)
           Add-Content -Path $env:GITHUB_OUTPUT -Value ("build_commit=" + $buildCommit)
-          Write-Host "Packaging mode: is_package=$isPackage | channel=$channel | version=$effectiveVersion | commit=$buildCommit"
+          Write-Host "Packaging mode: is_package=$isPackage | skip_duplicate_branch_build=$skipDuplicateBranchBuild | channel=$channel | version=$effectiveVersion | commit=$buildCommit"
 
       - name: Install frontend dependencies
         run: npm ci
@@ -149,6 +135,46 @@ jobs:
       - name: Run frontend and release script tests
         run: npm test
 
+  verify-rust:
+    name: Verify Rust (Windows x64)
+    needs: prepare-and-frontend
+    if: needs.prepare-and-frontend.outputs.skip_duplicate_branch_build != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    concurrency:
+      group: windows-verify-rust-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Ensure Rust toolchain components
+        run: |
+          if (-not (Get-Command cargo-clippy -ErrorAction SilentlyContinue) -or -not (Get-Command rustfmt -ErrorAction SilentlyContinue)) {
+            rustup component add rustfmt clippy
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust verification artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: "win-verify"
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
@@ -158,9 +184,60 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
-      - name: Verify Tauri release compilation (CI)
-        if: steps.pkg_mode.outputs.is_package != 'true'
+  build:
+    name: Build Tauri Release (Windows x64)
+    needs: prepare-and-frontend
+    if: needs.prepare-and-frontend.outputs.skip_duplicate_branch_build != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    concurrency:
+      group: windows-build-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+    outputs:
+      unsigned_id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Show Rust toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust release artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: ${{ needs.prepare-and-frontend.outputs.is_package == 'true' && 'win-release-thinlto' || 'win-release-check' }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify Tauri release compilation (CI fast non-LTO)
+        if: needs.prepare-and-frontend.outputs.is_package != 'true'
         env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
         run: |
@@ -173,15 +250,15 @@ jobs:
           npm run tauri -- build --ci --no-bundle -- --locked
 
       - name: Build Windows NSIS installer
-        if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.is_package == 'true'
+        if: github.event_name != 'pull_request' && needs.prepare-and-frontend.outputs.is_package == 'true'
         env:
           CRAFTSHELF_MS_CLIENT_ID: ${{ secrets.CRAFTSHELF_MS_CLIENT_ID || vars.CRAFTSHELF_MS_CLIENT_ID || '' }}
           CRAFTSHELF_MS_AUTH_ENABLED: ${{ vars.CRAFTSHELF_MS_AUTH_ENABLED || 'false' }}
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
-          CRAFTSHELF_BUILD_VERSION: ${{ steps.pkg_mode.outputs.effective_version }}
-          CRAFTSHELF_BUILD_CHANNEL: ${{ steps.pkg_mode.outputs.release_channel }}
-          CRAFTSHELF_BUILD_COMMIT: ${{ steps.pkg_mode.outputs.build_commit }}
+          CRAFTSHELF_BUILD_VERSION: ${{ needs.prepare-and-frontend.outputs.effective_version }}
+          CRAFTSHELF_BUILD_CHANNEL: ${{ needs.prepare-and-frontend.outputs.release_channel }}
+          CRAFTSHELF_BUILD_COMMIT: ${{ needs.prepare-and-frontend.outputs.build_commit }}
         run: |
           $id = $env:CRAFTSHELF_MS_CLIENT_ID
           if ([string]::IsNullOrWhiteSpace($id)) {
@@ -203,7 +280,7 @@ jobs:
           npm run tauri -- build --ci --bundles nsis -- --locked
 
       - name: Stage unsigned binaries
-        if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.is_package == 'true'
+        if: github.event_name != 'pull_request' && needs.prepare-and-frontend.outputs.is_package == 'true'
         run: |
           $unsignedDir = Join-Path $env:RUNNER_TEMP "unsigned-binaries"
           if (Test-Path -LiteralPath $unsignedDir) {
@@ -227,7 +304,7 @@ jobs:
 
       - name: Upload unsigned binaries for packaging
         id: upload-unsigned-binaries
-        if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.is_package == 'true'
+        if: github.event_name != 'pull_request' && needs.prepare-and-frontend.outputs.is_package == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: craftshelf-unsigned-binaries
@@ -238,10 +315,10 @@ jobs:
 
   sign-and-package:
     name: Sign and package Windows assets
-    needs: build
+    needs: [prepare-and-frontend, verify-rust, build]
     if: >-
       github.event_name != 'pull_request' &&
-      needs.build.outputs.is_package == 'true' &&
+      needs.prepare-and-frontend.outputs.is_package == 'true' &&
       (
         github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'push' && (
@@ -250,14 +327,14 @@ jobs:
         ))
       )
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     environment: ${{ github.ref_type == 'tag' && 'release' || 'ci-release' }}
     defaults:
       run:
         shell: pwsh
     env:
-      EFFECTIVE_VERSION: ${{ needs.build.outputs.effective_version }}
-      IS_CI_RELEASE: ${{ needs.build.outputs.should_publish_ci }}
+      EFFECTIVE_VERSION: ${{ needs.prepare-and-frontend.outputs.effective_version }}
+      IS_CI_RELEASE: ${{ needs.prepare-and-frontend.outputs.should_publish_ci }}
       CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || github.repository }}
 
     steps:
@@ -366,9 +443,9 @@ jobs:
       - name: Sign update manifest
         if: github.event_name != 'pull_request'
         env:
-          RELEASE_CHANNEL: ${{ needs.build.outputs.release_channel }}
-          IS_STABLE_RELEASE: ${{ needs.build.outputs.is_stable_release }}
-          BUILD_COMMIT: ${{ needs.build.outputs.build_commit }}
+          RELEASE_CHANNEL: ${{ needs.prepare-and-frontend.outputs.release_channel }}
+          IS_STABLE_RELEASE: ${{ needs.prepare-and-frontend.outputs.is_stable_release }}
+          BUILD_COMMIT: ${{ needs.prepare-and-frontend.outputs.build_commit }}
           CRAFTSHELF_UPDATER_PRIVATE_KEY: ${{ secrets.CRAFTSHELF_UPDATER_PRIVATE_KEY || '' }}
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -496,9 +573,9 @@ jobs:
 
   publish-ci:
     name: Publish Rolling CI Pre-release (ci-latest)
-    needs: [build, sign-and-package]
+    needs: [prepare-and-frontend, sign-and-package]
     if: >-
-      needs.build.outputs.should_publish_ci == 'true' &&
+      needs.prepare-and-frontend.outputs.should_publish_ci == 'true' &&
       (
         (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')) ||
         (github.event_name == 'workflow_dispatch' && inputs.publish_ci_release == true)
@@ -534,7 +611,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          CI_VERSION: ${{ needs.build.outputs.ci_version }}
+          CI_VERSION: ${{ needs.prepare-and-frontend.outputs.ci_version }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
