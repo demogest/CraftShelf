@@ -123,6 +123,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
       - name: Install osv-scanner
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
@@ -137,12 +143,21 @@ jobs:
             --lockfile=src-tauri/Cargo.lock \
             --format=sarif \
             --output=osv-results.sarif
-          OSV_EXIT=$?
+          SARIF_EXIT=$?
+          osv-scanner scan source \
+            --lockfile=package-lock.json \
+            --lockfile=src-tauri/Cargo.lock \
+            --format=json \
+            --output=osv-results.json
+          JSON_EXIT=$?
           set -e
-          echo "osv_exit=${OSV_EXIT}" >> "${GITHUB_OUTPUT}"
-          if [ "${OSV_EXIT}" -ne 0 ] && [ "${OSV_EXIT}" -ne 1 ]; then
-            exit "${OSV_EXIT}"
+          if [ "${SARIF_EXIT}" -ne 0 ] && [ "${SARIF_EXIT}" -ne 1 ]; then
+            exit "${SARIF_EXIT}"
           fi
+          if [ "${JSON_EXIT}" -ne 0 ] && [ "${JSON_EXIT}" -ne 1 ]; then
+            exit "${JSON_EXIT}"
+          fi
+          echo "osv_exit=${JSON_EXIT}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload OSV SARIF results to GitHub Security
         if: hashFiles('osv-results.sarif') != ''
@@ -151,13 +166,45 @@ jobs:
           sarif_file: osv-results.sarif
           category: osv-scanner
 
-      - name: Report OSV findings and fail job
+      - name: Gate on real vulnerabilities (warn only on unmaintained notices)
         if: steps.osv.outputs.osv_exit == '1'
         run: |
-          osv-scanner scan source \
-            --lockfile=package-lock.json \
-            --lockfile=src-tauri/Cargo.lock
-          exit 1
+          node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("osv-results.json", "utf8"));
+            const isUnmaintainedOnly = (v) =>
+              (v?.aliases ?? []).length === 0 &&
+              (v?.database_specific?.informational === "unmaintained" ||
+                /\bis unmaintained\b/i.test(v?.summary ?? ""));
+            const blocking = [];
+            const warnings = [];
+            for (const res of report.results ?? []) {
+              const source = res?.source?.path ?? "unknown";
+              for (const pkgEntry of res.packages ?? []) {
+                const pkg = pkgEntry?.package ?? {};
+                const label = `${pkg.ecosystem ?? ""}:${pkg.name ?? ""}@${pkg.version ?? ""}`;
+                for (const v of pkgEntry.vulnerabilities ?? []) {
+                  const item = { id: v.id, label, source, summary: v.summary ?? "" };
+                  if (isUnmaintainedOnly(v)) {
+                    warnings.push(item);
+                  } else {
+                    blocking.push(item);
+                  }
+                }
+              }
+            }
+            for (const w of warnings) {
+              console.log(`::warning title=Unmaintained dependency (${w.id})::${w.label} (${w.source}) - ${w.summary}`);
+            }
+            if (blocking.length > 0) {
+              console.error(`Found ${blocking.length} blocking vulnerability finding(s):`);
+              for (const b of blocking) {
+                console.error(`- ${b.id} | ${b.label} (${b.source}): ${b.summary}`);
+              }
+              process.exit(1);
+            }
+            console.log(`No blocking vulnerabilities found (${warnings.length} unmaintained notice(s) emitted as warnings).`);
+          '
 
   dependency-review:
     name: PR Dependency Review

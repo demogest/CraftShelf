@@ -12,7 +12,9 @@ targets = [
 [advisories]
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "warn"
-unmaintained = "workspace"
+# Informational unmaintained notices are already surfaced by `cargo audit` warnings;
+# keep cargo-deny strict on real vulnerabilities, unsound crates, and unknown sources.
+unmaintained = "none"
 unsound = "workspace"
 ignore = [
     # Document any temporary upstream-blocked advisories with a reason:
