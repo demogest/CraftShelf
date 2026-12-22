@@ -1,5 +1,6 @@
 use crate::core::dep_resolver::exact_manifest_aliases;
 use crate::models::{ModDependency, ModInfo, ModLoader, PresetIssue, PresetModItem};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 const BUILTIN_DEP_IDS: &[&str] = &[
@@ -191,7 +192,243 @@ fn version(raw: &str) -> Option<Version<'_>> {
     })
 }
 
-fn matches_maven_interval(v: &Version<'_>, interval: &str) -> Option<bool> {
+#[derive(Debug, Clone)]
+enum MavenItem {
+    /// Leading-zero-stripped ASCII decimal digits (empty string represents 0).
+    Int(String),
+    /// Lowercased, alias-normalized qualifier token.
+    Str(String),
+    /// Nested item list introduced by `-` or digit/non-digit transitions.
+    List(Vec<MavenItem>),
+}
+
+/// Apache Maven `ComparableVersion` qualifier ordering:
+/// `alpha` < `beta` < `milestone` < `rc` < `snapshot` < `""` (release/ga/final) < `sp` < unknown (lexicographical).
+fn maven_comparable_qualifier(q: &str) -> (u8, &str) {
+    match q {
+        "alpha" => (0, ""),
+        "beta" => (1, ""),
+        "milestone" => (2, ""),
+        "rc" => (3, ""),
+        "snapshot" => (4, ""),
+        "" => (5, ""),
+        "sp" => (6, ""),
+        other => (7, other),
+    }
+}
+
+impl MavenItem {
+    fn zero() -> Self {
+        Self::Int(String::new())
+    }
+
+    fn int(raw: &str) -> Self {
+        Self::Int(raw.trim_start_matches('0').to_owned())
+    }
+
+    fn string(raw: &str, followed_by_digit: bool) -> Self {
+        let expanded = if followed_by_digit && raw.len() == 1 {
+            match raw {
+                "a" => "alpha",
+                "b" => "beta",
+                "m" => "milestone",
+                _ => raw,
+            }
+        } else {
+            raw
+        };
+        let normalized = match expanded {
+            "ga" | "final" | "release" => "",
+            "cr" => "rc",
+            other => other,
+        };
+        Self::Str(normalized.to_owned())
+    }
+
+    fn parse_token(is_digit: bool, raw: &str, followed_by_digit: bool) -> Self {
+        if is_digit {
+            Self::int(raw)
+        } else {
+            Self::string(raw, followed_by_digit)
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        match self {
+            Self::Int(digits) => digits.is_empty(),
+            Self::Str(s) => maven_comparable_qualifier(s).0 == 5,
+            Self::List(items) => items.is_empty(),
+        }
+    }
+
+    fn cmp_item(&self, other: Option<&Self>) -> Ordering {
+        match (self, other) {
+            (Self::Int(a), None) => {
+                if a.is_empty() {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (Self::Int(a), Some(Self::Int(b))) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Self::Int(_), Some(Self::Str(_) | Self::List(_))) => Ordering::Greater,
+
+            (Self::Str(a), None) => maven_comparable_qualifier(a).cmp(&(5, "")),
+            (Self::Str(_), Some(Self::Int(_) | Self::List(_))) => Ordering::Less,
+            (Self::Str(a), Some(Self::Str(b))) => {
+                maven_comparable_qualifier(a).cmp(&maven_comparable_qualifier(b))
+            }
+
+            (Self::List(a), None) => {
+                for item in a {
+                    let ord = item.cmp_item(None);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            }
+            (Self::List(_), Some(Self::Int(_))) => Ordering::Less,
+            (Self::List(_), Some(Self::Str(_))) => Ordering::Greater,
+            (Self::List(a), Some(Self::List(b))) => cmp_maven_lists(a, b),
+        }
+    }
+}
+
+fn cmp_maven_lists(a: &[MavenItem], b: &[MavenItem]) -> Ordering {
+    let mut ia = a.iter();
+    let mut ib = b.iter();
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (Some(l), r) => {
+                let ord = l.cmp_item(r);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(r)) => {
+                let ord = r.cmp_item(None).reverse();
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn normalize_maven_list(items: &mut Vec<MavenItem>) {
+    let mut i = items.len();
+    while i > 0 {
+        i -= 1;
+        if items[i].is_null() {
+            items.remove(i);
+        } else if !matches!(items[i], MavenItem::List(_)) {
+            break;
+        }
+    }
+}
+
+/// Apache Maven `ComparableVersion` used by Forge and NeoForge `DefaultArtifactVersion` / `VersionRange`.
+#[derive(Debug, Clone)]
+struct MavenVersion(Vec<MavenItem>);
+
+impl MavenVersion {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        // Reject unresolved placeholders or sentinel strings like "unknown" so missing
+        // metadata never causes false-positive version conflicts.
+        if trimmed.is_empty()
+            || trimmed.contains("${")
+            || !trimmed.bytes().any(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let lower = trimmed.to_lowercase();
+        let mut stack: Vec<Vec<MavenItem>> = vec![Vec::new()];
+        let mut is_digit = false;
+        let mut start = 0usize;
+
+        for (i, c) in lower.char_indices() {
+            if c == '.' {
+                let item = if i == start {
+                    MavenItem::zero()
+                } else {
+                    MavenItem::parse_token(is_digit, &lower[start..i], false)
+                };
+                stack.last_mut().unwrap().push(item);
+                start = i + 1;
+            } else if c == '-' {
+                let item = if i == start {
+                    MavenItem::zero()
+                } else {
+                    MavenItem::parse_token(is_digit, &lower[start..i], false)
+                };
+                stack.last_mut().unwrap().push(item);
+                start = i + 1;
+                stack.push(Vec::new());
+            } else if c.is_ascii_digit() {
+                if !is_digit && i > start {
+                    stack
+                        .last_mut()
+                        .unwrap()
+                        .push(MavenItem::string(&lower[start..i], true));
+                    start = i;
+                    stack.push(Vec::new());
+                }
+                is_digit = true;
+            } else {
+                if is_digit && i > start {
+                    stack
+                        .last_mut()
+                        .unwrap()
+                        .push(MavenItem::int(&lower[start..i]));
+                    start = i;
+                    stack.push(Vec::new());
+                }
+                is_digit = false;
+            }
+        }
+        if lower.len() > start {
+            stack.last_mut().unwrap().push(MavenItem::parse_token(
+                is_digit,
+                &lower[start..],
+                false,
+            ));
+        }
+
+        while stack.len() > 1 {
+            let mut child = stack.pop().unwrap();
+            normalize_maven_list(&mut child);
+            stack.last_mut().unwrap().push(MavenItem::List(child));
+        }
+        let mut root = stack.pop().unwrap();
+        normalize_maven_list(&mut root);
+        Some(Self(root))
+    }
+}
+
+impl Ord for MavenVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_maven_lists(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for MavenVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MavenVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for MavenVersion {}
+
+fn matches_maven_interval(v: &MavenVersion, interval: &str) -> Option<bool> {
     let interval = interval.trim();
     if !(interval.starts_with(['[', '(']) && interval.ends_with([']', ')'])) {
         return None;
@@ -201,24 +438,25 @@ fn matches_maven_interval(v: &Version<'_>, interval: &str) -> Option<bool> {
         if !(interval.starts_with('[') && interval.ends_with(']')) {
             return None;
         }
-        return Some(v == &version(bounds)?);
+        return Some(v == &MavenVersion::parse(bounds)?);
     };
     let above = lo.trim().is_empty()
         || if interval.starts_with('[') {
-            v >= &version(lo)?
+            v >= &MavenVersion::parse(lo)?
         } else {
-            v > &version(lo)?
+            v > &MavenVersion::parse(lo)?
         };
     let below = hi.trim().is_empty()
         || if interval.ends_with(']') {
-            v <= &version(hi)?
+            v <= &MavenVersion::parse(hi)?
         } else {
-            v < &version(hi)?
+            v < &MavenVersion::parse(hi)?
         };
     Some(above && below)
 }
 
-fn matches_maven_range_set(v: &Version<'_>, spec: &str) -> Option<bool> {
+fn matches_maven_range_set(actual: &str, spec: &str) -> Option<bool> {
+    let v = MavenVersion::parse(actual)?;
     let mut rest = spec.trim();
     if rest.is_empty() {
         return None;
@@ -232,7 +470,7 @@ fn matches_maven_range_set(v: &Version<'_>, spec: &str) -> Option<bool> {
         }
         let close = rest[1..].find([']', ')'])? + 1;
         let interval = &rest[..=close];
-        match matches_maven_interval(v, interval) {
+        match matches_maven_interval(&v, interval) {
             Some(true) => matched = true,
             Some(false) => {}
             None => had_unknown = true,
@@ -262,11 +500,12 @@ fn is_maven_soft_version(range: &str) -> bool {
         && !matches!(r, "x" | "X")
 }
 
-fn matches_clause(v: &Version<'_>, clause: &str) -> Option<bool> {
+fn matches_clause(actual: &str, clause: &str) -> Option<bool> {
     let clause = clause.trim();
     if clause.starts_with(['[', '(']) && clause.ends_with([']', ')']) {
-        return matches_maven_range_set(v, clause);
+        return matches_maven_range_set(actual, clause);
     }
+    let v = version(actual)?;
     let mut matched = false;
     for term in clause.split_whitespace() {
         if matches!(term, "*" | "x" | "X") {
@@ -281,15 +520,15 @@ fn matches_clause(v: &Version<'_>, clause: &str) -> Option<bool> {
             .or_else(|| raw.strip_suffix(".X"));
         let base = version(wildcard.unwrap_or(raw))?;
         let ok = match op {
-            ">=" => v >= &base,
-            ">" => v > &base,
-            "<=" => v <= &base,
-            "<" => v < &base,
+            ">=" => v >= base,
+            ">" => v > base,
+            "<=" => v <= base,
+            "<" => v < base,
             "" | "=" if wildcard.is_some() => {
                 let n = wildcard?.split('.').count();
                 v.numbers.get(..n)? == base.numbers.get(..n)?
             }
-            "=" | "" => v == &base,
+            "=" | "" => v == base,
             "^" | "~" => {
                 let count = raw.split(['-', '+']).next()?.split('.').count();
                 let prefix = if op == "~" {
@@ -301,7 +540,7 @@ fn matches_clause(v: &Version<'_>, clause: &str) -> Option<bool> {
                         .map(|i| i + 1)
                         .unwrap_or(count)
                 };
-                v >= &base && v.numbers[..prefix] == base.numbers[..prefix]
+                v >= base && v.numbers[..prefix] == base.numbers[..prefix]
             }
             _ => return None,
         };
@@ -314,10 +553,9 @@ fn matches_clause(v: &Version<'_>, clause: &str) -> Option<bool> {
 }
 
 pub(crate) fn version_matches(actual: &str, range: &str) -> Option<bool> {
-    let v = version(actual)?;
     let mut result = Some(false);
     for clause in range.split("||") {
-        match matches_clause(&v, clause) {
+        match matches_clause(actual, clause) {
             Some(true) => return Some(true),
             None => result = None,
             _ => {}
@@ -520,13 +758,27 @@ pub fn analyze_preset(preset_loader: &str, mods: &[PresetModItem]) -> Vec<Preset
                 .into_iter()
                 .filter_map(|alias| providers.get(&alias))
                 .flatten();
+            let dep_loader = dep
+                .loader
+                .as_deref()
+                .or_else(|| effective_loader_for_target(info, preset_loader, has_connector));
+            let uses_maven_range = dep_loader.is_some_and(|l| {
+                l.eq_ignore_ascii_case("forge") || l.eq_ignore_ascii_case("neoforge")
+            });
             for &(ver, target) in targets {
                 let source_hash = item.mod_hash.as_str();
                 let target_hash = target.mod_hash.as_str();
                 // Bare Maven versions are exact here. The soft requirement rule
                 // for positive dependencies would incorrectly match every version.
+                let matched = if uses_maven_range && is_maven_soft_version(range) {
+                    MavenVersion::parse(ver)
+                        .zip(MavenVersion::parse(range))
+                        .map(|(a, b)| a == b)
+                } else {
+                    version_matches(ver, range)
+                };
                 if source_hash == target_hash
-                    || (!matches!(range, "" | "*") && version_matches(ver, range) != Some(true))
+                    || (!matches!(range, "" | "*") && matched != Some(true))
                 {
                     continue;
                 }
@@ -690,5 +942,119 @@ mod tests {
         assert_eq!(without[0].kind, "loader_mismatch");
         mods[0].mod_info.supported_loaders.push(ModLoader::Neoforge);
         assert!(analyze_preset("neoforge", &mods).is_empty());
+    }
+
+    #[test]
+    fn forge_maven_ranges_match_build_multi_hyphen_and_loader_suffixes() {
+        // Real-world Forge 1.20.1 cases that previously caused false-positive blocking conflicts.
+        let mut applied_kubejs = item("applied_kubejs", "1.0.0", ModLoader::Forge);
+        applied_kubejs.mod_info.dependencies.push(ModDependency {
+            mod_id: "kubejs".into(),
+            kind: "depends".into(),
+            version_range: "[2001.6.5,)".into(),
+            mandatory: true,
+            loader: Some("forge".into()),
+        });
+        let mut extendedae_plus = item("extendedae_plus", "1.0.0", ModLoader::Forge);
+        extendedae_plus.mod_info.dependencies.push(ModDependency {
+            mod_id: "expatternprovider".into(),
+            kind: "depends".into(),
+            version_range: "[1.20-1.4.6-forge,)".into(),
+            mandatory: true,
+            loader: Some("forge".into()),
+        });
+        let mut kaleidoscope_liquor = item("kaleidoscope_world_liquor", "1.0.0", ModLoader::Forge);
+        kaleidoscope_liquor
+            .mod_info
+            .dependencies
+            .push(ModDependency {
+                mod_id: "kaleidoscope_tavern".into(),
+                kind: "depends".into(),
+                version_range: "[1.2.0,)".into(),
+                mandatory: true,
+                loader: Some("forge".into()),
+            });
+
+        let mods = [
+            applied_kubejs,
+            item("kubejs", "2001.6.5-build.26", ModLoader::Forge),
+            extendedae_plus,
+            item("expatternprovider", "1.20-1.4.22-forge", ModLoader::Forge),
+            kaleidoscope_liquor,
+            item(
+                "kaleidoscope_tavern",
+                "1.2.0-forge+mc1.20.1",
+                ModLoader::Forge,
+            ),
+        ];
+        let issues = analyze_preset("forge", &mods);
+        assert!(
+            issues.is_empty(),
+            "Maven-compatible Forge versions should not report version_conflict, got: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn maven_comparable_version_ordering_and_boundaries() {
+        // Unknown qualifiers sort after release in Maven ComparableVersion.
+        assert_eq!(
+            version_matches("2001.6.5-build.26", "[2001.6.5,)"),
+            Some(true)
+        );
+        assert_eq!(
+            version_matches("1.2.0-forge+mc1.20.1", "[1.2.0,)"),
+            Some(true)
+        );
+        assert_eq!(
+            version_matches("1.20-1.4.22-forge", "[1.20-1.4.6-forge,)"),
+            Some(true)
+        );
+        assert_eq!(
+            version_matches("1.20.1-2.3.4_5", "[1.20.1-2.3.4,)"),
+            Some(true)
+        );
+        assert_eq!(
+            version_matches("mc1.20.1-1.4.10", "[mc1.20.1-1.4.2,)"),
+            Some(true)
+        );
+        assert_eq!(version_matches("1.20.1.0.2", "[1.20.1.0.1,)"), Some(true));
+        assert_eq!(version_matches("1.2.0-sp1", "(1.2.0,)"), Some(true));
+        assert_eq!(version_matches("1.2.0-ga", "[1.2.0]"), Some(true));
+        assert_eq!(version_matches("1.2.0-FINAL", "[1.2.0]"), Some(true));
+        assert_eq!(version_matches("1.2.0-release", "[1.2.0]"), Some(true));
+        assert_eq!(version_matches("1.2.0-a2", "[1.2.0-alpha-1,)"), Some(true));
+        assert_eq!(version_matches("1.2.0-cr1", "[1.2.0-rc-1]"), Some(true));
+
+        // Known Maven pre-release qualifiers still sort before release.
+        for pre in [
+            "1.2.0-alpha.1",
+            "1.2.0-beta.2",
+            "1.2.0-m1",
+            "1.2.0-rc.1",
+            "1.2.0-SNAPSHOT",
+        ] {
+            assert_eq!(
+                version_matches(pre, "[1.2.0,)"),
+                Some(false),
+                "expected Maven pre-release {pre} < 1.2.0"
+            );
+        }
+        assert_eq!(
+            version_matches("2001.6.4-build.99", "[2001.6.5,)"),
+            Some(false)
+        );
+        assert_eq!(
+            version_matches("1.20-1.4.5-forge", "[1.20-1.4.6-forge,)"),
+            Some(false)
+        );
+        assert_eq!(version_matches("1.21.0", "[1.20.1,1.21)"), Some(false));
+
+        // Unknown / placeholder versions must not trigger false-positive conflicts.
+        assert_eq!(version_matches("unknown", "[1.2.0,)"), None);
+        assert_eq!(version_matches("${file.jarVersion}", "[1.2.0,)"), None);
+
+        // Fabric SemVer comparisons preserve SemVer pre-release semantics.
+        assert_eq!(version_matches("1.2.0-beta.1", ">=1.2.0"), Some(false));
+        assert_eq!(version_matches("1.2.0-forge", ">=1.2.0"), Some(false));
     }
 }

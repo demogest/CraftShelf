@@ -300,6 +300,9 @@ pub(crate) async fn download_market_modpack(
     let path = temp.path.join(&req.file_name);
     download_to_temp_file(job, &req.download_url, &path, expected, (1, 1)).await?;
     job.task.wait_if_paused().await?;
+    // Write verified market identity before preview so sync-candidate matching can use (source, project_id).
+    // The `.partial` marker stays on disk until commit, so interrupted sessions still sweep this directory.
+    fs::write(temp.path.join(".origin.json"), serde_json::to_vec(&req)?)?;
     let preview = tauri::async_runtime::spawn_blocking(move || {
         let _guard = storage.begin_write()?;
         crate::core::modpack::installer::preview_modpack(&db, &storage, &path)
@@ -308,8 +311,6 @@ pub(crate) async fn download_market_modpack(
     .map_err(|err| AppError::Other(format!("预览整合包异常: {err}")))??;
     job.commit().await?;
     fs::remove_file(marker)?;
-    // Keep verified market identity with the temporary archive through the preview dialog.
-    fs::write(temp.path.join(".origin.json"), serde_json::to_vec(&req)?)?;
     // The subsequent install command reads the preview's archive path.
     temp.keep();
     Ok(preview)
