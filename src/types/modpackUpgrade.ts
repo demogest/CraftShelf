@@ -47,6 +47,30 @@ export interface ModpackUpgradeRequest {
   overwriteConfigs: string[];
 }
 
+export type ModpackMatchReason =
+  | "project_id"
+  | "pack_name"
+  | "version_dir"
+  | "preset_name"
+  | "file_name";
+
+export interface ModpackSyncCandidate {
+  installedId: string;
+  presetId: string | null;
+  presetName: string | null;
+  versionDir: string | null;
+  versionName: string | null;
+  packName: string;
+  packVersion: string;
+  mcVersion: string;
+  loader: string;
+  source: string;
+  matchReason: ModpackMatchReason | string;
+  compatible: boolean;
+  incompatibilityReason: string | null;
+  updatedAt: string;
+}
+
 export interface ModpackUpgradeResult {
   snapshotId: string;
   addedMods: number;

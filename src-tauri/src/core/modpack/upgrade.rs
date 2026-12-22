@@ -2,13 +2,13 @@
 //! The same plan is checked again under the storage write locks before committing.
 use super::{
     archive::{is_disabled_jar_name, is_mod_jar_name},
-    detect::detect_and_parse_modpack,
+    detect::{detect_and_parse_modpack, strip_pack_extensions},
     installer, normalize_loader_kind,
     remote::{
         build_modpack_download_client, download_remote_file_verified, DownloadJob,
         DownloadVerifySpec,
     },
-    ParsedModpack,
+    sanitize_version_name, ParsedModpack,
 };
 use crate::{
     core::{
@@ -20,7 +20,9 @@ use crate::{
         Database,
     },
     error::{AppError, AppResult},
-    models::{CreatePresetInput, DownloadMarketModpackRequest, MarketVersionFile},
+    models::{
+        CreatePresetInput, DownloadMarketModpackRequest, MarketVersionFile, ModpackSyncCandidate,
+    },
 };
 use chrono::Utc;
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -164,6 +166,291 @@ pub(super) fn record_install(
     })
 }
 
+fn normalize_match_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_lowercase())
+    }
+}
+
+fn normalize_safe_name_key(raw: &str) -> Option<String> {
+    const EMPTY_SENTINEL: &str = "__craftshelf_empty_pack_name__";
+    let cleaned = sanitize_version_name(raw, EMPTY_SENTINEL);
+    if cleaned == EMPTY_SENTINEL {
+        None
+    } else {
+        normalize_match_key(&cleaned)
+    }
+}
+
+/// Strip common OS/browser duplicate download suffixes from a filename stem
+/// (e.g. `MyPack (1)`, `MyPack(2)`, `MyPack - Copy`, `MyPack - Copy (2)`, `MyPack - 副本`)
+/// so re-downloading a same-name archive still matches the installed modpack.
+fn strip_duplicate_copy_suffix(stem: &str) -> Option<String> {
+    let mut cur = stem.trim();
+    let mut stripped = false;
+
+    loop {
+        // Trailing `(1)`, ` (2)`, etc. (pure ASCII digits inside parentheses)
+        if let Some(without_close) = cur.strip_suffix(')') {
+            if let Some(open_idx) = without_close.rfind('(') {
+                let digits = &without_close[open_idx + 1..];
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    let prefix = without_close[..open_idx].trim_end();
+                    if !prefix.is_empty() {
+                        cur = prefix;
+                        stripped = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Trailing ` - 副本` (Windows Chinese copy)
+        if let Some(prefix) = cur.strip_suffix(" - 副本") {
+            let prefix = prefix.trim_end();
+            if !prefix.is_empty() {
+                cur = prefix;
+                stripped = true;
+                continue;
+            }
+        }
+        // Trailing ` - Copy` (Windows English copy, case-insensitive)
+        if cur.len() > " - copy".len() {
+            let split_at = cur.len() - " - copy".len();
+            if cur.is_char_boundary(split_at)
+                && cur[split_at..].eq_ignore_ascii_case(" - copy")
+            {
+                let prefix = cur[..split_at].trim_end();
+                if !prefix.is_empty() {
+                    cur = prefix;
+                    stripped = true;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    if stripped {
+        normalize_match_key(cur)
+    } else {
+        None
+    }
+}
+
+fn check_upgrade_compatibility(
+    base: &InstalledModpack,
+    parsed: &ParsedModpack,
+) -> Result<(), String> {
+    let base_loader = base.loader.as_deref().and_then(normalize_loader_kind);
+    let incoming_loader = parsed.loader.as_deref().and_then(normalize_loader_kind);
+    let mut reasons = Vec::new();
+    if let (Some(old_mc), Some(new_mc)) = (
+        base.mc_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        parsed
+            .mc_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if !old_mc.eq_ignore_ascii_case(new_mc) {
+            reasons.push(format!("MC {old_mc} → {new_mc}"));
+        }
+    }
+    match (base_loader.as_deref(), incoming_loader.as_deref()) {
+        (Some(old_loader), Some(new_loader)) if !old_loader.eq_ignore_ascii_case(new_loader) => {
+            reasons.push(format!("加载器 {old_loader} → {new_loader}"));
+        }
+        // A deployed vanilla game version has no mod loader installed, so syncing a
+        // loader-requiring modpack into it would leave the mods non-functional.
+        (None, Some(new_loader)) if base.version_dir.is_some() => {
+            reasons.push(format!("加载器 原版 → {new_loader}"));
+        }
+        _ => {}
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join("，"))
+    }
+}
+
+/// Find already-installed modpacks matching an incoming modpack archive (by verified
+/// marketplace project ID, pack name, deployed version folder name, linked preset name,
+/// or archive filename stem) so the import flow can offer seamless in-place sync/upgrade.
+pub(crate) fn find_matching_installed_modpacks(
+    db: &Database,
+    storage: &CasStorage,
+    pack_path: &Path,
+    parsed: &ParsedModpack,
+) -> AppResult<Vec<ModpackSyncCandidate>> {
+    let incoming_origin = origin(storage, pack_path);
+    let raw_name_key = normalize_match_key(&parsed.name);
+    let safe_name_key = normalize_safe_name_key(&parsed.name);
+    let file_stem = pack_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(strip_pack_extensions);
+    let file_stem_key = file_stem.as_deref().and_then(normalize_match_key);
+    let copy_stripped_stem_key = file_stem
+        .as_deref()
+        .and_then(strip_duplicate_copy_suffix);
+    let copy_stripped_safe_stem_key = copy_stripped_stem_key
+        .as_deref()
+        .and_then(normalize_safe_name_key);
+
+    let installed = db.list_installed_modpacks()?;
+    let mut ranked: Vec<(u8, ModpackSyncCandidate)> = Vec::new();
+
+    for pack in installed {
+        let version_name = pack.version_dir.as_deref().and_then(|d| {
+            Path::new(d)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        });
+        // Skip records whose deployed version directory was deleted outside CraftShelf.
+        if let Some(ref dir) = pack.version_dir {
+            if !Path::new(dir).is_dir() {
+                continue;
+            }
+        }
+        let preset_name = pack
+            .preset_id
+            .as_deref()
+            .and_then(|pid| db.get_preset_summary(pid).ok())
+            .map(|p| p.name);
+        if pack.version_dir.is_none() && preset_name.is_none() {
+            continue;
+        }
+
+        // Never match two different verified marketplace projects that happen to share a name.
+        if let (Some(ref m), Some(base_source), Some(base_project)) = (
+            &incoming_origin,
+            pack.source.as_deref().filter(|s| !s.is_empty()),
+            pack.project_id.as_deref().filter(|p| !p.is_empty()),
+        ) {
+            if base_source != m.source.as_str() || base_project != m.project_id.as_str() {
+                continue;
+            }
+        }
+
+        let installed_pack_key = normalize_match_key(&pack.pack_name);
+        let installed_safe_pack_key = normalize_safe_name_key(&pack.pack_name);
+        let version_dir_key = version_name.as_deref().and_then(normalize_match_key);
+        let preset_name_key = preset_name.as_deref().and_then(normalize_match_key);
+
+        let same_project = incoming_origin.as_ref().is_some_and(|m| {
+            pack.source.as_deref() == Some(m.source.as_str())
+                && pack
+                    .project_id
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    == Some(m.project_id.as_str())
+        });
+        let matches_any = |target: &Option<String>, candidates: &[&Option<String>]| -> bool {
+            let Some(t) = target.as_deref() else {
+                return false;
+            };
+            candidates.iter().any(|c| c.as_deref() == Some(t))
+        };
+
+        let matched = if same_project {
+            Some((0u8, "project_id"))
+        } else if matches_any(&installed_pack_key, &[&raw_name_key, &safe_name_key])
+            || matches_any(&installed_safe_pack_key, &[&raw_name_key, &safe_name_key])
+        {
+            Some((1u8, "pack_name"))
+        } else if matches_any(&version_dir_key, &[&safe_name_key, &raw_name_key]) {
+            Some((2u8, "version_dir"))
+        } else if matches_any(&preset_name_key, &[&raw_name_key, &safe_name_key]) {
+            Some((3u8, "preset_name"))
+        } else if matches_any(
+            &file_stem_key,
+            &[
+                &installed_pack_key,
+                &installed_safe_pack_key,
+                &version_dir_key,
+                &preset_name_key,
+            ],
+        ) {
+            Some((4u8, "file_name"))
+        } else if matches_any(
+            &copy_stripped_stem_key,
+            &[
+                &installed_pack_key,
+                &installed_safe_pack_key,
+                &version_dir_key,
+                &preset_name_key,
+            ],
+        ) || matches_any(
+            &copy_stripped_safe_stem_key,
+            &[
+                &installed_pack_key,
+                &installed_safe_pack_key,
+                &version_dir_key,
+                &preset_name_key,
+            ],
+        ) {
+            Some((5u8, "file_name"))
+        } else {
+            None
+        };
+
+        let Some((rank, match_reason)) = matched else {
+            continue;
+        };
+
+        let compat = check_upgrade_compatibility(&pack, parsed);
+        let (compatible, incompatibility_reason) = match compat {
+            Ok(()) => (true, None),
+            Err(reason) => (false, Some(reason)),
+        };
+        let normalized_loader = pack
+            .loader
+            .as_deref()
+            .and_then(normalize_loader_kind)
+            .or_else(|| pack.loader.clone())
+            .unwrap_or_default();
+
+        ranked.push((
+            rank,
+            ModpackSyncCandidate {
+                installed_id: pack.id,
+                preset_id: pack.preset_id,
+                preset_name,
+                version_dir: pack.version_dir,
+                version_name,
+                pack_name: pack.pack_name,
+                pack_version: pack.pack_version,
+                mc_version: pack.mc_version.unwrap_or_default(),
+                loader: normalized_loader,
+                source: pack.source.unwrap_or_else(|| "local".to_string()),
+                match_reason: match_reason.to_string(),
+                compatible,
+                incompatibility_reason,
+                updated_at: pack.updated_at,
+            },
+        ));
+    }
+
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        b.compatible
+            .cmp(&a.compatible)
+            .then_with(|| rank_a.cmp(rank_b))
+            .then_with(|| b.version_dir.is_some().cmp(&a.version_dir.is_some()))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.installed_id.cmp(&b.installed_id))
+    });
+
+    Ok(ranked.into_iter().map(|(_, c)| c).collect())
+}
+
 pub async fn check_modpack_upstream_update(
     scheduler: &crate::core::download_scheduler::DownloadScheduler,
     db: &Database,
@@ -250,18 +537,10 @@ async fn stage(
         .set_progress(0, 100, "正在解析升级包", Some("prepare".into()), None, None);
     let archive_hash = CasStorage::hash_file(path)?.0;
     let parsed = detect_and_parse_modpack(path)?;
-    let loader = parsed.loader.as_deref().and_then(normalize_loader_kind);
-    for (old, new) in [
-        (&base.mc_version, &parsed.mc_version),
-        (&base.loader, &loader),
-    ] {
-        if let (Some(a), Some(b)) = (old, new) {
-            if !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b) {
-                return Err(AppError::InvalidInput(format!(
-                    "游戏版本或加载器不兼容：{a} → {b}"
-                )));
-            }
-        }
+    if let Err(reason) = check_upgrade_compatibility(base, &parsed) {
+        return Err(AppError::InvalidInput(format!(
+            "游戏版本或加载器不兼容：{reason}"
+        )));
     }
     // The existing startup sweep removes abandoned previews after an interrupted session.
     let _pending = storage.reserve_install()?;
@@ -392,7 +671,7 @@ async fn stage(
     pack.mod_baseline_json = serde_json::to_string(&mods)?;
     pack.override_baseline_json = serde_json::to_string(&overrides)?;
     if let Some(m) = origin(storage, path) {
-        if base.project_id.is_some()
+        if base.project_id.as_deref().is_some_and(|p| !p.is_empty())
             && (base.project_id.as_ref() != Some(&m.project_id)
                 || base.source.as_ref() != Some(&m.source))
         {
@@ -1402,6 +1681,14 @@ pub(crate) fn apply_modpack_upgrade(
             }
         }
     }
+    job.task.set_progress(
+        35,
+        100,
+        "正在入库目标模组文件",
+        Some("store".into()),
+        None,
+        None,
+    );
     for m in &plan.current {
         if !db.mod_exists(&m.sha256)? || !storage.blob_path(&m.sha256)?.is_file() {
             let dir = root.ok_or_else(|| AppError::NotFound(m.file_name.clone()))?;
@@ -1419,6 +1706,14 @@ pub(crate) fn apply_modpack_upgrade(
             store_mod(db, storage, m, &target.storage.verify_blob(&m.sha256)?)?;
         }
     }
+    job.task.set_progress(
+        65,
+        100,
+        "正在创建快照并同步文件",
+        Some("apply".into()),
+        None,
+        None,
+    );
     // Version-only installs acquire a linked preset on their first upgrade.
     let pid = if let Some(pid) = &base.preset_id {
         pid.clone()
@@ -1488,6 +1783,14 @@ pub(crate) fn apply_modpack_upgrade(
             write_mods(&tx, &pid, &plan.desired, &target.pack.updated_at)?;
             write_pack(&tx, &target.pack)?;
             journal.committing()?;
+            job.task.set_progress(
+                95,
+                100,
+                "正在提交升级记录",
+                Some("commit".into()),
+                None,
+                None,
+            );
             tx.commit()?;
             Ok(())
         });
@@ -2328,5 +2631,286 @@ mod tests {
         let preview = f.preview();
         f.apply(preview, false).unwrap();
         assert_eq!(f.read("config/safe.txt"), "target");
+    }
+
+    #[test]
+    fn preview_detects_matching_installed_pack_and_classifies_compatibility() {
+        let f = Fixture::new();
+        // Same pack name & compatible MC/loader -> matched as compatible pack_name candidate
+        let preview = installer::preview_modpack(&f.db, &f.storage, &f.pack).unwrap();
+        assert_eq!(preview.matching_installed_packs.len(), 1);
+        let c = &preview.matching_installed_packs[0];
+        assert_eq!(c.installed_id, f.base.id);
+        assert_eq!(c.match_reason, "pack_name");
+        assert!(c.compatible);
+        assert!(c.incompatibility_reason.is_none());
+        assert_eq!(c.pack_version, "1");
+        assert_eq!(c.version_name.as_deref(), Some("game"));
+        assert_eq!(c.preset_name.as_deref(), Some("Example"));
+
+        // Same pack name but incompatible MC version -> still surfaced with compatible=false
+        let incompat_pack = f._tmp.path().join("example-1.21.mrpack");
+        let incompat_index = serde_json::json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "3",
+            "name": "Example",
+            "files": [],
+            "dependencies": {"minecraft": "1.21.1", "neoforge": "21.1.0"}
+        })
+        .to_string();
+        fs::write(
+            &incompat_pack,
+            zip(&[("modrinth.index.json", incompat_index.as_bytes())]),
+        )
+        .unwrap();
+        let incompat_preview =
+            installer::preview_modpack(&f.db, &f.storage, &incompat_pack).unwrap();
+        assert_eq!(incompat_preview.matching_installed_packs.len(), 1);
+        let ic = &incompat_preview.matching_installed_packs[0];
+        assert!(!ic.compatible);
+        let reason = ic.incompatibility_reason.as_deref().unwrap_or("");
+        assert!(reason.contains("1.20.1"));
+        assert!(reason.contains("1.21.1"));
+        assert!(reason.contains("fabric"));
+        assert!(reason.contains("neoforge"));
+    }
+
+    #[test]
+    fn matching_covers_version_dir_file_stem_market_origin_and_skips_deleted_dir() {
+        let f = Fixture::new();
+
+        // 1. Generic zip named after custom deployed version folder ("game.zip") matches via version_dir
+        let by_ver_dir = f._tmp.path().join("game.zip");
+        fs::write(&by_ver_dir, zip(&[("mods/added.jar", &jar("added", "1"))])).unwrap();
+        let parsed_dir = detect_and_parse_modpack(&by_ver_dir).unwrap();
+        let matches =
+            find_matching_installed_modpacks(&f.db, &f.storage, &by_ver_dir, &parsed_dir).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].installed_id, f.base.id);
+        assert_eq!(matches[0].match_reason, "version_dir");
+        assert!(matches[0].compatible);
+
+        // 2. Archive filename matches installed pack_name even if manifest name changed
+        let by_file_stem = f._tmp.path().join("Example.mrpack");
+        let renamed_index = serde_json::json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "2.1",
+            "name": "Example Reloaded",
+            "files": [],
+            "dependencies": {"minecraft": "1.20.1", "fabric-loader": "0.16.0"}
+        })
+        .to_string();
+        fs::write(
+            &by_file_stem,
+            zip(&[("modrinth.index.json", renamed_index.as_bytes())]),
+        )
+        .unwrap();
+        let parsed_stem = detect_and_parse_modpack(&by_file_stem).unwrap();
+        let stem_matches =
+            find_matching_installed_modpacks(&f.db, &f.storage, &by_file_stem, &parsed_stem)
+                .unwrap();
+        assert_eq!(stem_matches.len(), 1);
+        assert_eq!(stem_matches[0].match_reason, "file_name");
+
+        // 3. Verified market origin: matching project_id takes priority, different project_id is excluded
+        let mut market_base = f.base.clone();
+        market_base.source = Some("modrinth".into());
+        market_base.project_id = Some("proj-alpha".into());
+        f.db.upsert_installed_modpack(&market_base).unwrap();
+
+        let tmp_market_dir = f.storage.data_dir().join("tmp_modpacks").join("job-1");
+        fs::create_dir_all(&tmp_market_dir).unwrap();
+        let market_file = tmp_market_dir.join("totally-different-name.mrpack");
+        fs::write(
+            &market_file,
+            zip(&[("modrinth.index.json", renamed_index.as_bytes())]),
+        )
+        .unwrap();
+        let same_origin = DownloadMarketModpackRequest {
+            source: "modrinth".into(),
+            project_id: "proj-alpha".into(),
+            version_id: "v2".into(),
+            file_name: "totally-different-name.mrpack".into(),
+            download_url: "https://example.invalid/pack.mrpack".into(),
+        };
+        fs::write(
+            tmp_market_dir.join(".origin.json"),
+            serde_json::to_vec(&same_origin).unwrap(),
+        )
+        .unwrap();
+        let parsed_market = detect_and_parse_modpack(&market_file).unwrap();
+        let origin_matches =
+            find_matching_installed_modpacks(&f.db, &f.storage, &market_file, &parsed_market)
+                .unwrap();
+        assert_eq!(origin_matches.len(), 1);
+        assert_eq!(origin_matches[0].match_reason, "project_id");
+
+        // Different project_id with the SAME display name ("Example") must NOT match proj-alpha
+        let same_name_other_proj = tmp_market_dir.join("Example.mrpack");
+        fs::copy(&f.pack, &same_name_other_proj).unwrap();
+        let other_origin = DownloadMarketModpackRequest {
+            source: "modrinth".into(),
+            project_id: "proj-beta".into(),
+            version_id: "v1".into(),
+            file_name: "Example.mrpack".into(),
+            download_url: "https://example.invalid/other.mrpack".into(),
+        };
+        fs::write(
+            tmp_market_dir.join(".origin.json"),
+            serde_json::to_vec(&other_origin).unwrap(),
+        )
+        .unwrap();
+        let parsed_other = detect_and_parse_modpack(&same_name_other_proj).unwrap();
+        let blocked = find_matching_installed_modpacks(
+            &f.db,
+            &f.storage,
+            &same_name_other_proj,
+            &parsed_other,
+        )
+        .unwrap();
+        assert!(blocked.is_empty());
+
+        // 4. If the deployed version directory was deleted on disk, the stale record is skipped
+        fs::remove_dir_all(&f.root).unwrap();
+        let parsed_pack = detect_and_parse_modpack(&f.pack).unwrap();
+        let after_delete =
+            find_matching_installed_modpacks(&f.db, &f.storage, &f.pack, &parsed_pack).unwrap();
+        assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn matching_ranks_compatible_deployed_and_newer_candidates_first() {
+        let f = Fixture::new();
+
+        // Add a preset-only installed record for the same pack name (compatible)
+        let preset_only = f
+            .db
+            .create_preset(&CreatePresetInput {
+                name: "Example Preset Only".into(),
+                mc_version: "1.20.1".into(),
+                loader: "fabric".into(),
+                description: String::new(),
+                accent_color: "#10B981".into(),
+            })
+            .unwrap();
+        let mut preset_row = f.base.clone();
+        preset_row.id = "pack-preset-only".into();
+        preset_row.preset_id = Some(preset_only.id);
+        preset_row.version_dir = None;
+        preset_row.updated_at = "2099-01-01T00:00:00Z".into();
+        f.db.upsert_installed_modpack(&preset_row).unwrap();
+
+        // Add an incompatible deployed record for the same pack name (MC 1.21.1)
+        let incompat_dir = f._tmp.path().join("game-121");
+        fs::create_dir_all(&incompat_dir).unwrap();
+        let mut incompat_row = f.base.clone();
+        incompat_row.id = "pack-incompat".into();
+        incompat_row.preset_id = None;
+        incompat_row.version_dir = Some(incompat_dir.to_string_lossy().into_owned());
+        incompat_row.mc_version = Some("1.21.1".into());
+        incompat_row.updated_at = "2099-02-01T00:00:00Z".into();
+        f.db.upsert_installed_modpack(&incompat_row).unwrap();
+
+        let parsed = detect_and_parse_modpack(&f.pack).unwrap();
+        let ranked = find_matching_installed_modpacks(&f.db, &f.storage, &f.pack, &parsed).unwrap();
+        assert_eq!(ranked.len(), 3);
+        // 1st: compatible + deployed version_dir (f.base)
+        assert_eq!(ranked[0].installed_id, f.base.id);
+        assert!(ranked[0].compatible);
+        assert!(ranked[0].version_dir.is_some());
+        // 2nd: compatible + preset-only
+        assert_eq!(ranked[1].installed_id, "pack-preset-only");
+        assert!(ranked[1].compatible);
+        assert!(ranked[1].version_dir.is_none());
+        // 3rd: incompatible deployed
+        assert_eq!(ranked[2].installed_id, "pack-incompat");
+        assert!(!ranked[2].compatible);
+    }
+
+    #[test]
+    fn matching_handles_browser_duplicate_copy_suffixes_and_exact_priority() {
+        let f = Fixture::new();
+
+        for copy_name in [
+            "Example (1).zip",
+            "Example(2).zip",
+            "Example - Copy.zip",
+            "Example - Copy (3).zip",
+            "Example - 副本.zip",
+            "Example - 副本 (2).zip",
+        ] {
+            let copy_path = f._tmp.path().join(copy_name);
+            fs::write(&copy_path, zip(&[("mods/added.jar", &jar("added", "1"))])).unwrap();
+            let parsed = detect_and_parse_modpack(&copy_path).unwrap();
+            let matches =
+                find_matching_installed_modpacks(&f.db, &f.storage, &copy_path, &parsed).unwrap();
+            assert_eq!(matches.len(), 1, "expected match for {copy_name}");
+            assert_eq!(matches[0].installed_id, f.base.id);
+            assert_eq!(matches[0].match_reason, "file_name");
+        }
+
+        // Parenthesized non-digit versions like `Example (1.20.1).zip` must NOT match as copy suffix
+        let ver_paren = f._tmp.path().join("Example (1.20.1).zip");
+        fs::write(&ver_paren, zip(&[("mods/added.jar", &jar("added", "1"))])).unwrap();
+        let parsed_ver = detect_and_parse_modpack(&ver_paren).unwrap();
+        assert!(
+            find_matching_installed_modpacks(&f.db, &f.storage, &ver_paren, &parsed_ver)
+                .unwrap()
+                .is_empty()
+        );
+
+        // If an installed pack is literally named "Example (1)", exact match ranks ahead of "Example"
+        let exact_dir = f._tmp.path().join("example-1");
+        fs::create_dir_all(&exact_dir).unwrap();
+        let mut exact_row = f.base.clone();
+        exact_row.id = "pack-exact-copy-name".into();
+        exact_row.preset_id = None;
+        exact_row.version_dir = Some(exact_dir.to_string_lossy().into_owned());
+        exact_row.pack_name = "Example (1)".into();
+        f.db.upsert_installed_modpack(&exact_row).unwrap();
+
+        let copy_path = f._tmp.path().join("Example (1).zip");
+        let parsed = detect_and_parse_modpack(&copy_path).unwrap();
+        let matches =
+            find_matching_installed_modpacks(&f.db, &f.storage, &copy_path, &parsed).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].installed_id, "pack-exact-copy-name");
+        assert_eq!(matches[0].match_reason, "pack_name");
+        assert_eq!(matches[1].installed_id, f.base.id);
+        assert_eq!(matches[1].match_reason, "file_name");
+    }
+
+    #[test]
+    fn compatibility_rejects_modded_pack_into_deployed_vanilla_and_safe_name_ignores_empty() {
+        let f = Fixture::new();
+
+        // Deployed vanilla base (loader = None) must NOT be compatible with Fabric incoming pack
+        let mut vanilla_base = f.base.clone();
+        vanilla_base.loader = None;
+        f.db.upsert_installed_modpack(&vanilla_base).unwrap();
+
+        let preview = installer::preview_modpack(&f.db, &f.storage, &f.pack).unwrap();
+        assert_eq!(preview.matching_installed_packs.len(), 1);
+        assert!(!preview.matching_installed_packs[0].compatible);
+        let reason = preview.matching_installed_packs[0]
+            .incompatibility_reason
+            .as_deref()
+            .unwrap_or("");
+        assert!(reason.contains("原版"));
+        assert!(reason.contains("fabric"));
+
+        // Direct preview_modpack_upgrade (which calls stage()) must also reject it consistently
+        let job = DownloadJob::test(f.storage.data_dir());
+        let err = preview_modpack_upgrade(&job, &f.db, &f.storage, &vanilla_base.id, &f.pack)
+            .err()
+            .expect("expected vanilla -> fabric incompatibility error");
+        assert!(err.to_string().contains("原版"));
+
+        // Empty/dot-only names must never sanitize to "Pack_" and match a pack named "Pack_"
+        assert_eq!(normalize_safe_name_key(""), None);
+        assert_eq!(normalize_safe_name_key("..."), None);
+        assert_eq!(normalize_safe_name_key("Pack_"), Some("pack_".to_string()));
     }
 }

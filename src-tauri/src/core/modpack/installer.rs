@@ -137,6 +137,8 @@ pub fn preview_modpack(
 
     let has_cf_key = get_curseforge_api_key(db)?.is_some();
     let needs_curseforge_key = cf_remote_count > 0 && !has_cf_key;
+    let matching_installed_packs =
+        super::upgrade::find_matching_installed_modpacks(db, storage, pack_path, &parsed)?;
 
     let mut warnings = parsed.warnings;
     if shadowed_by_bundled > 0 {
@@ -176,6 +178,7 @@ pub fn preview_modpack(
         needs_curseforge_key,
         warnings,
         mods: mods_preview,
+        matching_installed_packs,
     })
 }
 

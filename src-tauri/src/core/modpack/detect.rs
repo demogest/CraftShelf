@@ -112,7 +112,7 @@ pub fn detect_and_parse_modpack(pack_path: &Path) -> AppResult<ParsedModpack> {
     ))
 }
 
-fn strip_pack_extensions(file_name: &str) -> String {
+pub(crate) fn strip_pack_extensions(file_name: &str) -> String {
     let lower = file_name.to_ascii_lowercase();
     for ext in [".mcpreset.zip", ".mrpack", ".zip"] {
         if lower.ends_with(ext) && file_name.len() > ext.len() {

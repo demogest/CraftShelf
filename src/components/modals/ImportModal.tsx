@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -17,6 +18,8 @@ import {
   Loader2,
   Package,
   Play,
+  RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Terminal,
@@ -40,10 +43,18 @@ import {
   getManualModKey,
   reconcileManualModCompletion,
 } from "../../utils/modpackOutcome";
+import {
+  collectConflictingVersionNames,
+  formatVersionTransition,
+  getMatchReasonLabel,
+  partitionSyncCandidates,
+  suggestNonConflictingVersionName,
+} from "../../utils/modpackSync";
 import { Tooltip } from "../ui/Tooltip";
 
 interface ImportModalProps {
   preview: ModpackPreview;
+  forceFreshImport?: boolean;
   onClose: () => void;
 }
 
@@ -75,9 +86,10 @@ function formatElapsedClock(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
-export function ImportModal({ preview, onClose }: ImportModalProps) {
+export function ImportModal({ preview, forceFreshImport = false, onClose }: ImportModalProps) {
   const config = useAppStore((s) => s.config);
   const gameRoots = useAppStore((s) => s.gameRoots);
+  const installedVersions = useAppStore((s) => s.installedVersions);
   const progress = useAppStore((s) => s.progress);
   const progressStartedAt = useAppStore((s) => s.progressStartedAt);
   const progressLastUpdatedAt = useAppStore((s) => s.progressLastUpdatedAt);
@@ -88,6 +100,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const installModpack = useAppStore((s) => s.installModpack);
   const cancelModpackInstall = useAppStore((s) => s.cancelModpackInstall);
   const completeManualModpackMods = useAppStore((s) => s.completeManualModpackMods);
+  const openModpackUpgrade = useAppStore((s) => s.openModpackUpgrade);
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const openSettings = useAppStore((s) => s.openSettings);
   const openInstallJavaModal = useAppStore((s) => s.openInstallJavaModal);
@@ -99,7 +112,23 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   const activeRoot =
     gameRoots.find((r) => r.id === config?.activeGameRootId) ?? gameRoots[0] ?? null;
 
-  const [mode, setMode] = useState<"deploy_version" | "preset_only">("deploy_version");
+  const {
+    compatible: compatibleMatches,
+    incompatible: incompatibleMatches,
+    bestCompatible,
+  } = useMemo(
+    () => partitionSyncCandidates(preview.matchingInstalledPacks),
+    [preview.matchingInstalledPacks],
+  );
+  const hasCompatibleMatch = compatibleMatches.length > 0;
+
+  const [mode, setMode] = useState<"sync_upgrade" | "deploy_version" | "preset_only">(
+    !forceFreshImport && hasCompatibleMatch ? "sync_upgrade" : "deploy_version",
+  );
+  const [selectedSyncId, setSelectedSyncId] = useState<string>(bestCompatible?.installedId ?? "");
+  const [hasAnyInstalledModpacks, setHasAnyInstalledModpacks] = useState<boolean>(
+    (preview.matchingInstalledPacks?.length ?? 0) > 0,
+  );
   const [selectedRootPath, setSelectedRootPath] = useState<string>(activeRoot?.path ?? "");
   const [versionName, setVersionName] = useState<string>(preview.name);
   const [mcVersion, setMcVersion] = useState<string>(preview.mcVersion);
@@ -185,6 +214,63 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
   }, [activeRoot?.path, selectedRootPath]);
 
   useEffect(() => {
+    if (hasCompatibleMatch) {
+      setHasAnyInstalledModpacks(true);
+      return;
+    }
+    let active = true;
+    api
+      .listInstalledModpacks()
+      .then((rows) => {
+        if (active) setHasAnyInstalledModpacks(rows.length > 0);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [hasCompatibleMatch]);
+
+  const selectedSyncCandidate = useMemo(
+    () =>
+      compatibleMatches.find((c) => c.installedId === selectedSyncId) ?? bestCompatible ?? null,
+    [compatibleMatches, selectedSyncId, bestCompatible],
+  );
+
+  const existingVersionNamesInRoot = useMemo(
+    () =>
+      collectConflictingVersionNames(
+        installedVersions,
+        preview.matchingInstalledPacks,
+        selectedRootPath,
+      ),
+    [installedVersions, selectedRootPath, preview.matchingInstalledPacks],
+  );
+
+  const versionNameConflict = useMemo(() => {
+    const trimmed = versionName.trim().toLowerCase();
+    if (!trimmed) return false;
+    return existingVersionNamesInRoot.some((n) => n.trim().toLowerCase() === trimmed);
+  }, [versionName, existingVersionNamesInRoot]);
+
+  const suggestedFreshVersionName = useMemo(
+    () =>
+      suggestNonConflictingVersionName(
+        versionName || preview.name,
+        mcVersion || preview.mcVersion,
+        preview.packVersion,
+        existingVersionNamesInRoot,
+      ),
+    [
+      versionName,
+      preview.name,
+      mcVersion,
+      preview.mcVersion,
+      preview.packVersion,
+      existingVersionNamesInRoot,
+    ],
+  );
+
+  useEffect(() => {
     if (!showEnvEditor || remoteMcList.length > 0) return;
     let cancelled = false;
     api
@@ -239,7 +325,15 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
     }
   }, [addonsBundle, loaderKind]);
 
-  const loaderStyle = getLoaderStyle(loaderKind || "unknown");
+  const displayMcVersion = mode === "sync_upgrade" ? preview.mcVersion : mcVersion;
+  const displayLoaderKind =
+    mode === "sync_upgrade"
+      ? preview.loader === "forge-legacy"
+        ? "forge"
+        : preview.loader
+      : loaderKind;
+  const displayLoaderVersion = mode === "sync_upgrade" ? preview.loaderVersion : loaderVersion;
+  const loaderStyle = getLoaderStyle(displayLoaderKind || "unknown");
 
   const handlePickGameRoot = async () => {
     const picked = await api.pickFolder("选择 .minecraft 游戏根目录");
@@ -263,7 +357,40 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
     }
   };
 
+  const handleStartSyncUpgrade = () => {
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再同步更新整合包");
+      return;
+    }
+    if (!selectedSyncCandidate) {
+      pushToast("error", "请选择要同步更新的已安装整合包");
+      return;
+    }
+    openModpackUpgrade({
+      installedId: selectedSyncCandidate.installedId,
+      packPath: preview.filePath,
+      autoPreview: true,
+      sourcePreview: preview,
+    });
+  };
+
+  const handleOpenManualUpgrade = () => {
+    if (migrationPendingRestart) {
+      pushToast("info", "数据目录已迁移，请先重启应用后再同步更新整合包");
+      return;
+    }
+    openModpackUpgrade({
+      packPath: preview.filePath,
+      autoPreview: false,
+      sourcePreview: preview,
+    });
+  };
+
   const handleStartInstall = async () => {
+    if (mode === "sync_upgrade") {
+      handleStartSyncUpgrade();
+      return;
+    }
     if (mode === "deploy_version") {
       if (!selectedRootPath.trim()) {
         pushToast("error", "请先选择或创建一个 .minecraft 游戏根目录");
@@ -960,8 +1087,26 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
               <div
                 role="tablist"
                 aria-label="导入方式"
-                className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs"
+                className={`grid gap-1 p-1 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs ${
+                  hasCompatibleMatch ? "grid-cols-3" : "grid-cols-2"
+                }`}
               >
+                {hasCompatibleMatch && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === "sync_upgrade"}
+                    onClick={() => setMode("sync_upgrade")}
+                    className={`flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg font-medium transition-colors ${
+                      mode === "sync_upgrade"
+                        ? "bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">同步更新已有（推荐）</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="tab"
@@ -973,8 +1118,10 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <Gamepad2 className="w-3.5 h-3.5" />
-                  一键部署游玩（推荐）
+                  <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {hasCompatibleMatch ? "新建独立版本" : "一键部署游玩（推荐）"}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -987,86 +1134,233 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <Layers className="w-3.5 h-3.5" />
-                  仅导入为模组预设
+                  <Layers className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {hasCompatibleMatch ? "仅导入为新预设" : "仅导入为模组预设"}
+                  </span>
                 </button>
               </div>
 
-              {/* Name & Target Root */}
-              <div
-                className={
-                  mode === "deploy_version"
-                    ? "grid grid-cols-1 sm:grid-cols-2 gap-3"
-                    : "grid grid-cols-1 gap-3"
-                }
-              >
-                <div className="field">
-                  <label htmlFor="import-pack-name" className="field-label">
-                    {mode === "deploy_version" ? "独立版本名称" : "预设名称"}
-                  </label>
-                  <input
-                    id="import-pack-name"
-                    type="text"
-                    value={versionName}
-                    onChange={(e) => setVersionName(e.target.value)}
-                    placeholder={preview.name}
-                    className="input"
-                  />
-                </div>
+              {/* Sync Upgrade Mode Panel */}
+              {mode === "sync_upgrade" && selectedSyncCandidate ? (
+                <div className="space-y-3">
+                  <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <ArrowUpCircle className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5 flex-wrap">
+                            <span>检测到已安装的同名整合包</span>
+                            <span className="badge badge-accent text-[10px]">
+                              {getMatchReasonLabel(selectedSyncCandidate.matchReason)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                            将对比新旧基线与当前本地文件，原地同步新增、更新与移除的模组及配置。
+                          </p>
+                        </div>
+                      </div>
+                    </div>
 
-                {mode === "deploy_version" && (
-                  <div className="field">
-                    <label htmlFor="import-game-root" className="field-label">
-                      目标游戏根目录 (.minecraft)
-                    </label>
-                    {gameRoots.length > 0 ? (
-                      <select
-                        id="import-game-root"
-                        value={selectedRootPath}
-                        onChange={(e) => setSelectedRootPath(e.target.value)}
+                    {compatibleMatches.length > 1 && (
+                      <div className="field">
+                        <label htmlFor="import-sync-target" className="field-label text-[11px]">
+                          选择要同步更新的已安装实例（共 {compatibleMatches.length} 个匹配）
+                        </label>
+                        <select
+                          id="import-sync-target"
+                          value={selectedSyncCandidate.installedId}
+                          onChange={(e) => setSelectedSyncId(e.target.value)}
+                          className="input input-sm"
+                        >
+                          {compatibleMatches.map((c) => (
+                            <option key={c.installedId} value={c.installedId}>
+                              {c.packName} · {c.packVersion || "未知版本"} ·{" "}
+                              {c.versionName ?? c.presetName ?? c.installedId}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="rounded-lg bg-[var(--bg-surface)]/85 border border-[var(--border-subtle)] px-3 py-2.5 space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-semibold text-[var(--text-primary)] truncate">
+                          {selectedSyncCandidate.packName}
+                        </span>
+                        <span className="badge font-mono text-[10px] shrink-0">
+                          {
+                            formatVersionTransition(
+                              selectedSyncCandidate.packVersion,
+                              preview.packVersion,
+                            ).label
+                          }
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--text-secondary)]">
+                        <span>MC {selectedSyncCandidate.mcVersion || "未知"}</span>
+                        <span className="opacity-40">·</span>
+                        <span>{selectedSyncCandidate.loader || "原版"}</span>
+                        {selectedSyncCandidate.presetName && (
+                          <>
+                            <span className="opacity-40">·</span>
+                            <span>预设：{selectedSyncCandidate.presetName}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                        {selectedSyncCandidate.versionDir ?? "仅同步关联预设（无绑定独立版本目录）"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="well px-3 py-2.5 space-y-1.5 text-[11px] text-[var(--text-secondary)]">
+                    <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      安全同步保障
+                    </div>
+                    <p>• 自动保留你手动添加的自装模组与自行修改的本地配置</p>
+                    <p>• 若本地配置与新版整合包冲突，将在下一步逐项确认并在覆盖前备份为 .bak</p>
+                    <p>• 应用更新前自动创建预设快照，可随时一键回滚；游戏本体与加载器保持不变</p>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Incompatible same-name matches notice */}
+                  {incompatibleMatches.length > 0 && (
+                    <div className="callout callout-warning space-y-1 text-xs">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="shrink-0 mt-0.5" />
+                        <div className="space-y-1 min-w-0">
+                          <div className="font-medium">
+                            检测到同名已安装整合包，但运行环境不同，无法原地同步更新
+                          </div>
+                          {incompatibleMatches.slice(0, 2).map((item) => (
+                            <p key={item.installedId} className="text-[11px] opacity-90">
+                              「{item.versionName ?? item.packName}」（
+                              {item.incompatibilityReason ?? "游戏版本或加载器不兼容"}）
+                            </p>
+                          ))}
+                          <p className="text-[11px] opacity-90">
+                            建议修改下方版本名称后作为新独立版本并行部署。
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Name & Target Root */}
+                  <div
+                    className={
+                      mode === "deploy_version"
+                        ? "grid grid-cols-1 sm:grid-cols-2 gap-3"
+                        : "grid grid-cols-1 gap-3"
+                    }
+                  >
+                    <div className="field">
+                      <label htmlFor="import-pack-name" className="field-label">
+                        {mode === "deploy_version" ? "独立版本名称" : "预设名称"}
+                      </label>
+                      <input
+                        id="import-pack-name"
+                        type="text"
+                        value={versionName}
+                        onChange={(e) => setVersionName(e.target.value)}
+                        placeholder={preview.name}
                         className="input"
-                      >
-                        {gameRoots.map((r) => (
-                          <option key={r.id} value={r.path}>
-                            {r.name}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handlePickGameRoot()}
-                          className="btn btn-sm btn-secondary flex-1"
-                        >
-                          <FolderPlus className="w-3.5 h-3.5" />
-                          选择目录
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleCreatePortableRoot()}
-                          className="btn btn-sm btn-soft flex-1"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                          便携目录
-                        </button>
+                      />
+                      {mode === "deploy_version" && versionNameConflict && (
+                        <div className="mt-1.5 flex items-center gap-2 flex-wrap text-[11px] text-amber-600 dark:text-amber-400">
+                          <span>已存在同名版本目录</span>
+                          {suggestedFreshVersionName !== versionName.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => setVersionName(suggestedFreshVersionName)}
+                              className="underline font-medium hover:opacity-80 cursor-pointer"
+                            >
+                              改名为「{suggestedFreshVersionName}」
+                            </button>
+                          )}
+                          {hasCompatibleMatch && (
+                            <button
+                              type="button"
+                              onClick={() => setMode("sync_upgrade")}
+                              className="underline font-medium text-[var(--accent-text)] hover:opacity-80 cursor-pointer"
+                            >
+                              改为同步更新
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {mode === "deploy_version" && (
+                      <div className="field">
+                        <label htmlFor="import-game-root" className="field-label">
+                          目标游戏根目录 (.minecraft)
+                        </label>
+                        {gameRoots.length > 0 ? (
+                          <select
+                            id="import-game-root"
+                            value={selectedRootPath}
+                            onChange={(e) => setSelectedRootPath(e.target.value)}
+                            className="input"
+                          >
+                            {gameRoots.map((r) => (
+                              <option key={r.id} value={r.path}>
+                                {r.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handlePickGameRoot()}
+                              className="btn btn-sm btn-secondary flex-1"
+                            >
+                              <FolderPlus className="w-3.5 h-3.5" />
+                              选择目录
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCreatePortableRoot()}
+                              className="btn btn-sm btn-soft flex-1"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                              便携目录
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-              </div>
+                </>
+              )}
 
               {/* Environment Summary & Optional Editor */}
               <div className="well p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="badge font-mono">
-                      MC {mcVersion || "未指定"}
-                    </span>
-                    <span className={`badge ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}>
-                      {loaderKind ? loaderStyle.label : "原版"}
-                      {loaderVersion ? ` ${loaderVersion}` : loaderKind ? " (自动选推荐)" : ""}
-                    </span>
+                    {mode === "sync_upgrade" && !displayMcVersion && !displayLoaderKind ? (
+                      <span className="badge text-[11px]">目标包未标注环境（沿用已装实例）</span>
+                    ) : (
+                      <>
+                        <span className="badge font-mono">
+                          MC {displayMcVersion || "未指定"}
+                        </span>
+                        <span className={`badge ${loaderStyle.bg} ${loaderStyle.text} ${loaderStyle.border}`}>
+                          {displayLoaderKind ? loaderStyle.label : "原版"}
+                          {displayLoaderVersion
+                            ? ` ${displayLoaderVersion}`
+                            : displayLoaderKind
+                              ? mode === "sync_upgrade"
+                                ? ""
+                                : " (自动选推荐)"
+                              : ""}
+                        </span>
+                      </>
+                    )}
                     {optifineVersion && (
                       <span className="badge bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border-emerald-500/20">
                         OptiFine {optifineVersion}
@@ -1078,17 +1372,19 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowEnvEditor((v) => !v)}
-                    className="btn btn-sm btn-ghost text-[11px]"
-                  >
-                    <SlidersHorizontal className="w-3 h-3" />
-                    {showEnvEditor ? "收起环境配置" : "调整版本/加载器"}
-                  </button>
+                  {mode !== "sync_upgrade" && (
+                    <button
+                      type="button"
+                      onClick={() => setShowEnvEditor((v) => !v)}
+                      className="btn btn-sm btn-ghost text-[11px]"
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      {showEnvEditor ? "收起环境配置" : "调整版本/加载器"}
+                    </button>
+                  )}
                 </div>
 
-                {showEnvEditor && (
+                {mode !== "sync_upgrade" && showEnvEditor && (
                   <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[var(--border-subtle)]">
                     <div className="field">
                       <label htmlFor="import-mc-ver" className="field-label text-[11px]">
@@ -1256,7 +1552,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                     className="w-4 h-4 shrink-0 accent-emerald-500"
                   />
                 </label>
-              ) : (
+              ) : mode === "preset_only" ? (
                 preview.remoteModCount > 0 && (
                   <label className="well flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
                     <div className="min-w-0">
@@ -1275,7 +1571,7 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                     />
                   </label>
                 )
-              )}
+              ) : null}
 
               {/* Mod list preview */}
               <div className="space-y-1.5">
@@ -1341,16 +1637,38 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
 
             {/* Footer */}
             <div className="modal-footer">
+              {!hasCompatibleMatch && hasAnyInstalledModpacks && (
+                <button
+                  type="button"
+                  disabled={Boolean(migrationPendingRestart)}
+                  onClick={handleOpenManualUpgrade}
+                  className="btn btn-ghost mr-auto text-xs"
+                >
+                  <ArrowUpCircle className="w-3.5 h-3.5" />
+                  用于升级已有整合包
+                </button>
+              )}
               <button type="button" onClick={onClose} className="btn btn-ghost">
                 取消
               </button>
               <button
                 type="button"
+                disabled={mode === "sync_upgrade" && Boolean(migrationPendingRestart)}
                 onClick={() => void handleStartInstall()}
                 className="btn btn-primary"
               >
-                {mode === "deploy_version" ? <Gamepad2 className="w-3.5 h-3.5" /> : <FolderUp className="w-3.5 h-3.5" />}
-                {mode === "deploy_version" ? "开始部署并安装游玩" : "确认导入为新预设"}
+                {mode === "sync_upgrade" ? (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                ) : mode === "deploy_version" ? (
+                  <Gamepad2 className="w-3.5 h-3.5" />
+                ) : (
+                  <FolderUp className="w-3.5 h-3.5" />
+                )}
+                {mode === "sync_upgrade"
+                  ? "对比差异并同步更新"
+                  : mode === "deploy_version"
+                    ? "开始部署并安装游玩"
+                    : "确认导入为新预设"}
               </button>
             </div>
           </>

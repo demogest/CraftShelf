@@ -88,6 +88,13 @@ export interface ToastItem {
   durationMs?: number;
 }
 
+export interface PendingModpackUpgrade {
+  installedId?: string;
+  packPath: string;
+  autoPreview: boolean;
+  sourcePreview?: ModpackPreview;
+}
+
 interface AppStore {
   initialized: boolean;
   loading: boolean;
@@ -110,6 +117,11 @@ interface AppStore {
   toasts: ToastItem[];
   pendingImportPreview: ImportPreview | null;
   pendingModpackPreview: ModpackPreview | null;
+  pendingModpackPreviewSeq: number;
+  pendingModpackForceFresh: boolean;
+  installingModpack: boolean;
+  pendingModpackUpgrade: PendingModpackUpgrade | null;
+  pendingModpackUpgradeSeq: number;
   protocolStatuses: ProtocolHandlerStatus[];
   mrpackAssocStatus: ProtocolHandlerStatus | null;
   showLinkImportModal: boolean;
@@ -241,6 +253,14 @@ interface AppStore {
   confirmImportZip: (zipPath: string, customName: string | null) => Promise<boolean>;
   openModpackPreview: (filePath: string) => Promise<void>;
   openModpackPreviewFromData: (preview: ModpackPreview) => void;
+  openModpackUpgrade: (opts: {
+    installedId?: string;
+    packPath: string;
+    autoPreview?: boolean;
+    sourcePreview?: ModpackPreview;
+  }) => void;
+  clearModpackUpgrade: () => void;
+  returnToModpackImport: (overridePackPath?: string) => Promise<void>;
   openLinkImportModal: () => void;
   closeLinkImportModal: () => void;
   clearActiveExternalLink: () => void;
@@ -419,6 +439,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   toasts: [],
   pendingImportPreview: null,
   pendingModpackPreview: null,
+  pendingModpackPreviewSeq: 0,
+  pendingModpackForceFresh: false,
+  installingModpack: false,
+  pendingModpackUpgrade: null,
+  pendingModpackUpgradeSeq: 0,
   protocolStatuses: [],
   mrpackAssocStatus: null,
   showLinkImportModal: false,
@@ -1558,23 +1583,72 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  openModpackPreviewFromData: (preview) => set({ pendingModpackPreview: preview }),
+  openModpackPreviewFromData: (preview) =>
+    set((s) => ({
+      pendingModpackPreview: preview,
+      pendingModpackPreviewSeq: s.pendingModpackPreviewSeq + 1,
+      pendingModpackForceFresh: false,
+    })),
   openModpackPreview: async (filePath) => {
     try {
       const preview = await api.previewModpack(filePath);
-      set({ pendingModpackPreview: preview });
+      set((s) => ({
+        pendingModpackPreview: preview,
+        pendingModpackPreviewSeq: s.pendingModpackPreviewSeq + 1,
+        pendingModpackForceFresh: false,
+      }));
     } catch (e) {
       get().pushToast("error", `无法解析整合包: ${getErrorMessage(e)}`);
     }
   },
 
-  clearModpackPreview: () => set({ pendingModpackPreview: null }),
+  clearModpackPreview: () =>
+    set({ pendingModpackPreview: null, pendingModpackForceFresh: false }),
+
+  openModpackUpgrade: ({ installedId, packPath, autoPreview = false, sourcePreview }) =>
+    set((s) => ({
+      pendingModpackPreview: null,
+      pendingModpackForceFresh: false,
+      pendingModpackUpgrade: { installedId, packPath, autoPreview, sourcePreview },
+      pendingModpackUpgradeSeq: s.pendingModpackUpgradeSeq + 1,
+    })),
+
+  clearModpackUpgrade: () => set({ pendingModpackUpgrade: null }),
+
+  returnToModpackImport: async (overridePackPath) => {
+    const current = get().pendingModpackUpgrade;
+    const source = current?.sourcePreview ?? null;
+    const trimmedOverride = overridePackPath?.trim() ?? "";
+    if (trimmedOverride && (!source || trimmedOverride !== source.filePath)) {
+      set({ pendingModpackUpgrade: null });
+      try {
+        const preview = await api.previewModpack(trimmedOverride);
+        set((s) => ({
+          pendingModpackPreview: preview,
+          pendingModpackForceFresh: true,
+          pendingModpackPreviewSeq: s.pendingModpackPreviewSeq + 1,
+        }));
+      } catch (e) {
+        get().pushToast("error", `无法解析整合包: ${getErrorMessage(e)}`);
+      }
+      return;
+    }
+    set((s) => ({
+      pendingModpackUpgrade: null,
+      pendingModpackPreview: source,
+      pendingModpackForceFresh: Boolean(source),
+      pendingModpackPreviewSeq: source
+        ? s.pendingModpackPreviewSeq + 1
+        : s.pendingModpackPreviewSeq,
+    }));
+  },
 
   installModpack: async (req) => {
     if (get().migrationPendingRestart) {
       get().pushToast("info", MIGRATION_LOCK_MESSAGE);
       return null;
     }
+    set({ installingModpack: true });
     try {
       const res = await api.installModpack(req);
       get().setProgress(null);
@@ -1596,6 +1670,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         get().pushToast("error", `整合包安装失败: ${message}`, { durationMs: 6500 });
       }
       return null;
+    } finally {
+      set({ installingModpack: false });
     }
   },
 

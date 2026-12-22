@@ -40,7 +40,7 @@ export function DropOverlay({ visible, targetPresetName }: DropOverlayProps) {
             <div className="min-w-0">
               <code className="text-[11px] font-semibold text-[var(--text-primary)]">.mrpack / .zip</code>
               <p className="text-[11px] leading-4 text-[var(--text-muted)]">
-                Modrinth / CF / HMCL / PCL2 / Prism / 通用整合包
+                导入整合包，同名已装包支持同步更新
               </p>
             </div>
           </div>

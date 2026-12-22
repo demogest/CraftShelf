@@ -1,3 +1,4 @@
+import type { ModpackSyncCandidate } from "./modpackUpgrade";
 import type { TaskStatus } from "./tasks";
 
 export type * from "./tasks";
@@ -330,6 +331,7 @@ export interface ModpackPreview {
   needsCurseforgeKey: boolean;
   warnings: string[];
   mods: ModpackPreviewItem[];
+  matchingInstalledPacks?: ModpackSyncCandidate[];
 }
 
 export interface InstallModpackRequest {

@@ -25,6 +25,7 @@ import { ExternalLinkModal } from "./components/modals/ExternalLinkModal";
 import { HealthCheckModal } from "./components/modals/HealthCheckModal";
 import { ImportModal } from "./components/modals/ImportModal";
 import { LinkImportModal } from "./components/modals/LinkImportModal";
+import { ModpackUpgradeModal } from "./components/modals/ModpackUpgradeModal";
 import { ProtocolPromptModal } from "./components/modals/ProtocolPromptModal";
 import { InstallJavaModal } from "./components/modals/InstallJavaModal";
 import { MissingDepsModal } from "./components/modals/MissingDepsModal";
@@ -54,12 +55,18 @@ export default function App() {
   const currentDetail = useAppStore((s) => s.currentDetail);
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
   const pendingModpackPreview = useAppStore((s) => s.pendingModpackPreview);
+  const pendingModpackPreviewSeq = useAppStore((s) => s.pendingModpackPreviewSeq);
+  const pendingModpackForceFresh = useAppStore((s) => s.pendingModpackForceFresh);
+  const pendingModpackUpgrade = useAppStore((s) => s.pendingModpackUpgrade);
+  const pendingModpackUpgradeSeq = useAppStore((s) => s.pendingModpackUpgradeSeq);
   const setProgress = useAppStore((s) => s.setProgress);
   const createPreset = useAppStore((s) => s.createPreset);
   const updatePreset = useAppStore((s) => s.updatePreset);
   const importJars = useAppStore((s) => s.importJars);
   const openModpackPreview = useAppStore((s) => s.openModpackPreview);
   const clearModpackPreview = useAppStore((s) => s.clearModpackPreview);
+  const clearModpackUpgrade = useAppStore((s) => s.clearModpackUpgrade);
+  const returnToModpackImport = useAppStore((s) => s.returnToModpackImport);
   const appendGameLogs = useAppStore((s) => s.appendGameLogs);
   const handleGameExit = useAppStore((s) => s.handleGameExit);
   const showInstallJavaModal = useAppStore((s) => s.showInstallJavaModal);
@@ -159,13 +166,13 @@ export default function App() {
 
   useEffect(() => {
     if (!initialized || !linksReady || onboardingMode !== "idle" || linkActive ||
-        pendingModpackPreview || openingModpack ||
+        pendingModpackPreview || pendingModpackUpgrade || openingModpack ||
         (!deepLinks.length && !modpackFiles.length && promptChecked)) return;
     // Some dialogs (including marketplace details) are owned by child views.
     // Wait for them to close so one Escape press never dismisses two dialogs.
     const processNext = () => {
       const state = useAppStore.getState();
-      if (state.activeExternalLink || state.resolvingExternalUrl || state.pendingModpackPreview) return;
+      if (state.activeExternalLink || state.resolvingExternalUrl || state.pendingModpackPreview || state.pendingModpackUpgrade) return;
       if (deepLinks.length) {
         setDeepLinks((queue) => queue.slice(1));
         void state.handleExternalLink(deepLinks[0]);
@@ -185,7 +192,7 @@ export default function App() {
     });
     observer.observe(document.body, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, openingModpack, deepLinks, modpackFiles, promptChecked]);
+  }, [initialized, linksReady, onboardingMode, linkActive, pendingModpackPreview, pendingModpackUpgrade, openingModpack, deepLinks, modpackFiles, promptChecked]);
 
   // Refresh mod lists when background startup metadata/icon cache upgrade finishes
   useEffect(() => {
@@ -326,6 +333,18 @@ export default function App() {
             return lower.endsWith(".jar") || lower.endsWith(".jar.disabled");
           });
           if (packFile) {
+            const state = useAppStore.getState();
+            if (state.installingModpack) {
+              state.pushToast("info", "当前正在安装整合包，请等待安装完成或取消后再拖入新整合包");
+              return;
+            }
+            if (
+              state.pendingModpackUpgrade ||
+              document.querySelector('[data-modpack-upgrade-modal="true"]')
+            ) {
+              state.pushToast("info", "当前正在进行整合包同步升级，请先关闭当前窗口后再拖入新整合包");
+              return;
+            }
             void openModpackPreview(packFile);
           } else if (jarFiles.length > 0) {
             const state = useAppStore.getState();
@@ -579,9 +598,25 @@ export default function App() {
 
       {pendingModpackPreview && (
         <ImportModal
-          key={pendingModpackPreview.filePath}
+          key={`${pendingModpackPreview.filePath}:${pendingModpackPreviewSeq}`}
           preview={pendingModpackPreview}
+          forceFreshImport={pendingModpackForceFresh}
           onClose={clearModpackPreview}
+        />
+      )}
+
+      {pendingModpackUpgrade && (
+        <ModpackUpgradeModal
+          key={`${pendingModpackUpgrade.installedId ?? "pick"}:${pendingModpackUpgrade.packPath}:${pendingModpackUpgradeSeq}`}
+          initialInstalledId={pendingModpackUpgrade.installedId}
+          initialPackPath={pendingModpackUpgrade.packPath}
+          autoPreview={pendingModpackUpgrade.autoPreview}
+          onSwitchToFreshImport={
+            pendingModpackUpgrade.sourcePreview
+              ? (currentPath) => void returnToModpackImport(currentPath)
+              : undefined
+          }
+          onClose={clearModpackUpgrade}
         />
       )}
 

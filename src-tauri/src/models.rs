@@ -1137,6 +1137,25 @@ pub struct ModpackPreviewItem {
     pub already_in_library: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackSyncCandidate {
+    pub installed_id: String,
+    pub preset_id: Option<String>,
+    pub preset_name: Option<String>,
+    pub version_dir: Option<String>,
+    pub version_name: Option<String>,
+    pub pack_name: String,
+    pub pack_version: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub source: String,
+    pub match_reason: String,
+    pub compatible: bool,
+    pub incompatibility_reason: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModpackPreview {
@@ -1163,6 +1182,8 @@ pub struct ModpackPreview {
     pub needs_curseforge_key: bool,
     pub warnings: Vec<String>,
     pub mods: Vec<ModpackPreviewItem>,
+    #[serde(default)]
+    pub matching_installed_packs: Vec<ModpackSyncCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
