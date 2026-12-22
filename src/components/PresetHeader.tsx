@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Edit3,
   FolderOpen,
@@ -19,7 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { checkInstanceHealth } from "../api/health";
 import { api } from "../api/tauri";
 import { useEscapeKey } from "../hooks/useEscapeKey";
@@ -37,6 +38,7 @@ import {
   normalizePathForCompare,
 } from "../utils/format";
 import { shouldOpenPreLaunchHealthModal } from "../utils/preLaunchGate";
+import { getSiblingPresets, inferDirGroupLabel } from "../utils/presetGrouping";
 import {
   allowsFabricBridge,
   countEnabledBridgedMods,
@@ -61,7 +63,6 @@ interface PresetHeaderProps {
   onOpenSwitchModal: () => void;
   onOpenExportModal: () => void;
   onOpenAddFromLibrary?: () => void;
-  onOpenSettings: () => void;
   onOpenUpdateModal: () => void;
   onOpenMissingDepsModal: () => void;
   onOpenHealthCheck?: (options?: PresetHealthCheckOpenOptions) => void;
@@ -72,14 +73,14 @@ export function PresetHeader({
   onEditPreset,
   onOpenSwitchModal,
   onOpenExportModal,
-  onOpenSettings,
   onOpenUpdateModal,
   onOpenMissingDepsModal,
   onOpenHealthCheck,
 }: PresetHeaderProps) {
   const { t, locale } = useTranslation();
   const { preset, issues } = detail;
-  const config = useAppStore((s) => s.config);
+  const presets = useAppStore((s) => s.presets);
+  const selectPreset = useAppStore((s) => s.selectPreset);
   const syncPreview = useAppStore((s) => s.syncPreview);
   const deletePreset = useAppStore((s) => s.deletePreset);
   const clonePreset = useAppStore((s) => s.clonePreset);
@@ -116,24 +117,27 @@ export function PresetHeader({
     return true;
   };
 
-  const matchedVersion =
-    (config?.gameModsDir
-      ? installedVersions.find(
-          (v) =>
-            normalizePathForCompare(v.modsDir) === normalizePathForCompare(config.gameModsDir!) &&
-            isVersionCompatible(v),
-        )
-      : undefined) ??
-    installedVersions.find(
-      (v) => v.id.toLowerCase() === preset.name.toLowerCase() && isVersionCompatible(v),
-    ) ??
-    null;
+  const effectiveModsDir = preset.targetModsDir?.trim() || null;
+  const hasBoundDir = Boolean(effectiveModsDir);
+  const siblingPresets = useMemo(() => getSiblingPresets(presets, preset), [presets, preset]);
+  const targetKey = effectiveModsDir && normalizePathForCompare(effectiveModsDir);
+  const matchedVersion = targetKey
+    ? installedVersions.find((v) => normalizePathForCompare(v.modsDir) === targetKey) ?? null
+    : null;
+  const bindingLabel = matchedVersion
+    ? t("presets.header.boundVersion", { versionId: matchedVersion.id })
+    : effectiveModsDir
+      ? t("presets.header.boundDir", { directory: inferDirGroupLabel(effectiveModsDir) })
+      : t("presets.header.unboundBadge");
+  const siblingLabel = matchedVersion
+    ? t("presets.header.siblingPresetsCount", { count: siblingPresets.length })
+    : t("presets.header.directoryPresetsCount", { count: siblingPresets.length });
 
   const matchedRootId = matchedVersion
     ? (gameRoots.find(
         (r) => normalizePathForCompare(r.path) === normalizePathForCompare(matchedVersion.rootPath),
-      )?.id ?? config?.activeGameRootId ?? null)
-    : (config?.activeGameRootId ?? null);
+      )?.id ?? null)
+    : null;
 
   const handleLaunchMatched = async (version: InstalledVersion) => {
     if (launchingVersionId || checkingPreLaunch || migrationLocked) return;
@@ -187,10 +191,12 @@ export function PresetHeader({
   const hasConnector = hasSinytraConnector(detail.mods);
   const connectorBridgeActive = allowsFabricBridge(preset.loader, hasConnector);
   const bridgedModCount = countEnabledBridgedMods(detail.mods, preset.loader, hasConnector);
-  const isActive = config?.activePresetId === preset.id;
-  const matchedSyncPreview = syncPreview?.presetId === preset.id ? syncPreview : null;
+  const isActive = preset.isActiveInDir;
+  const matchedSyncPreview =
+    syncPreview?.presetId === preset.id && normalizePathForCompare(syncPreview.gameModsDir) === targetKey
+      ? syncPreview
+      : null;
   const isInSync = isActive && matchedSyncPreview?.isInSync === true;
-  const hasGameDir = Boolean(config?.gameModsDir);
   const errorCount = issues.filter((i) => i.severity === "error").length;
   const hasMissingDeps = issues.some((i) => i.kind === "missing_dependency");
 
@@ -209,7 +215,7 @@ export function PresetHeader({
       disabled: preset.enabledMods === 0,
       onSelect: () => setShowBisectModal(true),
     },
-    ...(hasGameDir
+    ...(effectiveModsDir
       ? [
           {
             id: "open-dir",
@@ -217,7 +223,7 @@ export function PresetHeader({
             icon: <FolderOpen className="w-3.5 h-3.5" />,
             onSelect: () => {
               void api
-                .openFolderInExplorer(config!.gameModsDir!)
+                .openFolderInExplorer(effectiveModsDir)
                 .catch((e) => pushToast("error", t("errors.generic", { error: String(e) })));
             },
           },
@@ -225,9 +231,9 @@ export function PresetHeader({
       : []),
     {
       id: "change-dir",
-      label: t("presets.header.changeSyncDir"),
+      label: t("presets.header.changeBoundTarget"),
       icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
-      onSelect: onOpenSettings,
+      onSelect: onEditPreset,
     },
     {
       id: "edit-preset",
@@ -261,12 +267,12 @@ export function PresetHeader({
   ];
 
   const renderPrimaryActions = () => {
-    if (!hasGameDir && !matchedVersion) {
+    if (!hasBoundDir) {
       return (
         <Tooltip content={t("presets.header.bindDirTooltip")}>
-          <button type="button" onClick={onOpenSettings} className="btn btn-primary">
+          <button type="button" onClick={onEditPreset} className="btn btn-primary">
             <FolderOpen />
-            {t("presets.header.bindDir")}
+            {t("presets.header.bindVersionOrDir")}
           </button>
         </Tooltip>
       );
@@ -304,23 +310,45 @@ export function PresetHeader({
       );
     }
 
-    if (matchedVersion && !isInSync) {
-      return (
-        <>
-          {hasGameDir && (
-            <Tooltip content={t("presets.header.syncOnlyTooltip")}>
-              <button type="button" onClick={onOpenSwitchModal} className="btn btn-secondary">
-                {t("presets.header.syncOnly")}
+    return (
+      <>
+        {isInSync ? (
+          <div role="status" className="inline-flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-400">
+            <CheckCircle2 className="size-3.5" />
+            {t("presets.header.inSync")}
+            <Tooltip content={t("presets.header.recheckSync")}>
+              <button
+                type="button"
+                aria-label={t("presets.header.recheckSync")}
+                onClick={() => void refreshSyncStatus(preset.id)}
+                className="btn-icon"
+              >
+                <RefreshCw />
               </button>
             </Tooltip>
-          )}
+          </div>
+        ) : (
+          <Tooltip content={isActive ? t("presets.header.syncMismatchTooltip") : t("presets.header.syncSwitchTooltip")}>
+            <button
+              type="button"
+              onClick={onOpenSwitchModal}
+              className={matchedVersion ? "btn btn-secondary" : "btn btn-primary"}
+            >
+              <RefreshCw />
+              {t("presets.header.applyToVersion")}
+            </button>
+          </Tooltip>
+        )}
+        {matchedVersion && (
           <Tooltip
             content={
               migrationLocked
                 ? MIGRATION_LOCK_MESSAGE
                 : launchingVersionId
                   ? t("presets.header.launchBusyTooltip")
-                  : t("presets.header.syncAndLaunchTooltip", { versionId: matchedVersion.id })
+                  : isInSync
+                    ? t("presets.header.launchTooltip", { versionId: matchedVersion.id })
+                    : t("presets.header.syncAndLaunchTooltip", { versionId: matchedVersion.id })
             }
           >
             <span className="inline-flex">
@@ -332,77 +360,17 @@ export function PresetHeader({
               >
                 {checkingPreLaunch ? (
                   <Loader2 className="animate-spin" />
+                ) : isInSync ? (
+                  <Gamepad2 />
                 ) : (
                   <Play className="fill-current" />
                 )}
-                {t("presets.header.syncAndLaunch")}
+                {isInSync ? t("presets.header.launchGame") : t("presets.header.syncAndLaunch")}
               </button>
             </span>
           </Tooltip>
-        </>
-      );
-    }
-
-    if (matchedVersion && isInSync) {
-      return (
-        <Tooltip
-          content={
-            migrationLocked
-              ? MIGRATION_LOCK_MESSAGE
-              : launchingVersionId
-                ? t("presets.header.launchBusyTooltip")
-                : t("presets.header.launchTooltip", { versionId: matchedVersion.id })
-          }
-        >
-          <span className="inline-flex">
-            <button
-              type="button"
-              disabled={Boolean(launchingVersionId) || checkingPreLaunch || migrationLocked}
-              onClick={() => void handleLaunchMatched(matchedVersion)}
-              className="btn btn-primary"
-            >
-              {checkingPreLaunch ? <Loader2 className="animate-spin" /> : <Gamepad2 />}
-              {t("presets.header.launchGame")}
-            </button>
-          </span>
-        </Tooltip>
-      );
-    }
-
-    if (!isInSync) {
-      return (
-        <Tooltip
-          content={
-            isActive
-              ? t("presets.header.syncMismatchTooltip")
-              : t("presets.header.syncSwitchTooltip")
-          }
-        >
-          <button type="button" onClick={onOpenSwitchModal} className="btn btn-primary">
-            <RefreshCw />
-            {t("presets.header.syncPreset")}
-          </button>
-        </Tooltip>
-      );
-    }
-
-    return (
-      <div role="status" className="inline-flex items-center gap-0.5 text-xs text-[var(--text-muted)]">
-        <span className="inline-flex items-center gap-1.5 px-2 h-8 text-[var(--text-secondary)]">
-          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent)]" />
-          {t("presets.header.inSync")}
-        </span>
-        <Tooltip content={t("presets.header.recheckSync")}>
-          <button
-            type="button"
-            aria-label={t("presets.header.recheckSync")}
-            onClick={() => void refreshSyncStatus(preset.id)}
-            className="btn-icon"
-          >
-            <RefreshCw />
-          </button>
-        </Tooltip>
-      </div>
+        )}
+      </>
     );
   };
 
@@ -425,90 +393,53 @@ export function PresetHeader({
           </span>
         }
         meta={
-          <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)] min-w-0 overflow-hidden whitespace-nowrap">
-            {preset.mcVersion && (
-              <>
-                <span className="font-mono shrink-0">MC {preset.mcVersion}</span>
-                <span aria-hidden="true" className="opacity-45">
-                  ·
-                </span>
-              </>
-            )}
-            <span className="shrink-0">{loaderStyle.label}</span>
-            {connectorBridgeActive && (
-              <Tooltip
-                content={
-                  bridgedModCount > 0
-                    ? t("presets.header.connectorBridgeTooltipWithCount", {
-                        loader: loaderStyle.label,
-                        count: bridgedModCount,
-                      })
-                    : t("presets.header.connectorBridgeTooltip", {
-                        loader: loaderStyle.label,
-                      })
-                }
+          <>
+            <Tooltip content={effectiveModsDir ?? t("presets.header.bindDirTooltip")}>
+              <button
+                type="button"
+                onClick={onEditPreset}
+                className={`min-w-0 truncate rounded-full border px-2 py-0.5 transition-colors ${
+                  hasBoundDir
+                    ? "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    : "border-amber-500/25 bg-amber-500/10 text-[var(--warning)] hover:bg-amber-500/15"
+                }`}
               >
+                {bindingLabel}
+              </button>
+            </Tooltip>
+            {matchedVersion && !isVersionCompatible(matchedVersion) && (
+              <Tooltip content={t("presets.header.compatibilityWarning")}>
                 <span
-                  className={`badge shrink-0 cursor-help ${CONNECTOR_BRIDGE_STYLE.bg} ${CONNECTOR_BRIDGE_STYLE.text} ${CONNECTOR_BRIDGE_STYLE.border}`}
+                  role="img"
+                  tabIndex={0}
+                  aria-label={t("presets.header.compatibilityWarning")}
+                  className="shrink-0 text-[var(--warning)]"
                 >
-                  {t("presets.header.connectorBridgeLabel")}
+                  <AlertTriangle className="size-3.5" />
                 </span>
               </Tooltip>
             )}
-            <span aria-hidden="true" className="opacity-45">
-              ·
-            </span>
-            <span className="tabular-nums shrink-0">
-              {t("presets.metaEnabled", { enabled: preset.enabledMods, total: preset.totalMods })}
-            </span>
-            <span aria-hidden="true" className="opacity-45">
-              ·
-            </span>
-            <span className="tabular-nums shrink-0">{formatBytes(preset.totalSize)}</span>
-
-            {hasGameDir && !isInSync && matchedSyncPreview && !matchedSyncPreview.isInSync && (
-              <>
-                <span aria-hidden="true" className="opacity-45">
-                  ·
-                </span>
-                <span
-                  className="tabular-nums shrink-0 text-[var(--text-secondary)]"
-                  title={t("presets.header.pendingSyncTooltip", {
-                    add: matchedSyncPreview.toAdd.length,
-                    remove: matchedSyncPreview.toRemove.length,
-                  })}
-                >
-                  {t("presets.header.pendingSync", {
-                    add: matchedSyncPreview.toAdd.length,
-                    remove: matchedSyncPreview.toRemove.length,
-                  })}
-                </span>
-              </>
+            {siblingPresets.length > 1 && (
+              <ActionMenu
+                align="left"
+                trigger={
+                  <>
+                    {siblingLabel}
+                    <ChevronDown className="size-3" />
+                  </>
+                }
+                triggerLabel={siblingLabel}
+                triggerClassName="inline-flex items-center gap-1 shrink-0 rounded-full px-2 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                items={siblingPresets.map((sibling) => ({
+                  id: sibling.id,
+                  label: sibling.name,
+                  disabled: sibling.id === preset.id,
+                  icon: sibling.id === preset.id ? <CheckCircle2 /> : undefined,
+                  onSelect: () => void selectPreset(sibling.id),
+                }))}
+              />
             )}
-
-            {issues.length > 0 && (
-              <>
-                <span aria-hidden="true" className="opacity-45">
-                  ·
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setIssuesExpanded((v) => !v)}
-                  aria-expanded={issuesExpanded}
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 -my-0.5 rounded-[var(--radius-sm)] font-medium transition-colors shrink-0 ${
-                    errorCount > 0
-                      ? "text-[var(--danger)] hover:bg-rose-500/10"
-                      : "text-[var(--warning)] hover:bg-amber-500/10"
-                  }`}
-                >
-                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  <span className="tabular-nums">
-                    {t("presets.header.issueCount", { count: issues.length })}
-                  </span>
-                </button>
-              </>
-            )}
-          </div>
+          </>
         }
         actions={
           <div className="flex items-center gap-1.5 shrink-0">
@@ -531,6 +462,7 @@ export function PresetHeader({
             {renderPrimaryActions()}
             <ActionMenu
               align="right"
+              widthClass="w-64"
               trigger={<MoreHorizontal className="w-4 h-4" />}
               triggerLabel={t("presets.header.morePresetActions")}
               triggerTooltip={t("presets.header.morePresetActions")}
@@ -540,6 +472,90 @@ export function PresetHeader({
           </div>
         }
       >
+        <div className="flex flex-wrap items-center gap-1.5 px-5 pb-2.5 text-xs text-[var(--text-muted)]">
+          {preset.mcVersion && (
+            <>
+              <span className="font-mono shrink-0">MC {preset.mcVersion}</span>
+              <span aria-hidden="true" className="opacity-45">
+                ·
+              </span>
+            </>
+          )}
+          <span className="shrink-0">{loaderStyle.label}</span>
+          {connectorBridgeActive && (
+            <Tooltip
+              content={
+                bridgedModCount > 0
+                  ? t("presets.header.connectorBridgeTooltipWithCount", {
+                      loader: loaderStyle.label,
+                      count: bridgedModCount,
+                    })
+                  : t("presets.header.connectorBridgeTooltip", {
+                      loader: loaderStyle.label,
+                    })
+              }
+            >
+              <span
+                className={`badge shrink-0 cursor-help ${CONNECTOR_BRIDGE_STYLE.bg} ${CONNECTOR_BRIDGE_STYLE.text} ${CONNECTOR_BRIDGE_STYLE.border}`}
+              >
+                {t("presets.header.connectorBridgeLabel")}
+              </span>
+            </Tooltip>
+          )}
+          <span aria-hidden="true" className="opacity-45">
+            ·
+          </span>
+          <span className="tabular-nums shrink-0">
+            {t("presets.metaEnabled", { enabled: preset.enabledMods, total: preset.totalMods })}
+          </span>
+          <span aria-hidden="true" className="opacity-45">
+            ·
+          </span>
+          <span className="tabular-nums shrink-0">{formatBytes(preset.totalSize)}</span>
+
+          {matchedSyncPreview && !matchedSyncPreview.isInSync && (
+            <>
+              <span aria-hidden="true" className="opacity-45">
+                ·
+              </span>
+              <span
+                className="tabular-nums shrink-0 text-[var(--text-secondary)]"
+                title={t("presets.header.pendingSyncTooltip", {
+                  add: matchedSyncPreview.toAdd.length,
+                  remove: matchedSyncPreview.toRemove.length,
+                })}
+              >
+                {t("presets.header.pendingSync", {
+                  add: matchedSyncPreview.toAdd.length,
+                  remove: matchedSyncPreview.toRemove.length,
+                })}
+              </span>
+            </>
+          )}
+
+          {issues.length > 0 && (
+            <>
+              <span aria-hidden="true" className="opacity-45">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => setIssuesExpanded((v) => !v)}
+                aria-expanded={issuesExpanded}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 -my-0.5 rounded-[var(--radius-sm)] font-medium transition-colors shrink-0 ${
+                  errorCount > 0
+                    ? "text-[var(--danger)] hover:bg-rose-500/10"
+                    : "text-[var(--warning)] hover:bg-amber-500/10"
+                }`}
+              >
+                <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="tabular-nums">
+                  {t("presets.header.issueCount", { count: issues.length })}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
         {issues.length > 0 && issuesExpanded && (
           <div
             className={`mx-5 mb-2.5 rounded-[var(--radius-lg)] border text-xs overflow-hidden animate-fade-in ${

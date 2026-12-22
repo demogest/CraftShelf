@@ -1,8 +1,9 @@
 use crate::core::{analyzer, destructive_guard, snapshots, sync_engine};
+use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreatePresetInput, PresetDetail, PresetSummary, ScanDirResult, SyncPreview, SyncResult,
-    UpdatePresetInput,
+    CreatePresetCommandInput, PresetDetail, PresetSummary, ScanDirResult, SyncPreview, SyncResult,
+    UpdatePresetCommandInput,
 };
 use crate::AppState;
 use rusqlite::OptionalExtension;
@@ -48,16 +49,18 @@ pub async fn restore_preset_snapshot(
     let running = state.running_games.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
-        let mods = cfg
-            .game_mods_dir
-            .as_deref()
-            .map(Path::new)
-            .filter(|_| cfg.active_preset_id.as_deref() == Some(preset_id.as_str()));
+        let mods = match db.resolve_preset_mods_dir(&preset_id)? {
+            Some(dir) if db.is_preset_active_in_dir(&preset_id, &dir)? => Some(dir),
+            None if cfg.active_preset_id.as_deref() == Some(preset_id.as_str()) => {
+                cfg.game_mods_dir.as_deref().map(PathBuf::from)
+            }
+            _ => None,
+        };
         // A modpack rollback writes its own instance even if another preset is active.
         if let Some(target) = rollback_mods_dir(&db, &snapshot_id)? {
             destructive_guard::ensure_mods_dir_not_running(&running, &target, "恢复整合包快照")?;
         }
-        if let Some(dir) = mods {
+        if let Some(dir) = mods.as_deref() {
             destructive_guard::ensure_mods_dir_not_running(&running, dir, "恢复预设快照")?;
         }
         snapshots::restore_preset_snapshot(
@@ -65,7 +68,7 @@ pub async fn restore_preset_snapshot(
             &storage,
             &preset_id,
             &snapshot_id,
-            mods,
+            mods.as_deref(),
             &cfg.disabled_mode,
         )
     })
@@ -127,19 +130,63 @@ pub async fn get_preset_detail(
 #[tauri::command]
 pub fn create_preset(
     state: State<'_, AppState>,
-    input: CreatePresetInput,
+    input: CreatePresetCommandInput,
 ) -> AppResult<PresetSummary> {
     let _guard = state.storage.begin_write()?;
-    state.db.create_preset(&input)
+    state
+        .db
+        .create_preset_with_target(&input.base, input.target_mods_dir.as_deref())
 }
 
 #[tauri::command]
 pub fn update_preset(
     state: State<'_, AppState>,
-    input: UpdatePresetInput,
+    input: UpdatePresetCommandInput,
 ) -> AppResult<PresetSummary> {
     let _guard = state.storage.begin_write()?;
-    state.db.update_preset(&input)
+    state.db.update_preset_with_target(
+        &input.base,
+        input.target_mods_dir.as_ref().map(|opt| opt.as_deref()),
+    )
+}
+
+fn trimmed_target(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn validate_binding(dir: &Path) -> AppResult<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let missing_mods = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("mods"))
+        && dir.parent().is_some_and(Path::is_dir)
+        && dir
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if missing_mods {
+        Ok(())
+    } else {
+        Err(AppError::InvalidInput(
+            "请选择已有目录或已有游戏版本下的 mods 目录".into(),
+        ))
+    }
+}
+
+#[tauri::command]
+pub fn set_preset_target_mods_dir(
+    state: State<'_, AppState>,
+    preset_id: String,
+    target_mods_dir: Option<String>,
+) -> AppResult<PresetSummary> {
+    let _guard = state.storage.begin_write()?;
+    let normalized = trimmed_target(target_mods_dir.as_deref());
+    if let Some(dir) = normalized {
+        validate_binding(Path::new(dir))?;
+    }
+    state.db.set_preset_target_mods_dir(&preset_id, normalized)
 }
 
 #[tauri::command]
@@ -218,30 +265,45 @@ pub async fn scan_game_dir(
     .map_err(|e| AppError::Other(format!("扫描任务异常: {e}")))?
 }
 
+fn resolve_switch_target(
+    db: &Database,
+    preset_id: &str,
+    explicit: Option<&str>,
+) -> AppResult<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(PathBuf::from(dir));
+    }
+    db.resolve_preset_mods_dir(preset_id)?.ok_or_else(|| {
+        AppError::InvalidInput("该预设尚未绑定游戏版本或 mods 目录，请先选择绑定目标目录".into())
+    })
+}
+
 #[tauri::command]
 pub async fn preview_switch_preset(
     state: State<'_, AppState>,
     preset_id: String,
+    target_mods_dir: Option<String>,
 ) -> AppResult<SyncPreview> {
     let db = state.db.clone();
     let data_dir = state.storage.data_dir().to_string_lossy().to_string();
-    let cfg = db.get_config(&data_dir)?;
-    let Some(game_dir) = cfg.game_mods_dir else {
-        return Err(AppError::InvalidInput(
-            "请先在设置或侧边栏绑定游戏 mods 目录".into(),
-        ));
-    };
-    let disabled_mode = cfg.disabled_mode;
 
     tauri::async_runtime::spawn_blocking(move || {
-        sync_engine::preview_switch(&db, &preset_id, &PathBuf::from(game_dir), &disabled_mode)
+        let explicit = trimmed_target(target_mods_dir.as_deref());
+        let target_dir = resolve_switch_target(&db, &preset_id, explicit)?;
+        let cfg = db.get_config(&data_dir)?;
+        sync_engine::preview_switch(&db, &preset_id, &target_dir, &cfg.disabled_mode)
     })
     .await
     .map_err(|e| AppError::Other(format!("预览任务异常: {e}")))?
 }
 
 #[tauri::command]
-pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppResult<SyncResult> {
+pub async fn apply_preset(
+    state: State<'_, AppState>,
+    preset_id: String,
+    target_mods_dir: Option<String>,
+    bind_target: Option<bool>,
+) -> AppResult<SyncResult> {
     let running = state.running_games.clone();
     let db = state.db.clone();
     let storage = state.storage.clone();
@@ -249,21 +311,27 @@ pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppR
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = storage.begin_write()?;
 
-        let data_dir = storage.data_dir().to_string_lossy().to_string();
-        let cfg = db.get_config(&data_dir)?;
-        let Some(game_dir) = cfg.game_mods_dir else {
-            return Err(AppError::InvalidInput("请先绑定游戏 mods 目录".into()));
+        let explicit = trimmed_target(target_mods_dir.as_deref());
+        let target_dir = resolve_switch_target(&db, &preset_id, explicit)?;
+        let should_bind = match bind_target {
+            Some(bind) => bind,
+            None => {
+                explicit.is_some() && db.get_preset_summary(&preset_id)?.target_mods_dir.is_none()
+            }
         };
-        let disabled_mode = cfg.disabled_mode;
-
-        destructive_guard::ensure_mods_dir_not_running(&running, Path::new(&game_dir), "同步预设")?;
-        sync_engine::apply_preset_locked(
+        let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
+        destructive_guard::ensure_mods_dir_not_running(&running, &target_dir, "同步预设")?;
+        let result = sync_engine::apply_preset_locked(
             &db,
             &storage,
             &preset_id,
-            &PathBuf::from(game_dir),
-            &disabled_mode,
-        )
+            &target_dir,
+            &cfg.disabled_mode,
+        )?;
+        if should_bind {
+            db.set_preset_target_mods_dir(&preset_id, Some(&target_dir.to_string_lossy()))?;
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| AppError::Other(format!("同步任务异常: {e}")))?
@@ -272,6 +340,46 @@ pub async fn apply_preset(state: State<'_, AppState>, preset_id: String) -> AppR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CreatePresetInput;
+
+    #[test]
+    fn binding_accepts_an_existing_dir_or_a_missing_mods_leaf() -> AppResult<()> {
+        let version = tempfile::tempdir()?;
+        let mods = version.path().join("mods");
+        validate_binding(version.path())?;
+        validate_binding(&mods)?;
+        assert!(!mods.exists());
+        assert!(validate_binding(&mods.join("mods")).is_err());
+        std::fs::write(&mods, b"file")?;
+        assert!(validate_binding(&mods).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_never_defaults_to_the_global_directory() -> AppResult<()> {
+        let db = Database::open(Path::new(":memory:"))?;
+        let preset = db.create_preset(&CreatePresetInput {
+            name: "switch".into(),
+            description: String::new(),
+            mc_version: String::new(),
+            loader: "fabric".into(),
+            accent_color: String::new(),
+        })?;
+        db.set_setting("game_mods_dir", Some("global/mods"))?;
+        db.set_setting("active_preset_id", Some(&preset.id))?;
+        let resolve = |raw| resolve_switch_target(&db, &preset.id, trimmed_target(raw));
+        assert!(matches!(
+            resolve(Some("  ")),
+            Err(AppError::InvalidInput(_))
+        ));
+        db.set_preset_target_mods_dir(&preset.id, Some("bound/mods"))?;
+        assert_eq!(resolve(None)?, Path::new("bound/mods"));
+        assert_eq!(
+            resolve(Some("  override/mods  "))?,
+            Path::new("override/mods")
+        );
+        Ok(())
+    }
 
     #[test]
     fn rollback_targets_its_own_version_even_without_bound_mods() {

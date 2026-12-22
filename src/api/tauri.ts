@@ -209,6 +209,8 @@ export const api = {
   getPresetDetail: (presetId: string) => invoke<PresetDetail>("get_preset_detail", { presetId }),
   createPreset: (input: CreatePresetInput) => invoke<PresetSummary>("create_preset", { input }),
   updatePreset: (input: UpdatePresetInput) => invoke<PresetSummary>("update_preset", { input }),
+  setPresetTargetModsDir: (presetId: string, targetModsDir: string | null) =>
+    invoke<PresetSummary>("set_preset_target_mods_dir", { presetId, targetModsDir }),
   deletePreset: (presetId: string) => invoke<void>("delete_preset", { presetId }),
   clonePreset: (sourceId: string, newName: string) =>
     invoke<PresetSummary>("clone_preset", { sourceId, newName }),
@@ -221,9 +223,14 @@ export const api = {
 
   scanGameDir: (dirPath: string, createPresetName: string | null) =>
     invoke<ScanDirResult>("scan_game_dir", { dirPath, createPresetName }),
-  previewSwitchPreset: (presetId: string) =>
-    invoke<SyncPreview>("preview_switch_preset", { presetId }),
-  applyPreset: (presetId: string) => invoke<SyncResult>("apply_preset", { presetId }),
+  previewSwitchPreset: (presetId: string, targetModsDir?: string | null) =>
+    invoke<SyncPreview>("preview_switch_preset", { presetId, targetModsDir: targetModsDir ?? null }),
+  applyPreset: (presetId: string, targetModsDir?: string | null, bindTarget?: boolean) =>
+    invoke<SyncResult>("apply_preset", {
+      presetId,
+      targetModsDir: targetModsDir ?? null,
+      bindTarget: bindTarget ?? null,
+    }),
 
   exportPresetZip: (presetId: string, outputPath: string, includeDisabled: boolean) =>
     invoke<ExportResult>("export_preset_zip", { presetId, outputPath, includeDisabled }),

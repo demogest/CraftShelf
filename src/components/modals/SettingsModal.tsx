@@ -995,14 +995,18 @@ export function SettingsModal({ initialTab = "appearance", onClose }: SettingsMo
                 <section className="space-y-3" aria-labelledby="settings-dir-heading">
                   <div className="space-y-0.5">
                     <h3 id="settings-dir-heading" className="text-xs font-semibold text-[var(--text-primary)]">
-                      目标游戏 mods 目录
+                      默认外部 mods 目录（兼容与扫描用）
                     </h3>
-                    <p className="field-hint">同步预设时，启用的模组文件将写入此目录。</p>
+                    <p className="field-hint">用于兼容旧配置和快速扫描外部启动器的模组。</p>
+                  </div>
+                  <div className="callout callout-info">
+                    <FolderSync />
+                    <span>现在每个预设都支持独立绑定到各自的游戏版本或 mods 目录，互不覆盖；同一版本下可创建多个预设互相切换。</span>
                   </div>
 
                   <div className="field">
                     <label htmlFor="settings-mods-dir" className="sr-only">
-                      目标游戏 mods 目录路径
+                      默认外部 mods 目录路径
                     </label>
                     <div className="flex items-center gap-2">
                       <input

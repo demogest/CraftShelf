@@ -67,6 +67,7 @@ pub async fn retry_task_failed_item(
     if let Some(dir) = state.db.get_setting("game_mods_dir")? {
         roots.push(dir.into());
     }
+    roots.extend(state.db.list_bound_mods_dirs()?);
     retry_item(
         &state.task_manager,
         &state.download_scheduler,

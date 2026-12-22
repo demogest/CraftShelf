@@ -58,7 +58,7 @@ export function BatchInstallModal({
   onClose,
 }: BatchInstallModalProps) {
   const { locale } = useTranslation();
-  const config = useAppStore((s) => s.config);
+  const presets = useAppStore((s) => s.presets);
   const setProgress = useAppStore((s) => s.setProgress);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
@@ -88,7 +88,8 @@ export function BatchInstallModal({
   useEscapeKey(onClose, running);
 
   const isTargetPresetActive =
-    target.kind === "preset" && target.presetId != null && config?.activePresetId === target.presetId;
+    target.kind === "preset" &&
+    presets.find((p) => p.id === target.presetId)?.isActiveInDir === true;
 
   const resolveAllVersions = useCallback(async () => {
     const nonce = ++runNonceRef.current;

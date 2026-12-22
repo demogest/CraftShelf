@@ -4,7 +4,7 @@ use super::{scheduled_client, valid_dir, validate_filename, validate_install, va
 use crate::core::mod_parser::parse_mod_from_file;
 use crate::core::modpack::remote::DownloadJob;
 use crate::core::storage::CasStorage;
-use crate::core::sync_engine;
+use crate::core::{snapshots, sync_engine};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{InstallMarketItemRequest, InstallMarketItemResult, ModInfo};
@@ -17,19 +17,11 @@ use std::time::{Duration, Instant};
 pub(crate) fn sync_active(db: &Database, storage: &CasStorage, pid: &str) -> AppResult<bool> {
     let _guard = storage.begin_write()?;
     let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
-    if cfg.active_preset_id.as_deref() == Some(pid) {
-        if let Some(dir) = cfg.game_mods_dir {
-            sync_engine::apply_preset_locked(
-                db,
-                storage,
-                pid,
-                Path::new(&dir),
-                &cfg.disabled_mode,
-            )?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let Some(dir) = snapshots::active_mods_dir(db, &cfg, pid)? else {
+        return Ok(false);
+    };
+    sync_engine::apply_preset_locked(db, storage, pid, &dir, &cfg.disabled_mode)?;
+    Ok(true)
 }
 
 async fn fetch_market_icon(job: &DownloadJob, client: &Client, icon_url: &str) -> Option<Vec<u8>> {

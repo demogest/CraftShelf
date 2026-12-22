@@ -40,15 +40,18 @@ import type { InstanceHealthReport } from "../types/health";
 import { getErrorMessage } from "../utils/errors";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
 import {
-  resolveVersionHealthPresetId,
+  resolveVersionHealthPresetIdFromPresets,
   shouldOpenPreLaunchHealthModal,
 } from "../utils/preLaunchGate";
+import { getActivePresetForVersion, getPresetsForVersion } from "../utils/presetGrouping";
 import { PageHeader } from "./layout/PageHeader";
 import { ExportModal } from "./modals/ExportModal";
 import { HealthCheckModal } from "./modals/HealthCheckModal";
 import { InstallVersionModal } from "./modals/InstallVersionModal";
 import { InstanceWorkspaceModal, type WorkspaceTab } from "./modals/InstanceWorkspaceModal";
 import { ManageAddonsModal } from "./modals/ManageAddonsModal";
+import { getPrimaryLoader, type PresetFormDefaults } from "./modals/PresetFormModal";
+import { SwitchConfirmModal } from "./modals/SwitchConfirmModal";
 import { WorldVaultModal } from "./modals/WorldVaultModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
@@ -102,7 +105,11 @@ function formatRamLabel(mb: number): string {
   return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
 }
 
-export function VersionsView() {
+interface VersionsViewProps {
+  onCreatePresetForVersion?: (defaults: PresetFormDefaults) => void;
+}
+
+export function VersionsView({ onCreatePresetForVersion }: VersionsViewProps) {
   const { locale } = useTranslation();
   const tVault = tSaveVault.bind(null, locale);
   const config = useAppStore((s) => s.config);
@@ -113,6 +120,7 @@ export function VersionsView() {
   const addGameRoot = useAppStore((s) => s.addGameRoot);
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
   const refreshAll = useAppStore((s) => s.refreshAll);
+  const presets = useAppStore((s) => s.presets);
   const selectPreset = useAppStore((s) => s.selectPreset);
   const renameVersion = useAppStore((s) => s.renameVersion);
   const deleteVersion = useAppStore((s) => s.deleteVersion);
@@ -133,6 +141,10 @@ export function VersionsView() {
   const [query, setQuery] = useState("");
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showVault, setShowVault] = useState(false);
+  const [switchTargetPreset, setSwitchTargetPreset] = useState<{
+    presetId: string;
+    modsDir: string;
+  } | null>(null);
   const [healthCheckTarget, setHealthCheckTarget] = useState<{
     presetId: string;
     versionId: string;
@@ -411,8 +423,9 @@ export function VersionsView() {
       return;
     }
     setCheckingLaunchVersionId(ver.id);
-    const boundPresetId = resolveVersionHealthPresetId(
+    const boundPresetId = resolveVersionHealthPresetIdFromPresets(
       ver.modsDir,
+      presets,
       config?.activePresetId,
       config?.gameModsDir,
     );
@@ -660,6 +673,9 @@ export function VersionsView() {
         ) : (
           <div className="rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)] overflow-hidden">
             {filtered.map((ver) => {
+              const versionPresets = getPresetsForVersion(presets, ver.modsDir);
+              const activeVersionPreset = getActivePresetForVersion(presets, ver.modsDir);
+              const singlePreset = versionPresets.length === 1 ? versionPresets[0] : null;
               const isRenaming = renamingId === ver.id;
               const baseResourceDir = ver.isIsolated ? ver.versionDir : ver.rootPath;
               const runningInst = runningGames.find(
@@ -684,6 +700,16 @@ export function VersionsView() {
                   icon: <Puzzle className="w-3.5 h-3.5" />,
                   onSelect: () => setManagingVersion(ver),
                 },
+                ...(onCreatePresetForVersion ? [{
+                  id: "create-preset",
+                  label: "为此版本新建预设",
+                  icon: <FolderPlus className="w-3.5 h-3.5" />,
+                  onSelect: () => onCreatePresetForVersion({
+                    targetModsDir: ver.modsDir,
+                    mcVersion: ver.mcVersion,
+                    loader: getPrimaryLoader(ver),
+                  }),
+                }] : []),
                 {
                   id: "link-preset",
                   label: "接入 Mod 预设",
@@ -857,6 +883,43 @@ export function VersionsView() {
                         </div>
 
                         <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                          {singlePreset ? (
+                            <button
+                              type="button"
+                              title={`${singlePreset.isActiveInDir ? "查看" : "应用"}预设「${singlePreset.name}」`}
+                              className={`badge max-w-full cursor-pointer hover:underline ${
+                                singlePreset.isActiveInDir ? "badge-accent" : ""
+                              }`}
+                              onClick={() => {
+                                if (singlePreset.isActiveInDir) void selectPreset(singlePreset.id);
+                                else setSwitchTargetPreset({ presetId: singlePreset.id, modsDir: ver.modsDir });
+                              }}
+                            >
+                              <Layers />
+                              <span className="truncate">
+                                {singlePreset.isActiveInDir ? "✓ " : "应用 "}{singlePreset.name}
+                              </span>
+                            </button>
+                          ) : versionPresets.length > 1 && (
+                            <select
+                              aria-label={`切换 ${ver.id} 的预设`}
+                              className="input h-6 w-auto max-w-full truncate text-[11px]"
+                              value={activeVersionPreset?.id ?? ""}
+                              onChange={(e) => {
+                                const presetId = e.currentTarget.value;
+                                if (presetId && presetId !== activeVersionPreset?.id) {
+                                  setSwitchTargetPreset({ presetId, modsDir: ver.modsDir });
+                                }
+                              }}
+                            >
+                              {!activeVersionPreset && <option value="" disabled>选择预设</option>}
+                              {versionPresets.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.isActiveInDir ? "✓ " : ""}{p.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           {ver.addons.length === 0 ? (
                             <span className="text-[11px] text-[var(--text-muted)]">纯净原版</span>
                           ) : (
@@ -976,8 +1039,9 @@ export function VersionsView() {
                         aria-label={`${tHealth(locale, "title")}: ${ver.id}`}
                         onClick={() =>
                           setHealthCheckTarget({
-                            presetId: resolveVersionHealthPresetId(
+                            presetId: resolveVersionHealthPresetIdFromPresets(
                               ver.modsDir,
+                              presets,
                               config?.activePresetId,
                               config?.gameModsDir,
                             ),
@@ -1020,6 +1084,14 @@ export function VersionsView() {
           </div>
         )}
       </div>
+
+      {switchTargetPreset && (
+        <SwitchConfirmModal
+          presetId={switchTargetPreset.presetId}
+          initialTargetModsDir={switchTargetPreset.modsDir}
+          onClose={() => setSwitchTargetPreset(null)}
+        />
+      )}
 
       {showVault && (
         <WorldVaultModal

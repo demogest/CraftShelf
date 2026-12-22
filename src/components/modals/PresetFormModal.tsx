@@ -1,18 +1,28 @@
-import { FolderPlus, Loader2, PencilLine, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { FolderOpen, FolderPlus, Loader2, PencilLine, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getPresetSyncMode, setPresetSyncMode } from "../../api/cas";
+import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { tCas } from "../../i18n/domains/cas";
 import { useTranslation } from "../../i18n/useTranslation";
 import { useAppStore } from "../../store/useAppStore";
-import type { CreatePresetInput, PresetSummary } from "../../types";
+import type { CreatePresetInput, InstalledVersion, PresetSummary } from "../../types";
 import type { PresetSyncMode } from "../../types/cas";
 import { getErrorMessage } from "../../utils/errors";
-import { PRESET_ACCENT_COLORS } from "../../utils/format";
+import { normalizePathForCompare, PRESET_ACCENT_COLORS } from "../../utils/format";
+import { inferDirGroupLabel } from "../../utils/presetGrouping";
 import { Tooltip } from "../ui/Tooltip";
+
+export interface PresetFormDefaults {
+  targetModsDir?: string | null;
+  mcVersion?: string;
+  loader?: string;
+  name?: string;
+}
 
 interface PresetFormModalProps {
   initial?: PresetSummary | null;
+  defaults?: PresetFormDefaults | null;
   onClose: () => void;
   onSubmit: (data: CreatePresetInput) => Promise<boolean>;
 }
@@ -26,14 +36,94 @@ const LOADERS = [
   { id: "mixed", label: "混合/通用" },
 ];
 
-export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalProps) {
+export function getPrimaryLoader(version: InstalledVersion) {
+  return version.addons.find(({ kind }) =>
+    ["fabric", "neoforge", "forge", "quilt"].includes(kind.toLowerCase()),
+  )?.kind.toLowerCase();
+}
+
+interface PresetTargetPickerProps {
+  versions: InstalledVersion[];
+  directory: string | null;
+  onChange: (dir: string | null, version?: InstalledVersion) => void;
+  disabled: boolean;
+  switching?: boolean;
+}
+
+export function PresetTargetPicker({
+  versions, directory, onChange, disabled, switching = false,
+}: PresetTargetPickerProps) {
+  const selectRef = useRef<HTMLSelectElement>(null);
+  const dirKey = normalizePathForCompare(directory ?? "");
+  const match = versions.find((v) => normalizePathForCompare(v.modsDir) === dirKey);
+  const value = match?.modsDir ?? directory ?? "";
+  const id = switching ? "switch-target-dir" : "preset-target-dir";
+
+  // Shared versions have identical option values. Preserve the user's exact selection.
+  useLayoutEffect(() => {
+    const select = selectRef.current;
+    if (select && select.value !== value) select.value = value;
+  }, [value, versions]);
+
+  const browse = async () => {
+    try {
+      const picked = await api.pickFolder("选择目标游戏 mods 目录");
+      if (picked?.trim()) onChange(picked.trim());
+    } catch (error) {
+      useAppStore.getState().pushToast("error", getErrorMessage(error));
+    }
+  };
+
+  return (
+    <div className="field">
+      <label htmlFor={id} className="field-label">
+        {switching ? "选择目标游戏版本 / mods 目录" : "绑定游戏版本 / mods 目录"}
+      </label>
+      <div className="flex items-center gap-2">
+        <select
+          ref={selectRef}
+          id={id}
+          disabled={disabled}
+          defaultValue={value}
+          className="input min-w-0 flex-1 truncate"
+          onChange={(e) => {
+            const { value, selectedIndex } = e.currentTarget;
+            onChange(value || null, versions[selectedIndex - 1]);
+          }}
+        >
+          <option value="">{switching ? "请选择游戏版本" : "暂不绑定（通用模组清单）"}</option>
+          {versions.map((v) => (
+            <option key={v.id} value={v.modsDir}>
+              {v.id}{v.mcVersion ? ` (MC ${v.mcVersion})` : ""}{v.isIsolated ? " · 独立隔离" : ""}
+            </option>
+          ))}
+          {directory && !match && (
+            <option value={directory}>自定义目录：{inferDirGroupLabel(directory)}</option>
+          )}
+        </select>
+        <button type="button" disabled={disabled} onClick={browse} className="btn btn-secondary shrink-0">
+          <FolderOpen />
+          {switching ? "选择自定义 mods 目录" : "浏览目录"}
+        </button>
+      </div>
+      {directory && <p className="field-hint font-mono break-all">{directory}</p>}
+      {!switching && <p className="field-hint">不同版本绑定各自目录互不覆盖；多个预设可绑定同一版本互相切换。</p>}
+    </div>
+  );
+}
+
+export function PresetFormModal({ initial, defaults, onClose, onSubmit }: PresetFormModalProps) {
   const { locale } = useTranslation();
+  const installedVersions = useAppStore((s) => s.installedVersions);
   const editingId = initial?.id;
   const [syncMode, setSyncMode] = useState<PresetSyncMode | null>(editingId ? null : "hardlink");
   const [modeError, setModeError] = useState("");
-  const [name, setName] = useState(initial?.name ?? "");
-  const [mcVersion, setMcVersion] = useState(initial?.mcVersion ?? "1.21.1");
-  const [loader, setLoader] = useState(initial?.loader ?? "fabric");
+  const [name, setName] = useState(initial?.name ?? defaults?.name ?? "");
+  const [mcVersion, setMcVersion] = useState(initial?.mcVersion ?? defaults?.mcVersion ?? "1.21.1");
+  const [loader, setLoader] = useState(initial?.loader ?? defaults?.loader ?? "fabric");
+  const [targetModsDir, setTargetModsDir] = useState<string | null>(
+    initial?.targetModsDir ?? defaults?.targetModsDir ?? null,
+  );
   const [description, setDescription] = useState(initial?.description ?? "");
   const [accentColor, setAccentColor] = useState(initial?.accentColor ?? PRESET_ACCENT_COLORS[0]);
   const [submitting, setSubmitting] = useState(false);
@@ -59,6 +149,7 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
       const previousPresets = useAppStore.getState().presets;
       const ok = await onSubmit({
         name: name.trim(),
+        targetModsDir: targetModsDir?.trim() || null,
         mcVersion: mcVersion.trim(),
         loader,
         description: description.trim(),
@@ -137,6 +228,19 @@ export function PresetFormModal({ initial, onClose, onSubmit }: PresetFormModalP
               className="input"
             />
           </div>
+
+          <PresetTargetPicker
+            versions={installedVersions}
+            directory={targetModsDir}
+            disabled={submitting}
+            onChange={(dir, version) => {
+              setTargetModsDir(dir);
+              if (initial || !version) return;
+              if (version.mcVersion) setMcVersion(version.mcVersion);
+              const primaryLoader = getPrimaryLoader(version);
+              if (primaryLoader) setLoader(primaryLoader);
+            }}
+          />
 
           <div className="field">
             <label htmlFor="preset-mc-version" className="field-label">

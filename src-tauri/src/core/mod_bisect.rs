@@ -1,5 +1,5 @@
 //! A session freezes the enabled catalog and dependency edges at start. Only
-//! explicit disable may change preset rows. No operation syncs a game directory.
+//! explicit disable may change preset rows and sync the active game directory.
 use super::analyzer::{
     dep_applies_to_target, fabric_api_satisfied, fabric_component, is_sinytra_connector,
     mod_compatible_with_target, runtime_id,
@@ -8,7 +8,7 @@ use super::dep_resolver::exact_manifest_aliases;
 use super::game_launcher::RunningGameRegistry;
 use super::storage::{normalize_path_for_compare, CasStorage};
 use super::version_scanner::safe_join_under;
-use super::{destructive_guard, fs_safety, snapshots};
+use super::{destructive_guard, fs_safety, snapshots, sync_engine};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{ModLoader, PresetModItem};
@@ -673,14 +673,9 @@ pub fn disable_bisect_culprits(
         return Err(AppError::InvalidInput("请先选择已定位的冲突模组".into()));
     }
     let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
-    if cfg.active_preset_id.as_deref() == Some(pid.as_str()) {
-        if let Some(dir) = cfg.game_mods_dir.as_deref() {
-            destructive_guard::ensure_mods_dir_not_running(
-                running,
-                Path::new(dir),
-                "禁用冲突模组",
-            )?;
-        }
+    let target = snapshots::active_mods_dir(db, &cfg, pid)?;
+    if let Some(dir) = target.as_deref() {
+        destructive_guard::ensure_mods_dir_not_running(running, dir, "禁用冲突模组")?;
     }
     let current = db.get_preset_mods(pid)?;
     let mut disabled_hashes = Vec::new();
@@ -727,6 +722,10 @@ pub fn disable_bisect_culprits(
         tx.commit()?;
         Ok(())
     })?;
+    if let Some(dir) = target.as_deref() {
+        sync_engine::apply_preset_locked(db, storage, pid, dir, &cfg.disabled_mode)
+            .map_err(|e| AppError::Other(format!("冲突模组已禁用，但同步游戏目录失败：{e}")))?;
+    }
     Ok(DisableCulpritsResult {
         snapshot_id,
         disabled_hashes,
@@ -1081,6 +1080,9 @@ mod tests {
     #[test]
     fn disable_snapshots_first_and_toggles_only_selected_culprits() -> AppResult<()> {
         let f = Fixture::new()?;
+        let target = f.original.with_file_name("other").join("mods");
+        f.db.set_preset_target_mods_dir(&f.preset, target.to_str())?;
+        f.db.set_active_preset_for_dir(&target, &f.preset)?;
         let a = f.add("a", vec![])?;
         let b = f.add("b", vec![])?;
         let done = f.vote(&f.start(vec![])?, BisectVerdict::Bad)?;
@@ -1104,6 +1106,8 @@ mod tests {
         assert!(mods.iter().any(|m| m.mod_hash == b && m.enabled));
         assert!(f.db.get_setting(SESSION_KEY)?.is_none());
         assert!(!Path::new(&done.temp_copy_dir).exists());
+        assert_eq!(fs::read(target.join("b.jar"))?, b"b");
+        assert!(!target.join("a.jar").exists());
         f.check_original()
     }
 }

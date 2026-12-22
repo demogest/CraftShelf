@@ -187,13 +187,16 @@ where
     }
 
     let created_preset_id = if let Some(preset_name) = create_preset_name {
-        let created = db.create_preset(&CreatePresetInput {
-            name: preset_name,
-            description: format!("从游戏目录扫描导入: {}", game_mods_dir.display()),
-            mc_version: String::new(),
-            loader: "mixed".to_string(),
-            accent_color: "#10B981".to_string(),
-        })?;
+        let created = db.create_preset_with_target(
+            &CreatePresetInput {
+                name: preset_name,
+                description: format!("从游戏目录扫描导入: {}", game_mods_dir.display()),
+                mc_version: String::new(),
+                loader: "mixed".to_string(),
+                accent_color: "#10B981".to_string(),
+            },
+            Some(&game_mods_dir.to_string_lossy()),
+        )?;
         Some(created.id)
     } else {
         None
@@ -254,9 +257,9 @@ where
             }
         }
 
-        // Only update active_preset_id if scan had zero failures AND scanned dir matches configured game_mods_dir
         if batch.failed_files.is_empty() {
-            if let Ok(Some(configured_dir)) = db.get_setting("game_mods_dir") {
+            db.set_active_preset_for_dir(game_mods_dir, pid)?;
+            if let Some(configured_dir) = db.get_setting("game_mods_dir")? {
                 if paths_equal(game_mods_dir, Path::new(&configured_dir)) {
                     db.set_setting("active_preset_id", Some(pid))?;
                 }
@@ -652,7 +655,7 @@ pub(crate) fn apply_preset_locked(
                 storage.materialize_blob(hash, dest)?;
             }
         }
-        db.set_settings_atomic(&[("active_preset_id", Some(preset_id)), (&key, None)])
+        db.commit_preset_switch(game_mods_dir, preset_id, &key)
     })();
     if let Err(error) = result {
         if let Err(recovery) = recover_switch(db, game_mods_dir, &key) {
@@ -677,6 +680,70 @@ pub(crate) fn apply_preset_locked(
 #[cfg(test)]
 mod reliability_tests {
     use super::*;
+
+    #[test]
+    fn switching_one_version_preserves_other_active_presets() -> AppResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let cas = CasStorage::new(tmp.path())?;
+        let db = Database::open(&cas.db_path())?;
+        let dir_a = tmp.path().join("PackA/mods");
+        let dir_b = tmp.path().join("PackB/mods");
+        db.set_setting("game_mods_dir", Some(&dir_b.to_string_lossy()))?;
+        let create = |name: &str, dir: &Path| {
+            db.create_preset_with_target(
+                &CreatePresetInput {
+                    name: name.into(),
+                    description: String::new(),
+                    mc_version: String::new(),
+                    loader: "fabric".into(),
+                    accent_color: String::new(),
+                },
+                Some(&dir.to_string_lossy()),
+            )
+        };
+        let a = create("A", &dir_a)?;
+        let a2 = db.clone_preset(&a.id, "A2")?;
+        let b = create("B", &dir_b)?;
+        let src = tmp.path().join("version-b.jar");
+        fs::write(&src, b"version B")?;
+        import_jar_paths(&db, &cas, &[src], Some(&b.id), |_| {})?;
+
+        apply_preset(&db, &cas, &a.id, &dir_a, "omit")?;
+        assert_eq!(db.get_setting("active_preset_id")?, None);
+        apply_preset(&db, &cas, &b.id, &dir_b, "omit")?;
+        assert!(db.is_preset_active_in_dir(&a.id, &dir_a)?);
+        assert!(db.is_preset_active_in_dir(&b.id, &dir_b)?);
+        assert!(!db.get_preset_summary(&a2.id)?.is_active_in_dir);
+
+        apply_preset(&db, &cas, &a2.id, &dir_a, "omit")?;
+        assert!(!db.get_preset_summary(&a.id)?.is_active_in_dir);
+        assert!(db.get_preset_summary(&a2.id)?.is_active_in_dir);
+        assert!(db.get_preset_summary(&b.id)?.is_active_in_dir);
+        assert_eq!(db.get_setting("active_preset_id")?, Some(b.id));
+        assert_eq!(fs::read(dir_b.join("version-b.jar"))?, b"version B");
+        assert!(db.get_setting(&journal_key(&dir_a)?)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn scans_bind_and_activate_only_the_scanned_directory() -> AppResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let cas = CasStorage::new(tmp.path())?;
+        let db = Database::open(&cas.db_path())?;
+        let dir = tmp.path().join("mods");
+        fs::create_dir(&dir)?;
+        let scan = || scan_game_dir(&db, &cas, &dir, Some("Scanned".into()), |_| {});
+        let first = scan()?.preset_id.unwrap();
+        assert_eq!(db.resolve_preset_mods_dir(&first)?.as_ref(), Some(&dir));
+        assert!(db.get_preset_summary(&first)?.is_active_in_dir);
+        assert_eq!(db.get_setting("active_preset_id")?, None);
+        db.set_setting("game_mods_dir", Some(&dir.to_string_lossy()))?;
+        let next = scan()?.preset_id.unwrap();
+        assert!(db.is_preset_active_in_dir(&next, &dir)?);
+        assert_eq!(db.get_setting("active_preset_id")?, Some(next));
+        Ok(())
+    }
+
     #[test]
     fn failed_deployment_restores_old_files_and_active_preset() {
         let tmp = tempfile::tempdir().unwrap();
@@ -710,6 +777,7 @@ mod reliability_tests {
         assert_eq!(fs::read(dir.join("old.jar")).unwrap(), b"old");
         assert!(!dir.join("new.jar").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(db.get_active_preset_for_dir(&dir).unwrap(), None);
         assert_eq!(
             db.get_setting("active_preset_id").unwrap().as_deref(),
             Some("prev")

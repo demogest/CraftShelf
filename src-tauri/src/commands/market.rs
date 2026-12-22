@@ -107,6 +107,12 @@ pub async fn apply_preset_updates_v2(
     let cfg = state
         .db
         .get_config(&state.storage.data_dir().to_string_lossy())?;
+    let target_dir = state.db.resolve_preset_mods_dir(&preset_id)?.or_else(|| {
+        cfg.game_mods_dir
+            .as_deref()
+            .filter(|_| cfg.active_preset_id.as_deref() == Some(preset_id.as_str()))
+            .map(std::path::PathBuf::from)
+    });
     let job = DownloadJob::start(
         &state,
         app,
@@ -121,7 +127,7 @@ pub async fn apply_preset_updates_v2(
         &preset_id,
         &items,
         create_snapshot_first,
-        cfg.game_mods_dir.as_deref().map(std::path::Path::new),
+        target_dir.as_deref(),
         &cfg.disabled_mode,
     )
     .await;

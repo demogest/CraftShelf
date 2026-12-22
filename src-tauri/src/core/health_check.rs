@@ -5,19 +5,23 @@ use super::{
     cas_governance::{self, CasBlobIssueKind},
     destructive_guard, env_detector,
     game_launcher::{self, RunningGameRegistry},
-    storage::CasStorage,
+    storage::{paths_equal, CasStorage},
     sync_engine,
     version_scanner::{self, safe_join_under, version_dir},
 };
 use crate::{
     db::Database,
     error::{AppError, AppResult},
-    models::{JavaRuntime, PresetModItem},
+    models::{AppConfig, JavaRuntime, PresetModItem},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -600,6 +604,55 @@ fn check_java(
     Ok(())
 }
 
+struct VersionDirs {
+    root: PathBuf,
+    mods: PathBuf,
+}
+
+fn resolve_version_dirs(
+    db: &Database,
+    cfg: &AppConfig,
+    root_id: Option<&str>,
+    version_id: Option<&str>,
+) -> AppResult<Option<VersionDirs>> {
+    let Some(version) = version_id else {
+        return Ok(None);
+    };
+    version_scanner::validate_version_id(version)?;
+    let Some(root_id) = root_id.or(cfg.active_game_root_id.as_deref()) else {
+        return Ok(None);
+    };
+    let saved = db
+        .list_saved_game_roots()?
+        .into_iter()
+        .find(|r| r.id == root_id)
+        .ok_or_else(|| AppError::NotFound(format!("未找到游戏根目录：{root_id}")))?;
+    let root = PathBuf::from(saved.path);
+    let ver_dir = version_dir(&root, version)?;
+    let isolated = ver_dir.join("mods").is_dir()
+        || ver_dir.join("saves").is_dir()
+        || ver_dir.join("PCL").join("Setup.ini").is_file();
+    let mods = safe_join_under(if isolated { &ver_dir } else { &root }, "mods")?;
+    Ok(Some(VersionDirs { root, mods }))
+}
+
+fn sync_target(
+    db: &Database,
+    cfg: &AppConfig,
+    preset_id: &str,
+    version: Option<VersionDirs>,
+) -> AppResult<Option<PathBuf>> {
+    if let Some(dirs) = version {
+        return Ok(Some(dirs.mods));
+    }
+    Ok(db.resolve_preset_mods_dir(preset_id)?.or_else(|| {
+        cfg.game_mods_dir
+            .as_deref()
+            .filter(|d| !d.trim().is_empty() && cfg.active_preset_id.as_deref() == Some(preset_id))
+            .map(PathBuf::from)
+    }))
+}
+
 pub fn check_instance_health(
     db: &Database,
     storage: &CasStorage,
@@ -608,20 +661,29 @@ pub fn check_instance_health(
     version_id: Option<&str>,
 ) -> AppResult<InstanceHealthReport> {
     let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
-    // `Some("")` explicitly requests a version-only check without binding the global active preset.
-    let preset_id = match preset_id {
-        Some("") => None,
-        Some(id) => Some(id),
-        None => cfg.active_preset_id.as_deref(),
+    let dirs = resolve_version_dirs(db, &cfg, game_root_id, version_id)?;
+    // An empty ID explicitly requests a version-only check.
+    let preset_id = match (preset_id, &dirs) {
+        (Some(""), _) => None,
+        (Some(id), _) => Some(id.to_owned()),
+        (None, Some(dirs)) => db.get_active_preset_for_dir(&dirs.mods)?.or_else(|| {
+            let legacy = cfg.game_mods_dir.as_deref()?;
+            cfg.active_preset_id
+                .as_ref()
+                .filter(|_| paths_equal(Path::new(legacy), &dirs.mods))
+                .cloned()
+        }),
+        (None, None) if version_id.is_none() => cfg.active_preset_id.clone(),
+        (None, None) => None,
     };
     let mut report = InstanceHealthReport {
         checked_at: chrono::Utc::now().to_rfc3339(),
-        preset_id: preset_id.map(str::to_owned),
+        preset_id: preset_id.clone(),
         version_id: version_id.map(str::to_owned),
         ..Default::default()
     };
     let mut mc = String::new();
-    if let Some(id) = preset_id {
+    if let Some(id) = preset_id.as_deref() {
         let preset = db.get_preset_summary(id)?;
         let mods = db.get_preset_mods(id)?;
         check_mods(&mut report, storage, id, &preset.loader, &mods)?;
@@ -629,16 +691,8 @@ pub fn check_instance_health(
     }
     let mut major = None;
     if let Some(version) = version_id {
-        version_scanner::validate_version_id(version)?;
-        if let Some(root_id) = game_root_id.or(cfg.active_game_root_id.as_deref()) {
-            let root = db
-                .list_saved_game_roots()?
-                .into_iter()
-                .find(|r| r.id == root_id)
-                .ok_or_else(|| AppError::NotFound(format!("未找到游戏根目录：{root_id}")))?;
-            if let Some((base, required)) =
-                check_version(&mut report, Path::new(&root.path), version)?
-            {
+        if let Some(dirs) = &dirs {
+            if let Some((base, required)) = check_version(&mut report, &dirs.root, version)? {
                 mc = base;
                 major = required;
             }
@@ -649,16 +703,17 @@ pub fn check_instance_health(
     }
     check_java(&mut report, db, storage.data_dir(), &mc, major)?;
 
-    // Use the bound mods directory, just like the existing preset commands.
-    if let (Some(id), Some(dir)) = (
-        preset_id,
-        cfg.game_mods_dir.filter(|d| !d.trim().is_empty()),
-    ) {
-        let preview = sync_engine::preview_switch(db, id, Path::new(&dir), &cfg.disabled_mode)?;
+    let target = match preset_id.as_deref() {
+        Some(id) => sync_target(db, &cfg, id, dirs)?,
+        None => None,
+    };
+    if let (Some(id), Some(dir)) = (preset_id, target) {
+        let preview = sync_engine::preview_switch(db, &id, &dir, &cfg.disabled_mode)?;
         if !preview.is_in_sync {
+            let dir = &preview.game_mods_dir;
             let mut fix = FixAction::new(
                 FixActionKind::SyncPreset {
-                    preset_id: id.into(),
+                    preset_id: id,
                     game_mods_dir: dir.clone(),
                 },
                 "同步预设",
@@ -689,6 +744,7 @@ fn apply_action(
     db: &Database,
     storage: &CasStorage,
     running: &RunningGameRegistry,
+    request: &ApplyFixPlanRequest,
     kind: &FixActionKind,
 ) -> AppResult<()> {
     match kind {
@@ -719,7 +775,17 @@ fn apply_action(
         } => {
             let dir = Path::new(game_mods_dir);
             let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
-            if cfg.game_mods_dir.as_ref() != Some(game_mods_dir) {
+            let dirs = resolve_version_dirs(
+                db,
+                &cfg,
+                request.game_root_id.as_deref(),
+                request.version_id.as_deref(),
+            )?;
+            let expected = sync_target(db, &cfg, preset_id, dirs)?;
+            if expected
+                .as_deref()
+                .is_none_or(|path| !paths_equal(path, dir))
+            {
                 return Err(AppError::InvalidInput(
                     "绑定目录已更改，请重新检查。".into(),
                 ));
@@ -765,7 +831,7 @@ pub fn apply_health_fix_plan(
         if !action.safe_auto_apply || !selected.contains(&action.id) {
             continue;
         }
-        match apply_action(db, storage, running, &action.kind) {
+        match apply_action(db, storage, running, &request, &action.kind) {
             Ok(()) => result.applied_actions.push(action.id),
             Err(e) => result
                 .errors
@@ -1091,6 +1157,82 @@ mod tests {
     }
 
     #[test]
+    fn isolated_versions_check_and_sync_only_their_own_presets() -> AppResult<()> {
+        let mut f = Fixture::new();
+        let versions = f.dir.path().join("versions");
+        let a = versions.join("A").join("mods");
+        let b = versions.join("B").join("mods");
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(versions.join("B").join("saves"))?;
+        let preset_a = f.preset.clone();
+        let preset_b = f.db.clone_preset(&preset_a, "Health B")?.id;
+        f.add_mod("Alpha", "alpha", vec![]);
+        f.preset = preset_b.clone();
+        f.add_mod("Beta", "beta", vec![]);
+        // Legacy settings still point at A throughout both checks.
+        f.db.set_setting("game_mods_dir", a.to_str())?;
+        let check = |preset: Option<&str>, version: &str| {
+            check_instance_health(&f.db, &f.storage, preset, Some(&f.root_id), Some(version))
+        };
+        for (version, dir, id) in [("A", &a, &preset_a), ("B", &b, &preset_b)] {
+            let base = versions.join(version);
+            fs::write(base.join(format!("{version}.json")), r#"{"id":"1.21"}"#)?;
+            fs::write(base.join(format!("{version}.jar")), [])?;
+            if version == "B" {
+                assert!(check(None, version)?.preset_id.is_none());
+            }
+            f.db.set_preset_target_mods_dir(id, dir.to_str())?;
+            f.db.set_active_preset_for_dir(dir, id)?;
+            let report = check(None, version)?;
+            assert_eq!(report.preset_id.as_ref(), Some(id));
+            let targets_dir = |action: &FixAction| {
+                matches!(&action.kind, FixActionKind::SyncPreset { preset_id, game_mods_dir }
+                    if preset_id == id && paths_equal(Path::new(game_mods_dir), dir))
+            };
+            let bound = check_instance_health(&f.db, &f.storage, Some(id), None, None)?;
+            assert!(bound.fix_plan.iter().any(targets_dir));
+            let sync = report
+                .fix_plan
+                .iter()
+                .find(|action| targets_dir(action))
+                .unwrap();
+            let result = apply_health_fix_plan(
+                &f.db,
+                &f.storage,
+                &RunningGameRegistry::default(),
+                ApplyFixPlanRequest {
+                    preset_id: None,
+                    game_root_id: Some(f.root_id.clone()),
+                    version_id: Some(version.into()),
+                    action_ids: vec![sync.id.clone()],
+                },
+            )?;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.applied_actions, std::slice::from_ref(&sync.id));
+            let refreshed = result.refreshed_report.unwrap();
+            assert!(!refreshed
+                .issues
+                .iter()
+                .any(|i| i.code == "preset_out_of_sync"));
+        }
+        assert_eq!(fs::read(a.join("Alpha.jar"))?, b"Alpha");
+        assert_eq!(fs::read(b.join("Beta.jar"))?, b"Beta");
+        assert!(!a.join("Beta.jar").exists() && !b.join("Alpha.jar").exists());
+        assert!(f.db.is_preset_active_in_dir(&preset_a, &a)?);
+        assert!(f.db.is_preset_active_in_dir(&preset_b, &b)?);
+        assert_eq!(
+            f.db.get_setting("active_preset_id")?,
+            Some(preset_a.clone())
+        );
+        // Explicitly checking A against B must preview B without changing either directory.
+        assert!(check(Some(&preset_a), "B")?.fix_plan.iter().any(|action| {
+            matches!(&action.kind, FixActionKind::SyncPreset { game_mods_dir, .. }
+                if paths_equal(Path::new(game_mods_dir), &b))
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn version_conflict_preserves_the_shared_provider() {
         let f = Fixture::new();
         let dependent = f.add_mod(
@@ -1268,7 +1410,9 @@ mod tests {
         .unwrap();
         fs::write(ver_dir.join("1.20.4.jar"), b"jar").unwrap();
 
-        // Default `None` still falls back to active preset and sees the blocking issue
+        // This shared version can inherit the legacy preset only for the matching directory.
+        f.db.set_setting("game_mods_dir", root_path.join("mods").to_str())
+            .unwrap();
         let with_active =
             check_instance_health(&f.db, &f.storage, None, Some(&f.root_id), Some("1.20.4"))
                 .unwrap();

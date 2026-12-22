@@ -376,8 +376,6 @@ pub(crate) async fn launch_game(
     if let Some(pid) = req.sync_preset_id.as_deref() {
         let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
         crate::core::sync_engine::apply_preset(db, storage, pid, &mods_dir, &cfg.disabled_mode)?;
-        db.set_setting("game_mods_dir", Some(&mods_dir.to_string_lossy()))?;
-        db.set_setting("active_preset_id", Some(pid))?;
     }
 
     let mut child = cmd

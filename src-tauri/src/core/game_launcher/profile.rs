@@ -153,17 +153,22 @@ pub(super) fn record_clean_launch_history(app: &AppHandle, game_dir: &Path, vers
     };
     let db = &state.db;
     let game_dir_str = game_dir.to_string_lossy();
+    let expected = game_dir.join("mods");
     let linked_preset_id = db
-        .get_installed_modpack_by_version_dir(&game_dir_str)
+        .get_active_preset_for_dir(&expected)
         .ok()
         .flatten()
-        .and_then(|pack| pack.preset_id)
+        .or_else(|| {
+            db.get_installed_modpack_by_version_dir(&game_dir_str)
+                .ok()
+                .flatten()
+                .and_then(|pack| pack.preset_id)
+        })
         .or_else(|| {
             let cfg = db
                 .get_config(&state.storage.data_dir().to_string_lossy())
                 .ok()?;
             let mods_dir = cfg.game_mods_dir?;
-            let expected = game_dir.join("mods");
             if crate::core::storage::paths_equal(Path::new(&mods_dir), &expected) {
                 cfg.active_preset_id
             } else {

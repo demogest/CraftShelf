@@ -308,7 +308,7 @@ where
         mods_dir
     };
 
-    // 7. Optionally create (or reuse) a linked CraftShelf Mod Preset and bind game_mods_dir
+    // 7. Create or reuse a preset and activate it for this version's mods directory.
     let created_preset_id = if req.create_preset {
         let preset_loader = req
             .loader_kind
@@ -323,20 +323,20 @@ where
         let preset = if let Some(existing) = existing_preset {
             Ok(existing)
         } else {
-            db.create_preset(&CreatePresetInput {
-                name: vname.to_string(),
-                description: format!("绑定自游戏版本 {vname} (MC {})", req.mc_version),
-                mc_version: req.mc_version.clone(),
-                loader: preset_loader,
-                accent_color: "#10B981".to_string(),
-            })
+            db.create_preset_with_target(
+                &CreatePresetInput {
+                    name: vname.to_string(),
+                    description: format!("绑定自游戏版本 {vname} (MC {})", req.mc_version),
+                    mc_version: req.mc_version.clone(),
+                    loader: preset_loader,
+                    accent_color: "#10B981".to_string(),
+                },
+                Some(&mods_dir.to_string_lossy()),
+            )
         };
         match preset {
             Ok(preset) => {
-                if let Err(e) = db
-                    .set_setting("game_mods_dir", Some(&mods_dir.to_string_lossy()))
-                    .and_then(|_| db.set_setting("active_preset_id", Some(&preset.id)))
-                {
+                if let Err(e) = db.set_active_preset_for_dir(&mods_dir, &preset.id) {
                     notes.push(format!("版本已安装，绑定预设失败：{e}"));
                 }
                 Some(preset.id)

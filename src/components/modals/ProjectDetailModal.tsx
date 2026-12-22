@@ -53,7 +53,6 @@ export function ProjectDetailModal({
   onClose,
 }: ProjectDetailModalProps) {
   const { locale } = useTranslation();
-  const config = useAppStore((s) => s.config);
   const pushToast = useAppStore((s) => s.pushToast);
   const setProgress = useAppStore((s) => s.setProgress);
   const refreshAll = useAppStore((s) => s.refreshAll);
@@ -305,7 +304,8 @@ export function ProjectDetailModal({
     : [];
 
   const isTargetPresetActive =
-    target.kind === "preset" && target.presetId != null && config?.activePresetId === target.presetId;
+    target.kind === "preset" &&
+    presets.find((p) => p.id === target.presetId)?.isActiveInDir === true;
 
   const cancelDownload = async () => {
     setCancelling(true);
@@ -355,7 +355,7 @@ export function ProjectDetailModal({
         targetVersionDir: target.versionDir,
         targetSaveName: isDatapack ? saveName : undefined,
         targetModsDir: target.modsDir,
-        autoSyncPreset: autoSync,
+        autoSyncPreset: isTargetPresetActive && autoSync,
         installDependencies: projectType === "mod" && installDeps,
         selectedDependencies: projectType === "mod" && installDeps && depPlan ? selectedDepObjects : null,
         mcVersion: effectiveMcVersion,

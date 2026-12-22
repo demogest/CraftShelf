@@ -1,5 +1,7 @@
 import type { InstanceHealthReport } from "../types/health.ts";
+import type { PresetSummary } from "../types/index.ts";
 import { normalizePathForCompare } from "./format.ts";
+import { getActivePresetForVersion } from "./presetGrouping.ts";
 
 export interface PreLaunchGateOptions {
   /** True when the launch call itself will sync the preset before starting the game. */
@@ -24,6 +26,18 @@ export function resolveVersionHealthPresetId(
     return "";
   }
   return normalizePathForCompare(verDir) === normalizePathForCompare(boundDir) ? pid : "";
+}
+
+export function resolveVersionHealthPresetIdFromPresets(
+  versionModsDir: string | null | undefined,
+  presets: readonly PresetSummary[],
+  fallbackActivePresetId?: string | null,
+  fallbackGameModsDir?: string | null,
+): string {
+  return (
+    getActivePresetForVersion(presets, versionModsDir)?.id ??
+    resolveVersionHealthPresetId(versionModsDir, fallbackActivePresetId, fallbackGameModsDir)
+  );
 }
 
 /**

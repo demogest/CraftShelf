@@ -2,11 +2,12 @@ use super::{storage::CasStorage, sync_engine};
 use crate::{
     db::Database,
     error::{AppError, AppResult},
+    models::AppConfig,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,6 +209,35 @@ pub fn restore_preset_snapshot(
         .map_err(|e| AppError::Other(format!("预设已恢复，但同步游戏目录失败：{e}")))
 }
 
+fn is_active(db: &Database, cfg: &AppConfig, pid: &str, dir: &Path) -> AppResult<bool> {
+    Ok(db.is_preset_active_in_dir(pid, dir)?
+        || (db.get_active_preset_for_dir(dir)?.is_none()
+            && cfg.active_preset_id.as_deref() == Some(pid)
+            && cfg
+                .game_mods_dir
+                .as_deref()
+                .map(Path::new)
+                .is_some_and(|g| super::storage::paths_equal(g, dir))))
+}
+
+// Callers hold the write lock through the running-game check and deployment.
+pub(super) fn active_mods_dir(
+    db: &Database,
+    cfg: &AppConfig,
+    pid: &str,
+) -> AppResult<Option<PathBuf>> {
+    let target = db.resolve_preset_mods_dir(pid)?.or_else(|| {
+        cfg.game_mods_dir
+            .as_deref()
+            .filter(|_| cfg.active_preset_id.as_deref() == Some(pid))
+            .map(PathBuf::from)
+    });
+    match target {
+        Some(dir) if is_active(db, cfg, pid, &dir)? => Ok(Some(dir)),
+        _ => Ok(None),
+    }
+}
+
 // Caller holds begin_write. Recheck the binding under the lock after remote work.
 pub(super) fn sync_if_active(
     db: &Database,
@@ -218,10 +248,7 @@ pub(super) fn sync_if_active(
 ) -> AppResult<bool> {
     let Some(dir) = dir else { return Ok(false) };
     let cfg = db.get_config(&storage.data_dir().to_string_lossy())?;
-    if cfg.active_preset_id.as_deref() != Some(pid)
-        || cfg.game_mods_dir.as_deref().map(Path::new) != Some(dir)
-        || cfg.disabled_mode != mode
-    {
+    if cfg.disabled_mode != mode || !is_active(db, &cfg, pid, dir)? {
         return Ok(false);
     }
     sync_engine::apply_preset_locked(db, storage, pid, dir, mode)?;
@@ -255,6 +282,49 @@ pub fn delete_preset_snapshot(db: &Database, id: &str) -> AppResult<()> {
 mod tests {
     use super::*;
     use crate::models::CreatePresetInput;
+
+    #[test]
+    fn directory_activity_takes_priority_over_legacy_settings() -> AppResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let cas = CasStorage::new(tmp.path())?;
+        let db = Database::open(&cas.db_path())?;
+        let dir = tmp.path().join("version/mods");
+        let p = db.create_preset_with_target(
+            &CreatePresetInput {
+                name: "active".into(),
+                description: String::new(),
+                mc_version: String::new(),
+                loader: "fabric".into(),
+                accent_color: String::new(),
+            },
+            dir.to_str(),
+        )?;
+        let other = db.clone_preset(&p.id, "other")?;
+        db.set_setting("game_mods_dir", dir.to_str())?;
+        db.set_setting("active_preset_id", Some(&other.id))?;
+        db.set_active_preset_for_dir(&dir, &p.id)?;
+        let _guard = cas.begin_write()?;
+        let cfg = db.get_config(&cas.data_dir().to_string_lossy())?;
+        assert_eq!(active_mods_dir(&db, &cfg, &other.id)?, None);
+        assert!(!sync_if_active(
+            &db,
+            &cas,
+            &other.id,
+            Some(&dir),
+            &cfg.disabled_mode
+        )?);
+        assert!(!sync_if_active(&db, &cas, &p.id, Some(&dir), "stale")?);
+        assert!(!dir.exists());
+        assert!(sync_if_active(
+            &db,
+            &cas,
+            &p.id,
+            Some(&dir),
+            &cfg.disabled_mode
+        )?);
+        assert!(dir.is_dir());
+        Ok(())
+    }
 
     #[test]
     fn expiry_only_deletes_older_snapshots_of_this_preset() {

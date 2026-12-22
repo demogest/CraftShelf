@@ -537,9 +537,22 @@ pub(crate) fn normalize_path_for_compare(path: &Path) -> PathBuf {
     }
 }
 
+/// Stable key for directory bindings, including paths whose leaf does not exist yet.
+pub fn normalize_dir_key(path: &Path) -> String {
+    let normalized = normalize_path_for_compare(path);
+    let key = normalized.to_string_lossy();
+    #[cfg(windows)]
+    let key = key.replace('\\', "/");
+    if normalized.parent().is_none() {
+        key.to_string()
+    } else {
+        key.trim_end_matches('/').to_owned()
+    }
+}
+
 /// Check whether two paths refer to the same directory/file (case-insensitive on Windows).
 pub fn paths_equal(a: &Path, b: &Path) -> bool {
-    normalize_path_for_compare(a) == normalize_path_for_compare(b)
+    normalize_dir_key(a) == normalize_dir_key(b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -982,6 +995,31 @@ pub fn migrate_data_directory(
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn directory_keys_match_path_comparison_and_preserve_roots() {
+        #[cfg(windows)]
+        {
+            let a = Path::new(r"\\?\C:\CraftShelf\PackA\MoDs\");
+            let b = Path::new("c:/craftshelf/packa/mods/");
+            assert_eq!(normalize_dir_key(a), "c:/craftshelf/packa/mods");
+            assert_eq!(normalize_dir_key(a), normalize_dir_key(b));
+            assert!(paths_equal(a, b));
+            assert_eq!(normalize_dir_key(Path::new(r"C:\")), "c:/");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_dir_key(Path::new("/")), "/");
+            assert!(paths_equal(
+                Path::new("/PackA/mods/"),
+                Path::new("/PackA/mods")
+            ));
+            assert!(!paths_equal(
+                Path::new("/PackA/mods"),
+                Path::new("/packa/mods")
+            ));
+        }
+    }
 
     #[test]
     fn detailed_resolution_preserves_precedence_and_relative_paths() {

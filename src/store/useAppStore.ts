@@ -45,6 +45,7 @@ import type {
   ProtocolHandlerStatus,
   ResolvedExternalLink,
   RunningGameInfo,
+  ScanDirResult,
   SettingsTab,
   SyncPreview,
   SystemEnvSummary,
@@ -54,6 +55,7 @@ import type {
 } from "../types";
 import { formatAccountProvider, normalizePathForCompare } from "../utils/format";
 import { classifyModpackInstallResult } from "../utils/modpackOutcome";
+import { getPresetsForVersion } from "../utils/presetGrouping";
 import {
   MIGRATION_LOCK_MESSAGE,
   shouldBlockLaunch,
@@ -235,6 +237,7 @@ interface AppStore {
 
   createPreset: (input: CreatePresetInput) => Promise<PresetSummary | null>;
   updatePreset: (input: UpdatePresetInput) => Promise<boolean>;
+  setPresetTargetModsDir: (presetId: string, targetModsDir: string | null) => Promise<boolean>;
   deletePreset: (presetId: string) => Promise<boolean>;
   clonePreset: (sourceId: string, newName: string) => Promise<boolean>;
 
@@ -245,8 +248,15 @@ interface AppStore {
   deleteLibraryMods: (hashes: string[]) => Promise<boolean>;
   gcOrphans: () => Promise<boolean>;
 
-  refreshSyncStatus: (presetId?: string | null) => Promise<SyncPreview | null>;
-  applyPresetNow: (presetId: string) => Promise<boolean>;
+  refreshSyncStatus: (
+    presetId?: string | null,
+    overrideTargetModsDir?: string | null,
+  ) => Promise<SyncPreview | null>;
+  applyPresetNow: (
+    presetId: string,
+    targetModsDir?: string | null,
+    bindTarget?: boolean,
+  ) => Promise<boolean>;
 
   openImportPreview: (zipPath: string) => Promise<void>;
   clearImportPreview: () => void;
@@ -339,6 +349,20 @@ let hasAutoOpenedAppUpdateModal = false;
 const exitedInstanceIds = new Set<string>();
 const manualStopInstanceIds = new Set<string>();
 let crashAnalysisSeq = 0;
+
+function resolveSelectedPresetId(
+  presets: PresetSummary[],
+  currentId: string | null,
+  config: AppConfig,
+): string | null {
+  return (
+    presets.find((p) => p.id === currentId)?.id ??
+    presets.find((p) => p.id === config.activePresetId)?.id ??
+    presets.find((p) => p.isActiveInDir)?.id ??
+    presets[0]?.id ??
+    null
+  );
+}
 
 function recordManualStop(instanceId: string) {
   manualStopInstanceIds.add(instanceId);
@@ -549,10 +573,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         }),
       ]);
       applyThemeClass(config.theme);
-      const initialId =
-        (config.activePresetId && presets.some((p) => p.id === config.activePresetId)
-          ? config.activePresetId
-          : presets[0]?.id) ?? null;
+      const initialId = resolveSelectedPresetId(presets, get().selectedPresetId, config);
       const shouldAutoTour = !config.onboardingCompleted;
 
       set({
@@ -1063,28 +1084,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   linkVersionModsAsPreset: async (version) => {
-    const dirOk = await get().setGameDir(version.modsDir);
-    if (!dirOk) return false;
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
 
-    const existing = get().presets.find(
-      (p) => p.name.toLowerCase() === version.id.toLowerCase(),
-    );
+    const bound = getPresetsForVersion(get().presets, version.modsDir);
+    const existing = bound.find((p) => p.isActiveInDir) ?? bound[0];
     if (existing) {
       await get().selectPreset(existing.id);
-      set({ activeView: "preset" });
-      get().pushToast("info", `已切换至关联预设「${existing.name}」并绑定该版本 mods 目录`);
+      get().pushToast("info", `已切换至关联预设「${existing.name}」`);
       return true;
     }
 
-    const scanOk = await get().scanCurrentGameDir(version.modsDir, version.id);
-    if (scanOk) {
-      const created = get().presets.find(
-        (p) => p.name.toLowerCase() === version.id.toLowerCase(),
-      );
-      const versionLoader =
-        version.addons.find((a) =>
-          ["neoforge", "forge", "fabric", "quilt"].includes(a.kind.toLowerCase()),
-        )?.kind.toLowerCase() ?? "mixed";
+    const versionLoader =
+      version.addons.find((a) =>
+        ["neoforge", "forge", "fabric", "quilt"].includes(a.kind.toLowerCase()),
+      )?.kind.toLowerCase() ?? "mixed";
+    const description = `绑定自游戏版本 ${version.id} (MC ${version.mcVersion})`;
+    let scan: ScanDirResult | undefined;
+    try {
+      scan = await api.scanGameDir(version.modsDir, version.id);
+      await finishGameDirScan(scan);
+      const created = get().presets.find((p) => p.id === scan?.presetId);
       if (
         created &&
         (created.mcVersion !== version.mcVersion || created.loader !== versionLoader)
@@ -1092,15 +1114,31 @@ export const useAppStore = create<AppStore>((set, get) => ({
         await get().updatePreset({
           id: created.id,
           name: created.name,
-          description: created.description || `绑定自游戏版本 ${version.id} (MC ${version.mcVersion})`,
+          description: created.description || description,
           mcVersion: version.mcVersion || created.mcVersion,
           loader: versionLoader,
           accentColor: created.accentColor,
         });
       }
       set({ activeView: "preset" });
+      return true;
+    } catch (e) {
+      set({ progress: null });
+      // A new version may not have a mods directory until its first sync.
+      if (!scan && parseAppError(e).code === "NOT_FOUND") {
+        const created = await get().createPreset({
+          name: version.id,
+          description,
+          mcVersion: version.mcVersion,
+          loader: versionLoader,
+          accentColor: "#10B981",
+          targetModsDir: version.modsDir,
+        });
+        return created !== null;
+      }
+      get().pushToast("error", `扫描目录失败: ${getErrorMessage(e)}`);
+      return false;
     }
-    return scanOk;
   },
 
   refreshAll: async (preferPresetId) => {
@@ -1111,12 +1149,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     ]);
     applyThemeClass(config.theme);
     const currentId = preferPresetId !== undefined ? preferPresetId : get().selectedPresetId;
-    const validId =
-      (currentId && presets.some((p) => p.id === currentId)
-        ? currentId
-        : config.activePresetId && presets.some((p) => p.id === config.activePresetId)
-          ? config.activePresetId
-          : presets[0]?.id) ?? null;
+    const validId = resolveSelectedPresetId(presets, currentId, config);
 
     const reqId = ++selectPresetReqId;
     set({ config, presets, libraryMods, selectedPresetId: validId });
@@ -1314,12 +1347,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     try {
       const res = await api.scanGameDir(path, createPresetName);
-      set({ progress: null });
-      await get().refreshAll(res.presetId ?? undefined);
-      get().pushToast(
-        "success",
-        `扫描完成：发现 ${res.totalFound} 个模组（新增 ${res.importedNew}，复用 ${res.reusedExisting}）`,
-      );
+      await finishGameDirScan(res);
       return true;
     } catch (e) {
       set({ progress: null });
@@ -1357,6 +1385,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return true;
     } catch (e) {
       get().pushToast("error", `更新预设失败: ${getErrorMessage(e)}`);
+      return false;
+    }
+  },
+
+  setPresetTargetModsDir: async (presetId, targetModsDir) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return false;
+    }
+    try {
+      const updated = await api.setPresetTargetModsDir(presetId, targetModsDir);
+      await get().refreshAll(get().selectedPresetId ?? updated.id);
+      get().pushToast("success", targetModsDir ? "已更新预设绑定的 mods 目录" : "已解除预设目录绑定");
+      return true;
+    } catch (e) {
+      get().pushToast("error", `更新预设目录绑定失败: ${getErrorMessage(e)}`);
       return false;
     }
   },
@@ -1512,16 +1556,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  refreshSyncStatus: async (presetId) => {
+  refreshSyncStatus: async (presetId, overrideTargetModsDir) => {
     const reqId = ++refreshSyncReqId;
-    const pid = presetId ?? get().selectedPresetId;
-    const gameDir = get().config?.gameModsDir;
-    if (!pid || !gameDir) {
+    const { selectedPresetId, presets, currentDetail } = get();
+    const pid = presetId ?? selectedPresetId;
+    const preset =
+      presets.find((p) => p.id === pid) ??
+      (currentDetail?.preset.id === pid ? currentDetail.preset : null);
+    const effectiveDir = overrideTargetModsDir ?? preset?.targetModsDir ?? null;
+    if (!pid || !effectiveDir) {
       set({ syncPreview: null });
       return null;
     }
     try {
-      const preview = await api.previewSwitchPreset(pid);
+      const preview = await api.previewSwitchPreset(pid, effectiveDir);
       if (reqId !== refreshSyncReqId) return null;
       set({ syncPreview: preview });
       return preview;
@@ -1533,14 +1581,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  applyPresetNow: async (presetId) => {
+  applyPresetNow: async (presetId, targetModsDir, bindTarget) => {
     if (get().migrationPendingRestart) {
       get().pushToast("info", MIGRATION_LOCK_MESSAGE);
       return false;
     }
     try {
-      const res = await api.applyPreset(presetId);
+      const res = await api.applyPreset(presetId, targetModsDir ?? null, bindTarget);
       await get().refreshAll(presetId);
+      void get().refreshInstalledVersions();
       const protectedHint =
         res.protectedUntracked > 0
           ? `，并自动保护收录了 ${res.protectedUntracked} 个手动放入的模组`
@@ -1983,6 +2032,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       if (effectiveReq.syncPresetId) {
         await get().refreshAll(effectiveReq.syncPresetId);
+        void get().refreshInstalledVersions();
       }
       void get().loadAccounts();
     } catch (e) {
@@ -2390,6 +2440,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setAppUpdateProgress: (appUpdateProgress) => set({ appUpdateProgress }),
 }));
+
+async function finishGameDirScan(res: ScanDirResult) {
+  useAppStore.setState({ progress: null });
+  await useAppStore.getState().refreshAll(res.presetId ?? undefined);
+  useAppStore.getState().pushToast(
+    "success",
+    `扫描完成：发现 ${res.totalFound} 个模组（新增 ${res.importedNew}，复用 ${res.reusedExisting}）`,
+  );
+}
 
 if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
   const darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");

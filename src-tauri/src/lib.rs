@@ -364,6 +364,7 @@ pub fn run() {
             commands::presets::get_preset_detail,
             commands::presets::create_preset,
             commands::presets::update_preset,
+            commands::presets::set_preset_target_mods_dir,
             commands::presets::delete_preset,
             commands::presets::clone_preset,
             commands::presets::add_library_mods_to_preset,

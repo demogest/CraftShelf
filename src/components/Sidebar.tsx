@@ -1,8 +1,11 @@
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Compass,
   Copy,
   Edit3,
+  Folder,
   FolderOpen,
   FolderUp,
   Gamepad2,
@@ -14,22 +17,29 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { TOUR_ANCHORS } from "../config/onboarding";
 import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
-import type { PresetSummary } from "../types";
+import type { InstalledVersion, PresetSummary } from "../types";
 import { formatAccountProvider } from "../utils/format";
+import { groupPresetsByTarget } from "../utils/presetGrouping";
 import { PlayerAvatar } from "./PlayerAvatar";
+import { getPrimaryLoader, type PresetFormDefaults } from "./modals/PresetFormModal";
 import { ActionMenu } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
 import { Tooltip } from "./ui/Tooltip";
 
 interface SidebarProps {
-  onCreatePreset: () => void;
+  onCreatePreset: (defaults?: PresetFormDefaults) => void;
   onImportPresetClick: () => void;
   onEditPreset: (preset: PresetSummary) => void;
   onExportPreset: (preset: PresetSummary) => void;
+}
+
+function inferPrimaryLoader(version: InstalledVersion | null, presets: PresetSummary[]) {
+  const loader = version && getPrimaryLoader(version);
+  return loader || presets[0]?.loader || "mixed";
 }
 
 interface NavItemProps {
@@ -78,8 +88,13 @@ export function Sidebar({
   onExportPreset,
 }: SidebarProps) {
   const { t } = useTranslation();
-  const config = useAppStore((s) => s.config);
   const presets = useAppStore((s) => s.presets);
+  const installedVersions = useAppStore((s) => s.installedVersions);
+  const groups = useMemo(
+    () => groupPresetsByTarget(presets, installedVersions),
+    [presets, installedVersions],
+  );
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const selectedPresetId = useAppStore((s) => s.selectedPresetId);
   const openLinkImportModal = useAppStore((s) => s.openLinkImportModal);
   const activeView = useAppStore((s) => s.activeView);
@@ -106,6 +121,110 @@ export function Sidebar({
   const accountStatusLabel = needsLogin
     ? `${provider} · ${t("accounts.status.reloginRequired")}`
     : provider;
+
+  const renderPreset = (preset: PresetSummary) => {
+    const isSelected = activeView === "preset" && selectedPresetId === preset.id;
+    const isActiveInGame = preset.isActiveInDir;
+    const metaLine = preset.mcVersion
+      ? `${preset.mcVersion} · ${preset.enabledMods}/${preset.totalMods}`
+      : `${preset.enabledMods}/${preset.totalMods}`;
+
+    return (
+      <button
+        key={preset.id}
+        type="button"
+        aria-current={isSelected ? "page" : undefined}
+        onClick={() => void selectPreset(preset.id)}
+        onContextMenu={(e) => {
+          openContextMenu(
+            e,
+            [
+              {
+                id: "preset-open",
+                label: t("presets.contextMenu.open"),
+                icon: <FolderOpen className="w-3.5 h-3.5" />,
+                onSelect: () => void selectPreset(preset.id),
+              },
+              {
+                id: "preset-edit",
+                label: t("presets.contextMenu.edit"),
+                icon: <Edit3 className="w-3.5 h-3.5" />,
+                dividerBefore: true,
+                onSelect: () => onEditPreset(preset),
+              },
+              {
+                id: "preset-clone",
+                label: t("presets.contextMenu.clone"),
+                icon: <Copy className="w-3.5 h-3.5" />,
+                onSelect: () =>
+                  void clonePreset(preset.id, `${preset.name} (${t("presets.cloneSuffix")})`),
+              },
+              {
+                id: "preset-export",
+                label: t("presets.contextMenu.export"),
+                icon: <Share2 className="w-3.5 h-3.5" />,
+                onSelect: () => onExportPreset(preset),
+              },
+              {
+                id: "preset-delete",
+                label: t("presets.contextMenu.delete"),
+                icon: <Trash2 className="w-3.5 h-3.5" />,
+                dividerBefore: true,
+                danger: true,
+                onSelect: () => setDeletingPreset(preset),
+              },
+            ],
+            t("presets.contextMenu.ariaLabel", { name: preset.name }),
+          );
+        }}
+        className={`relative w-full text-left rounded-md px-2.5 py-1.5 transition-colors border ${
+          isSelected
+            ? "bg-[var(--bg-surface)] border-[var(--border-subtle)]"
+            : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
+        }`}
+      >
+        {isSelected && (
+          <span
+            aria-hidden="true"
+            className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full"
+            style={{ backgroundColor: preset.accentColor || "#10B981" }}
+          />
+        )}
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: preset.accentColor || "#10B981" }}
+              aria-hidden="true"
+            />
+            <span
+              className={`text-[13px] leading-4 truncate ${
+                isSelected
+                  ? "font-semibold text-[var(--text-primary)]"
+                  : "font-medium text-[var(--text-primary)]"
+              }`}
+              title={preset.name}
+            >
+              {preset.name}
+            </span>
+          </div>
+          {isActiveInGame && (
+            <Tooltip content={t("presets.activeInVersion")} side="right">
+              <span
+                className="shrink-0 inline-flex text-emerald-500"
+                aria-label={t("presets.activeInVersion")}
+              >
+                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+              </span>
+            </Tooltip>
+          )}
+        </div>
+        <div className="mt-0.5 text-[11px] leading-4 text-[var(--text-muted)] tabular-nums truncate pl-3.5">
+          {metaLine}
+        </div>
+      </button>
+    );
+  };
 
   return (
     <aside className="w-[184px] lg:w-[208px] shrink-0 flex flex-col bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] select-none">
@@ -164,7 +283,7 @@ export function Sidebar({
                 id: "create-preset",
                 label: t("presets.createBlank"),
                 icon: <Plus className="w-3.5 h-3.5" />,
-                onSelect: onCreatePreset,
+                onSelect: () => onCreatePreset(),
               },
               {
                 id: "import-preset",
@@ -181,113 +300,68 @@ export function Sidebar({
           {presets.length === 0 ? (
             <div className="mx-0.5 mt-1 px-2.5 py-4 rounded-lg border border-dashed border-[var(--border-strong)] text-center flex flex-col items-center gap-2">
               <p className="text-xs font-medium text-[var(--text-secondary)]">{t("presets.sidebarEmpty")}</p>
-              <button type="button" onClick={onCreatePreset} className="btn btn-secondary btn-sm">
+              <button type="button" onClick={() => onCreatePreset()} className="btn btn-secondary btn-sm">
                 <Plus />
                 {t("presets.createFirst")}
               </button>
             </div>
           ) : (
-            presets.map((preset) => {
-              const isSelected = activeView === "preset" && selectedPresetId === preset.id;
-              const isActiveInGame = config?.activePresetId === preset.id;
-              const metaLine = preset.mcVersion
-                ? `${preset.mcVersion} · ${preset.enabledMods}/${preset.totalMods}`
-                : `${preset.enabledMods}/${preset.totalMods}`;
+            groups.map((group) => {
+              const collapsed = collapsedGroups[group.key] ?? false;
+              const Chevron = collapsed ? ChevronRight : ChevronDown;
+              const Icon = group.kind === "version" ? Gamepad2 : group.kind === "custom_dir" ? Folder : Package;
+              const createLabel = group.kind === "custom_dir"
+                ? t("presets.createForDirTooltip")
+                : t("presets.createForVersionTooltip");
 
               return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  aria-current={isSelected ? "page" : undefined}
-                  onClick={() => void selectPreset(preset.id)}
-                  onContextMenu={(e) => {
-                    openContextMenu(
-                      e,
-                      [
-                        {
-                          id: "preset-open",
-                          label: t("presets.contextMenu.open"),
-                          icon: <FolderOpen className="w-3.5 h-3.5" />,
-                          onSelect: () => void selectPreset(preset.id),
-                        },
-                        {
-                          id: "preset-edit",
-                          label: t("presets.contextMenu.edit"),
-                          icon: <Edit3 className="w-3.5 h-3.5" />,
-                          dividerBefore: true,
-                          onSelect: () => onEditPreset(preset),
-                        },
-                        {
-                          id: "preset-clone",
-                          label: t("presets.contextMenu.clone"),
-                          icon: <Copy className="w-3.5 h-3.5" />,
-                          onSelect: () =>
-                            void clonePreset(preset.id, `${preset.name} (${t("presets.cloneSuffix")})`),
-                        },
-                        {
-                          id: "preset-export",
-                          label: t("presets.contextMenu.export"),
-                          icon: <Share2 className="w-3.5 h-3.5" />,
-                          onSelect: () => onExportPreset(preset),
-                        },
-                        {
-                          id: "preset-delete",
-                          label: t("presets.contextMenu.delete"),
-                          icon: <Trash2 className="w-3.5 h-3.5" />,
-                          dividerBefore: true,
-                          danger: true,
-                          onSelect: () => setDeletingPreset(preset),
-                        },
-                      ],
-                      t("presets.contextMenu.ariaLabel", { name: preset.name }),
-                    );
-                  }}
-                  className={`relative w-full text-left rounded-md px-2.5 py-1.5 transition-colors border ${
-                    isSelected
-                      ? "bg-[var(--bg-surface)] border-[var(--border-subtle)]"
-                      : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  {isSelected && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full"
-                      style={{ backgroundColor: preset.accentColor || "#10B981" }}
-                    />
-                  )}
-                  <div className="flex items-center justify-between gap-1.5 min-w-0">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: preset.accentColor || "#10B981" }}
-                        aria-hidden="true"
-                      />
-                      <span
-                        className={`text-[13px] leading-4 truncate ${
-                          isSelected
-                            ? "font-semibold text-[var(--text-primary)]"
-                            : "font-medium text-[var(--text-primary)]"
-                        }`}
-                        title={preset.name}
+                <div key={group.key}>
+                  <div className="flex items-center gap-0.5">
+                    <Tooltip content={group.targetModsDir ?? t("presets.sidebarUnboundHint")} side="right">
+                      <button
+                        type="button"
+                        aria-expanded={!collapsed}
+                        onClick={() => setCollapsedGroups((prev) => ({
+                          ...prev,
+                          [group.key]: !prev[group.key],
+                        }))}
+                        className="flex flex-1 min-w-0 items-center gap-1 h-7 px-1 rounded-md text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       >
-                        {preset.name}
-                      </span>
-                    </div>
-                    {isActiveInGame && (
-                      <Tooltip content={t("presets.activeInGame")} side="right">
-                        <span
-                          className="shrink-0 inline-flex text-emerald-500"
-                          aria-label={t("presets.activeInGame")}
-                        >
-                          <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                        <Chevron className="size-3 shrink-0" />
+                        <Icon className="size-3.5 shrink-0 text-[var(--text-muted)]" />
+                        <span className="truncate">
+                          {group.kind === "unbound" ? t("presets.sidebarUnboundGroup") : group.label}
                         </span>
+                        {group.presets.length > 1 && (
+                          <span className="shrink-0 px-1 rounded bg-[var(--bg-hover)] text-[11px] text-[var(--text-muted)] tabular-nums">
+                            {group.presets.length}
+                          </span>
+                        )}
+                      </button>
+                    </Tooltip>
+                    {group.kind !== "unbound" && (
+                      <Tooltip content={createLabel} side="right">
+                        <button
+                          type="button"
+                          aria-label={createLabel}
+                          onClick={() => onCreatePreset({
+                            targetModsDir: group.targetModsDir,
+                            mcVersion: group.version?.mcVersion || group.presets[0]?.mcVersion || "",
+                            loader: inferPrimaryLoader(group.version, group.presets),
+                          })}
+                          className="size-6 shrink-0 flex items-center justify-center rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <Plus className="size-3.5" />
+                        </button>
                       </Tooltip>
                     )}
                   </div>
-                  <div className="mt-0.5 text-[11px] leading-4 text-[var(--text-muted)] tabular-nums truncate pl-3.5">
-                    {metaLine}
-                  </div>
-                </button>
+                  {!collapsed && (
+                    <div className="ml-2.5 pl-1 border-l border-[var(--border-subtle)] space-y-0.5">
+                      {group.presets.map(renderPreset)}
+                    </div>
+                  )}
+                </div>
               );
             })
           )}

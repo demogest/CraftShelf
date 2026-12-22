@@ -1,9 +1,12 @@
+use crate::core::storage::normalize_dir_key;
 use crate::error::{AppError, AppResult};
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::fs;
 use std::path::Path;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 fn check_supported(version: i64) -> AppResult<()> {
     if version > CURRENT_SCHEMA_VERSION {
@@ -61,12 +64,22 @@ pub(super) fn migrate(conn: &mut Connection) -> AppResult<()> {
     if version < 1 {
         apply_step(conn, 1, "CraftShelf 1.1 baseline", baseline)?;
     }
-    apply_step(
-        conn,
-        2,
-        "Launch history and CAS cleanup failures",
-        phase_seven,
-    )?;
+    if version < 2 {
+        apply_step(
+            conn,
+            2,
+            "Launch history and CAS cleanup failures",
+            phase_seven,
+        )?;
+    }
+    if version < 3 {
+        apply_step(
+            conn,
+            3,
+            "Per-preset target directory and per-directory active presets",
+            phase_eight_preset_isolation,
+        )?;
+    }
     Ok(())
 }
 
@@ -189,6 +202,76 @@ fn phase_seven(tx: &Transaction<'_>) -> AppResult<()> {
             attempts INTEGER NOT NULL DEFAULT 1
         );",
     )?;
+    Ok(())
+}
+
+fn phase_eight_preset_isolation(tx: &Transaction<'_>) -> AppResult<()> {
+    let has_target: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('presets')
+                       WHERE name = 'target_mods_dir' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_target {
+        tx.execute("ALTER TABLE presets ADD COLUMN target_mods_dir TEXT", [])?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS dir_active_presets (
+            dir_key TEXT PRIMARY KEY,
+            mods_dir TEXT NOT NULL,
+            preset_id TEXT NOT NULL REFERENCES presets(id) ON DELETE CASCADE,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_dir_active_presets_preset
+            ON dir_active_presets(preset_id);",
+    )?;
+
+    let mut bind = tx.prepare(
+        "UPDATE presets SET target_mods_dir = ?1 WHERE id = ?2
+         AND (target_mods_dir IS NULL OR trim(target_mods_dir) = '')",
+    )?;
+    let mut packs = tx.prepare(
+        "SELECT preset_id, version_dir, updated_at FROM installed_modpacks
+         WHERE preset_id IS NOT NULL AND version_dir IS NOT NULL AND trim(version_dir) <> ''",
+    )?;
+    let mut rows = packs.query([])?;
+    while let Some(row) = rows.next()? {
+        let preset_id: String = row.get(0)?;
+        let version_dir: String = row.get(1)?;
+        let updated_at: String = row.get(2)?;
+        let mods_dir = Path::new(&version_dir).join("mods");
+        let dir_key = normalize_dir_key(&mods_dir);
+        let mods_dir = mods_dir.to_string_lossy();
+        bind.execute(params![mods_dir, preset_id])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO dir_active_presets(dir_key, mods_dir, preset_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![dir_key, mods_dir, preset_id, updated_at],
+        )?;
+    }
+
+    // The user's last selection takes precedence over a pack in the same directory.
+    let legacy = tx
+        .query_row(
+            "SELECT d.value, p.id FROM settings d
+             JOIN settings a ON a.key = 'active_preset_id'
+             JOIN presets p ON p.id = a.value
+             WHERE d.key = 'game_mods_dir' AND trim(d.value) <> '' AND trim(a.value) <> ''",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((mods_dir, preset_id)) = legacy {
+        let dir_key = normalize_dir_key(Path::new(&mods_dir));
+        bind.execute(params![mods_dir, preset_id])?;
+        tx.execute(
+            "INSERT INTO dir_active_presets(dir_key, mods_dir, preset_id, updated_at)
+             VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
+             ON CONFLICT(dir_key) DO UPDATE SET mods_dir = excluded.mods_dir,
+                 preset_id = excluded.preset_id, updated_at = excluded.updated_at",
+            params![dir_key, mods_dir, preset_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -413,7 +496,11 @@ mod tests {
                 "SELECT version FROM schema_migrations
                         WHERE name <> '' AND datetime(applied_at) IS NOT NULL ORDER BY version"
             )?,
-            vec![vec![Value::Integer(1)], vec![Value::Integer(2)]],
+            vec![
+                vec![Value::Integer(1)],
+                vec![Value::Integer(2)],
+                vec![Value::Integer(3)]
+            ],
         );
         assert!(rows(conn, "PRAGMA foreign_key_check")?.is_empty());
         assert!(rows(conn, "SELECT * FROM instance_launch_history")?.is_empty());
@@ -540,7 +627,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
-            .starts_with("legacy.db.pre-v2."));
+            .starts_with("legacy.db.pre-v3."));
         let backup = Connection::open_with_flags(&backups[0], OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         assert_eq!(
             rows(&backup, "PRAGMA integrity_check")?,
@@ -558,6 +645,9 @@ mod tests {
         assert_eq!(snapshot(&backup)?, expected);
 
         // ALTER TABLE appends the new fields after all pre-existing values.
+        for preset in expected.get_mut("presets").unwrap() {
+            preset.push(Value::Null);
+        }
         if !v11 {
             for account in expected.get_mut("accounts").unwrap() {
                 account.extend(vec![Value::Null; 4]);
@@ -568,6 +658,7 @@ mod tests {
         }
         let check = |conn: &mut Connection| {
             assert_current(conn)?;
+            assert!(rows(conn, "SELECT * FROM dir_active_presets")?.is_empty());
             assert_eq!(snapshot(conn)?, expected);
             rows(conn, "SELECT * FROM schema_migrations ORDER BY version")
         };
@@ -575,6 +666,52 @@ mod tests {
         drop(db);
         assert_eq!(Database::open(&path)?.with_conn(check)?, audit);
         assert_eq!(backup_files(dir.path())?, backups);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_to_v3_backfills_modpacks_and_legacy_active_preset() -> AppResult<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        apply_step(&mut conn, 1, "baseline", baseline)?;
+        apply_step(&mut conn, 2, "phase seven", phase_seven)?;
+        conn.execute_batch(
+            "INSERT INTO presets(id, name, created_at, updated_at) VALUES
+                ('A', 'Pack A', 'then', 'now'), ('B', 'Pack B', 'then', 'now'),
+                ('C', 'Unbound', 'then', 'now'), ('old', 'Original', 'then', 'now'),
+                ('legacy', 'Selected', 'then', 'now');
+             INSERT INTO installed_modpacks(id, preset_id, version_dir, pack_name, pack_version,
+                format, mod_baseline_json, override_baseline_json, installed_at, updated_at) VALUES
+                ('a', 'A', '/mc/versions/PackA', 'A', '1', 'mrpack', '[]', '{}', 'then', 'now'),
+                ('b', 'B', '/mc/versions/PackB', 'B', '1', 'mrpack', '[]', '{}', 'then', 'now'),
+                ('o', 'old', '/mc', 'Old', '1', 'mrpack', '[]', '{}', 'then', 'now');
+             INSERT INTO settings VALUES ('game_mods_dir', '/mc/mods'), ('active_preset_id', 'legacy');",
+        )?;
+        migrate(&mut conn)?;
+        assert_current(&conn)?;
+        for (id, dir) in [
+            ("A", Path::new("/mc/versions/PackA").join("mods")),
+            ("B", Path::new("/mc/versions/PackB").join("mods")),
+            ("legacy", PathBuf::from("/mc/mods")),
+        ] {
+            let (target, active, updated): (String, String, String) = conn.query_row(
+                "SELECT p.target_mods_dir, d.mods_dir, d.updated_at FROM presets p
+                 JOIN dir_active_presets d ON d.preset_id = p.id
+                 WHERE p.id = ?1 AND d.dir_key = ?2",
+                params![id, normalize_dir_key(&dir)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(target, dir.to_string_lossy());
+            assert_eq!(active, target);
+            if id != "legacy" {
+                assert_eq!(updated, "now");
+            }
+        }
+        assert_eq!(rows(&conn, "SELECT * FROM dir_active_presets")?.len(), 3);
+        assert_eq!(
+            rows(&conn, "SELECT target_mods_dir FROM presets WHERE id = 'C'")?,
+            vec![vec![Value::Null]]
+        );
         Ok(())
     }
 

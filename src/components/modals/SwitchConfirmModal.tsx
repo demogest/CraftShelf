@@ -14,50 +14,63 @@ import { api } from "../../api/tauri";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useAppStore } from "../../store/useAppStore";
 import type { SyncPreview } from "../../types";
+import { normalizePathForCompare } from "../../utils/format";
 import { Tooltip } from "../ui/Tooltip";
+import { PresetTargetPicker } from "./PresetFormModal";
 
 interface SwitchConfirmModalProps {
   presetId: string;
+  initialTargetModsDir?: string | null;
   onClose: () => void;
 }
 
-export function SwitchConfirmModal({ presetId, onClose }: SwitchConfirmModalProps) {
+export function SwitchConfirmModal({ presetId, initialTargetModsDir, onClose }: SwitchConfirmModalProps) {
   const applyPresetNow = useAppStore((s) => s.applyPresetNow);
+  const presets = useAppStore((s) => s.presets);
+  const installedVersions = useAppStore((s) => s.installedVersions);
+  const preset = presets.find((p) => p.id === presetId) ?? null;
+  const [selectedTargetDir, setSelectedTargetDir] = useState<string | null>(
+    (initialTargetModsDir ?? preset?.targetModsDir)?.trim() || null,
+  );
+  const [bindOnApply, setBindOnApply] = useState(!preset?.targetModsDir);
+  const targetKey = normalizePathForCompare(selectedTargetDir ?? "");
+  const targetVersions = installedVersions.filter((v) =>
+    normalizePathForCompare(v.modsDir) === targetKey,
+  );
 
   const [preview, setPreview] = useState<SyncPreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const loading = !!selectedTargetDir && !preview && previewError === null;
   const [applying, setApplying] = useState(false);
 
   useEscapeKey(onClose, applying);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     setPreview(null);
     setPreviewError(null);
+    if (!selectedTargetDir) return;
     api
-      .previewSwitchPreset(presetId)
+      .previewSwitchPreset(presetId, selectedTargetDir)
       .then((res) => {
         if (!cancelled) setPreview(res);
       })
       .catch((e) => {
         if (!cancelled) setPreviewError(String(e));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [presetId, retryNonce]);
+  }, [presetId, selectedTargetDir, retryNonce]);
 
   const handleConfirm = async () => {
-    if (!preview) return;
+    if (!selectedTargetDir || !preview || applying) return;
     setApplying(true);
     try {
-      const ok = await applyPresetNow(presetId);
+      const ok = await applyPresetNow(
+        presetId, selectedTargetDir, !preset?.targetModsDir ? bindOnApply : undefined,
+      );
       if (ok) {
         onClose();
       }
@@ -92,14 +105,44 @@ export function SwitchConfirmModal({ presetId, onClose }: SwitchConfirmModalProp
             </div>
           </div>
           <Tooltip content="关闭 (Esc)" side="bottom">
-            <button type="button" aria-label="关闭" onClick={onClose} className="modal-close">
+            <button type="button" aria-label="关闭" disabled={applying} onClick={onClose} className="modal-close">
               <X />
             </button>
           </Tooltip>
         </div>
 
         <div className="modal-body space-y-4">
-          {loading ? (
+          {(!preset?.targetModsDir || !selectedTargetDir) && (
+            <div className="space-y-2">
+              <PresetTargetPicker
+                switching
+                versions={installedVersions}
+                directory={selectedTargetDir}
+                disabled={applying}
+                onChange={(dir) => {
+                  if (dir === selectedTargetDir) return;
+                  setPreview(null);
+                  setPreviewError(null);
+                  setSelectedTargetDir(dir);
+                }}
+              />
+              {!preset?.targetModsDir && (
+                <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={bindOnApply}
+                    disabled={applying}
+                    onChange={(e) => setBindOnApply(e.target.checked)}
+                    className="accent-[var(--accent)]"
+                  />
+                  同步时将该预设绑定到此目录
+                </label>
+              )}
+            </div>
+          )}
+          {!selectedTargetDir ? (
+            <p className="field-hint">选择目录后即可预览「{preset?.name ?? presetId}」的同步差异。</p>
+          ) : loading ? (
             <div className="empty-state py-12" role="status">
               <Loader2 className="w-6 h-6 animate-spin text-[var(--accent)]" />
               <span>正在比对游戏 mods 目录文件哈希...</span>
@@ -129,6 +172,15 @@ export function SwitchConfirmModal({ presetId, onClose }: SwitchConfirmModalProp
                 <span className="font-semibold text-[var(--text-primary)] break-words min-w-0">
                   {preview.presetName}
                 </span>
+                {targetVersions.length > 0 && (
+                  <>
+                    <span className="text-[11px] text-[var(--text-muted)]">所属版本</span>
+                    <span className="min-w-0 break-all text-[var(--text-primary)]">
+                      {targetVersions.map((v) => v.id).join("、")}
+                      {targetVersions.length > 1 ? " · 共享目录" : targetVersions[0].isIsolated ? " · 独立隔离" : ""}
+                    </span>
+                  </>
+                )}
                 <span className="text-[11px] text-[var(--text-muted)]">游戏目录</span>
                 <span className="font-mono text-[11px] text-[var(--text-secondary)] break-all">
                   {preview.gameModsDir}
@@ -224,12 +276,12 @@ export function SwitchConfirmModal({ presetId, onClose }: SwitchConfirmModalProp
         </div>
 
         <div className="modal-footer">
-          <button type="button" onClick={onClose} className="btn btn-ghost">
+          <button type="button" disabled={applying} onClick={onClose} className="btn btn-ghost">
             取消
           </button>
           <button
             type="button"
-            disabled={loading || applying || !preview}
+            disabled={!selectedTargetDir || loading || applying || !preview}
             onClick={() => void handleConfirm()}
             className="btn btn-primary"
           >

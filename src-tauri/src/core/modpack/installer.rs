@@ -308,13 +308,15 @@ fn finish_preset(
             storage.verify_blob(hash)?;
             db.add_mod_to_preset(id, hash, name, *enabled)?;
         }
-        let summary = db.get_preset_summary(id)?;
+        let mut summary = db.get_preset_summary(id)?;
         check_cancel(cancel)?;
         if let Some(dir) = dir {
-            db.set_settings_atomic(&[
-                ("game_mods_dir", Some(&dir.to_string_lossy())),
-                ("active_preset_id", Some(id)),
-            ])?;
+            // Keep activation as the final fallible step so cleanup cannot lose a previous binding.
+            db.set_active_preset_for_dir(dir, id)?;
+            summary.is_active_in_dir = summary
+                .target_mods_dir
+                .as_deref()
+                .is_some_and(|target| crate::core::storage::paths_equal(Path::new(target), dir));
         }
         Ok(summary)
     })();
@@ -955,16 +957,19 @@ where
                 version_name
             )
         };
-        let preset = db.create_preset(&CreatePresetInput {
-            name: preset_name,
-            description: desc,
-            mc_version: mc_version.clone(),
-            loader: preset_loader,
-            accent_color: parsed
-                .accent_color
-                .clone()
-                .unwrap_or_else(|| "#10B981".to_string()),
-        })?;
+        let preset = db.create_preset_with_target(
+            &CreatePresetInput {
+                name: preset_name,
+                description: desc,
+                mc_version: mc_version.clone(),
+                loader: preset_loader,
+                accent_color: parsed
+                    .accent_color
+                    .clone()
+                    .unwrap_or_else(|| "#10B981".to_string()),
+            },
+            Some(&mods_dir.to_string_lossy()),
+        )?;
         Some(finish_preset(
             &db,
             &storage,
@@ -2180,21 +2185,32 @@ mod reliability_tests {
         let tmp = tempfile::tempdir().unwrap();
         let storage = CasStorage::new(tmp.path()).unwrap();
         let db = Database::open(&storage.db_path()).unwrap();
-        db.set_setting("game_mods_dir", Some("previous")).unwrap();
-        db.with_conn(|c|{
-            c.execute_batch("CREATE TRIGGER reject_active BEFORE INSERT ON settings WHEN NEW.key='active_preset_id' BEGIN SELECT RAISE(ABORT,'failure'); END;")?;
-            Ok(())
-        }).unwrap();
-        for cancelled in [true, false] {
-            let preset = db
-                .create_preset(&CreatePresetInput {
-                    name: "incomplete".into(),
+        let create = |name: &str| {
+            db.create_preset_with_target(
+                &CreatePresetInput {
+                    name: name.into(),
                     description: String::new(),
                     mc_version: String::new(),
                     loader: "mixed".into(),
                     accent_color: String::new(),
-                })
-                .unwrap();
+                },
+                tmp.path().to_str(),
+            )
+            .unwrap()
+        };
+        let previous = create("previous");
+        db.set_active_preset_for_dir(tmp.path(), &previous.id)
+            .unwrap();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER reject_active BEFORE INSERT ON dir_active_presets
+                 BEGIN SELECT RAISE(ABORT,'failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for cancelled in [true, false] {
+            let preset = create("incomplete");
             let err = finish_preset(
                 &db,
                 &storage,
@@ -2205,10 +2221,10 @@ mod reliability_tests {
             )
             .unwrap_err();
             assert_eq!(matches!(err, AppError::Cancelled(_)), cancelled);
-            assert!(db.list_presets().unwrap().is_empty());
+            assert_eq!(db.list_presets().unwrap().len(), 1);
             assert_eq!(
-                db.get_setting("game_mods_dir").unwrap().as_deref(),
-                Some("previous")
+                db.get_active_preset_for_dir(tmp.path()).unwrap().as_deref(),
+                Some(previous.id.as_str())
             );
         }
     }

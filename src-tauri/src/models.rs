@@ -120,6 +120,8 @@ pub struct PresetSummary {
     pub total_mods: usize,
     pub enabled_mods: usize,
     pub total_size: u64,
+    pub target_mods_dir: Option<String>,
+    pub is_active_in_dir: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +188,42 @@ pub struct UpdatePresetInput {
     pub mc_version: String,
     pub loader: String,
     pub accent_color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePresetCommandInput {
+    #[serde(flatten)]
+    pub base: CreatePresetInput,
+    #[serde(default)]
+    pub target_mods_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePresetCommandInput {
+    #[serde(flatten)]
+    pub base: UpdatePresetInput,
+    /// Omitted leaves the binding unchanged, null or blank clears it, a path sets it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable_string"
+    )]
+    pub target_mods_dir: Option<Option<String>>,
+}
+
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(Some(value.and_then(|s| {
+        let path = s.trim();
+        (!path.is_empty()).then(|| path.to_owned())
+    })))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

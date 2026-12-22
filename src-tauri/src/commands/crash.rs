@@ -27,18 +27,22 @@ fn crash_context(
 ) -> AppResult<(Vec<PresetIssue>, Option<RecentChangesSummary>)> {
     // Isolated instances can have a linked pack or a bound mods directory even when IPC only supplies a version.
     let linked = if preset_id.is_none() {
-        db.get_installed_modpack_by_version_dir(game_dir)?
-            .and_then(|pack| pack.preset_id)
-            .or_else(|| {
-                let cfg = db.get_config(&data_dir.to_string_lossy()).ok()?;
-                let mods_dir = cfg.game_mods_dir?;
-                let expected = Path::new(game_dir).join("mods");
-                if crate::core::storage::paths_equal(Path::new(&mods_dir), &expected) {
-                    cfg.active_preset_id
-                } else {
-                    None
-                }
-            })
+        let expected = Path::new(game_dir).join("mods");
+        match db.get_active_preset_for_dir(&expected)? {
+            Some(active) => Some(active),
+            None => db
+                .get_installed_modpack_by_version_dir(game_dir)?
+                .and_then(|pack| pack.preset_id)
+                .or_else(|| {
+                    let cfg = db.get_config(&data_dir.to_string_lossy()).ok()?;
+                    let mods_dir = cfg.game_mods_dir?;
+                    if crate::core::storage::paths_equal(Path::new(&mods_dir), &expected) {
+                        cfg.active_preset_id
+                    } else {
+                        None
+                    }
+                }),
+        }
     } else {
         None
     };
@@ -274,6 +278,26 @@ mod tests {
         .unwrap();
         assert!(changes.is_none());
         assert!(issues.iter().any(|i| i.kind == "mod_conflict"));
+
+        // The directory's active preset wins over the conflicting legacy preset.
+        let other = db.clone_preset(&pid, "Other").unwrap();
+        let hashes: Vec<_> = db
+            .get_preset_mods(&other.id)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.mod_hash)
+            .collect();
+        db.remove_mods_from_preset(&other.id, &hashes).unwrap();
+        db.set_active_preset_for_dir(&mods_dir, &other.id).unwrap();
+        let (issues, _) = crash_context(
+            &db,
+            temp.path(),
+            &game_dir.to_string_lossy(),
+            None,
+            Some("1.21"),
+        )
+        .unwrap();
+        assert!(!issues.iter().any(|i| i.kind == "mod_conflict"));
     }
 
     #[test]

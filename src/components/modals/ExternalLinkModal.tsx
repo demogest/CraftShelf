@@ -73,8 +73,10 @@ export function ExternalLinkModal() {
     );
   }
 
+  const activeInDirId = presets.find((p) => p.isActiveInDir)?.id;
   const target = (project.projectType === "mod"
     ? options.find((o) => o.kind === "preset" && o.presetId === selectedPresetId) ??
+      options.find((o) => o.kind === "preset" && o.presetId === activeInDirId) ??
       options.find((o) => o.kind === "preset" && o.presetId === config?.activePresetId) ??
       options.find((o) => o.kind === "preset")
     : options.find((o) => o.kind === "version")) ?? options[0];

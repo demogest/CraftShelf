@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { InstanceHealthReport } from "../../types/health.ts";
+import type { PresetSummary } from "../../types/index.ts";
 import {
   resolveVersionHealthPresetId,
+  resolveVersionHealthPresetIdFromPresets,
   shouldOpenPreLaunchHealthModal,
 } from "../preLaunchGate.ts";
 
@@ -143,5 +145,46 @@ describe("resolveVersionHealthPresetId", () => {
     );
     assert.equal(resolveVersionHealthPresetId("C:\\MC\\mods", null, "C:\\MC\\mods"), "");
     assert.equal(resolveVersionHealthPresetId("C:\\MC\\mods", "preset-1", null), "");
+  });
+});
+
+describe("resolveVersionHealthPresetIdFromPresets", () => {
+  const activeA: PresetSummary = {
+    id: "pack-a",
+    name: "Pack A",
+    description: "",
+    mcVersion: "1.21.1",
+    loader: "fabric",
+    accentColor: "#abcdef",
+    targetModsDir: "/versions/A/mods",
+    isActiveInDir: true,
+    createdAt: "",
+    updatedAt: "",
+    totalMods: 0,
+    enabledMods: 0,
+    totalSize: 0,
+  };
+  const presets = [
+    activeA,
+    { ...activeA, id: "pack-b", targetModsDir: "/versions/B/mods" },
+    { ...activeA, id: "inactive", targetModsDir: "/versions/C/mods", isActiveInDir: false },
+  ];
+
+  it("prefers the active preset for each version even when a legacy preset matches", () => {
+    assert.equal(resolveVersionHealthPresetIdFromPresets("/versions/a/MODS/", presets), "pack-a");
+    assert.equal(
+      resolveVersionHealthPresetIdFromPresets("/versions/B/mods", presets, "legacy", "/versions/B/mods"),
+      "pack-b",
+    );
+  });
+
+  it("uses the legacy preset only for a matching directory without an active preset", () => {
+    const dir = "/versions/C/mods";
+    assert.equal(resolveVersionHealthPresetIdFromPresets(dir, presets), "");
+    assert.equal(resolveVersionHealthPresetIdFromPresets(dir, presets, "legacy", "/other/mods"), "");
+    assert.equal(
+      resolveVersionHealthPresetIdFromPresets(dir, presets, "legacy", "/versions/c/MODS/"),
+      "legacy",
+    );
   });
 });

@@ -69,6 +69,8 @@ export interface PresetSummary {
   mcVersion: string;
   loader: string;
   accentColor: string;
+  targetModsDir: string | null;
+  isActiveInDir: boolean;
   createdAt: string;
   updatedAt: string;
   totalMods: number;
@@ -192,6 +194,7 @@ export interface CreatePresetInput {
   mcVersion: string;
   loader: string;
   accentColor: string;
+  targetModsDir?: string | null;
 }
 
 export interface UpdatePresetInput extends CreatePresetInput {

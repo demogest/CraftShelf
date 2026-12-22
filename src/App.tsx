@@ -30,7 +30,7 @@ import { ProtocolPromptModal } from "./components/modals/ProtocolPromptModal";
 import { InstallJavaModal } from "./components/modals/InstallJavaModal";
 import { MissingDepsModal } from "./components/modals/MissingDepsModal";
 import { MissingJavaModal } from "./components/modals/MissingJavaModal";
-import { PresetFormModal } from "./components/modals/PresetFormModal";
+import { PresetFormModal, type PresetFormDefaults } from "./components/modals/PresetFormModal";
 import { SettingsModal } from "./components/modals/SettingsModal";
 import { SwitchConfirmModal } from "./components/modals/SwitchConfirmModal";
 import { UpdateModsModal } from "./components/modals/UpdateModsModal";
@@ -108,9 +108,14 @@ export default function App() {
 
   const [dragging, setDragging] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createPresetDefaults, setCreatePresetDefaults] = useState<PresetFormDefaults | null>(null);
+  const openCreatePreset = (defaults?: PresetFormDefaults) => {
+    setCreatePresetDefaults(defaults ?? null);
+    setShowCreateModal(true);
+  };
   const [editingPreset, setEditingPreset] = useState<PresetSummary | null>(null);
   const [exportingPreset, setExportingPreset] = useState<PresetSummary | null>(null);
-  const [showSwitchModal, setShowSwitchModal] = useState(false);
+  const [switchingPreset, setSwitchingPreset] = useState<PresetSummary | null>(null);
   const [showAddFromLib, setShowAddFromLib] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showMissingDepsModal, setShowMissingDepsModal] = useState(false);
@@ -429,7 +434,7 @@ export default function App() {
 
       <div className="flex-1 flex min-h-0 overflow-hidden" inert={linkDialogOpen}>
         <Sidebar
-          onCreatePreset={() => setShowCreateModal(true)}
+          onCreatePreset={openCreatePreset}
           onImportPresetClick={() => void handleImportPresetClick()}
           onEditPreset={(preset) => setEditingPreset(preset)}
           onExportPreset={(preset) => setExportingPreset(preset)}
@@ -453,7 +458,7 @@ export default function App() {
           ) : activeView === "discover" ? (
             <DiscoverView />
           ) : activeView === "versions" ? (
-            <VersionsView />
+            <VersionsView onCreatePresetForVersion={openCreatePreset} />
           ) : activeView === "environment" ? (
             <EnvironmentView />
           ) : activeView === "library" ? (
@@ -464,10 +469,9 @@ export default function App() {
                 key={currentDetail.preset.id}
                 detail={currentDetail}
                 onEditPreset={() => setEditingPreset(currentDetail.preset)}
-                onOpenSwitchModal={() => setShowSwitchModal(true)}
+                onOpenSwitchModal={() => setSwitchingPreset(currentDetail.preset)}
                 onOpenExportModal={() => setExportingPreset(currentDetail.preset)}
                 onOpenAddFromLibrary={() => setShowAddFromLib(true)}
-                onOpenSettings={() => openSettings("sync")}
                 onOpenUpdateModal={() => setShowUpdateModal(true)}
                 onOpenMissingDepsModal={() => setShowMissingDepsModal(true)}
                 onOpenHealthCheck={(opts) => setHealthCheckContext(opts ?? {})}
@@ -567,7 +571,11 @@ export default function App() {
 
       {showCreateModal && (
         <PresetFormModal
-          onClose={() => setShowCreateModal(false)}
+          defaults={createPresetDefaults}
+          onClose={() => {
+            setShowCreateModal(false);
+            setCreatePresetDefaults(null);
+          }}
           onSubmit={async (data) => {
             const created = await createPreset(data);
             return created !== null;
@@ -585,10 +593,11 @@ export default function App() {
         />
       )}
 
-      {showSwitchModal && selectedPresetId && (
+      {switchingPreset && (
         <SwitchConfirmModal
-          presetId={selectedPresetId}
-          onClose={() => setShowSwitchModal(false)}
+          presetId={switchingPreset.id}
+          initialTargetModsDir={switchingPreset.targetModsDir}
+          onClose={() => setSwitchingPreset(null)}
         />
       )}
 
