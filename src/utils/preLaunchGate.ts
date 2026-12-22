@@ -8,6 +8,71 @@ export interface PreLaunchGateOptions {
   autoSyncPreset?: boolean;
 }
 
+export interface LaunchHealthCheckOptions {
+  /** True when resuming launch from an already-verified HealthCheckModal. */
+  skipHealthCheck?: boolean;
+}
+
+export interface LaunchHealthTargetRequest {
+  rootPath: string;
+  versionId: string;
+  syncPresetId?: string | null;
+}
+
+export interface LaunchHealthTargetContext {
+  gameRoots: ReadonlyArray<{ id: string; path: string }>;
+  installedVersions: ReadonlyArray<{ id: string; rootPath: string; modsDir: string }>;
+  presets: readonly PresetSummary[];
+  activePresetId?: string | null;
+  gameModsDir?: string | null;
+}
+
+export interface ResolvedLaunchHealthTarget {
+  presetId: string;
+  gameRootId: string | null;
+  autoSyncPreset: boolean;
+}
+
+export function shouldRunPreLaunchHealthCheck(
+  launchProfile: { preLaunchHealthCheck?: boolean } | null | undefined,
+  options?: LaunchHealthCheckOptions,
+): boolean {
+  return Boolean(launchProfile?.preLaunchHealthCheck) && !options?.skipHealthCheck;
+}
+
+export function resolveLaunchHealthTarget(
+  req: LaunchHealthTargetRequest,
+  ctx: LaunchHealthTargetContext,
+  explicitPresetId?: string | null,
+): ResolvedLaunchHealthTarget {
+  const rootKey = normalizePathForCompare(req.rootPath);
+  const gameRootId =
+    ctx.gameRoots.find((r) => normalizePathForCompare(r.path) === rootKey)?.id ?? null;
+  const syncPresetId = req.syncPresetId?.trim() ?? "";
+  const explicit = explicitPresetId?.trim() ?? "";
+
+  let presetId = explicit || syncPresetId;
+  if (!presetId) {
+    const matchedVersion = ctx.installedVersions.find(
+      (v) => v.id === req.versionId && normalizePathForCompare(v.rootPath) === rootKey,
+    );
+    presetId = matchedVersion
+      ? resolveVersionHealthPresetIdFromPresets(
+          matchedVersion.modsDir,
+          ctx.presets,
+          ctx.activePresetId,
+          ctx.gameModsDir,
+        )
+      : "";
+  }
+
+  return {
+    presetId,
+    gameRootId,
+    autoSyncPreset: Boolean(syncPresetId),
+  };
+}
+
 /**
  * Resolve the presetId to pass to `check_instance_health` for a specific game version in VersionsView.
  * Only attaches `activePresetId` when the version's `modsDir` matches the preset's bound `gameModsDir`;

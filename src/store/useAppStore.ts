@@ -1,8 +1,16 @@
 import { create } from "zustand";
+import { checkInstanceHealth } from "../api/health";
 import { api } from "../api/tauri";
 import { getErrorMessage, isCancelledError, parseAppError } from "../utils/errors";
 import { createProgressLogEntry, useTaskStore } from "./useTaskStore";
-import { t } from "../i18n";
+import { getLocale, t } from "../i18n";
+import { tHealth } from "../i18n/domains/health";
+import {
+  resolveLaunchHealthTarget,
+  shouldOpenPreLaunchHealthModal,
+  shouldRunPreLaunchHealthCheck,
+} from "../utils/preLaunchGate";
+import type { InstanceHealthReport } from "../types/health";
 import {
   extractMissingJavaMajorFromError,
   isUsableJavaRuntime,
@@ -97,6 +105,22 @@ export interface PendingModpackUpgrade {
   sourcePreview?: ModpackPreview;
 }
 
+export interface LaunchGameOptions {
+  /** Skip pre-launch health check (used when proceeding from an already-verified HealthCheckModal). */
+  skipHealthCheck?: boolean;
+  /** Explicit preset ID for health checking (e.g. freshly imported modpack preset). */
+  healthPresetId?: string | null;
+}
+
+export interface PreLaunchHealthPrompt {
+  presetId: string;
+  gameRootId: string | null;
+  versionId: string;
+  versionLabel: string;
+  initialReport: InstanceHealthReport | null;
+  pendingLaunch: LaunchGameRequest;
+}
+
 interface AppStore {
   initialized: boolean;
   loading: boolean;
@@ -161,6 +185,9 @@ interface AppStore {
   launchProfile: LaunchProfileConfig | null;
   runningGames: RunningGameInfo[];
   launchingVersionId: string | null;
+  checkingPreLaunchVersionId: string | null;
+  preLaunchHealthPrompt: PreLaunchHealthPrompt | null;
+  savingPreLaunchHealthCheck: boolean;
   gameLogs: GameLogEntry[];
   gameInstances: Record<string, GameInstanceMeta>;
   showConsole: boolean;
@@ -310,7 +337,9 @@ interface AppStore {
   // Game Launcher actions
   loadLaunchProfile: () => Promise<void>;
   saveLaunchProfile: (profile: LaunchProfileConfig) => Promise<void>;
-  launchGameVersion: (req: LaunchGameRequest) => Promise<void>;
+  setPreLaunchHealthCheck: (enabled: boolean) => Promise<void>;
+  dismissPreLaunchHealthPrompt: () => void;
+  launchGameVersion: (req: LaunchGameRequest, options?: LaunchGameOptions) => Promise<void>;
   stopRunningGame: (instanceId: string) => Promise<void>;
   appendGameLog: (evt: GameLogEvent) => void;
   appendGameLogs: (evts: GameLogEvent[]) => void;
@@ -497,6 +526,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   launchProfile: null,
   runningGames: [],
   launchingVersionId: null,
+  checkingPreLaunchVersionId: null,
+  preLaunchHealthPrompt: null,
+  savingPreLaunchHealthCheck: false,
   gameLogs: [],
   gameInstances: {},
   showConsole: false,
@@ -1947,7 +1979,37 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  launchGameVersion: async (req) => {
+  setPreLaunchHealthCheck: async (enabled) => {
+    if (get().migrationPendingRestart) {
+      get().pushToast("info", MIGRATION_LOCK_MESSAGE);
+      return;
+    }
+    if (get().savingPreLaunchHealthCheck) return;
+    set({ savingPreLaunchHealthCheck: true });
+    try {
+      const current = get().launchProfile ?? (await api.getLaunchProfile());
+      const saved = await api.saveLaunchProfile({
+        ...current,
+        preLaunchHealthCheck: enabled,
+      });
+      set({ launchProfile: saved });
+      get().pushToast(
+        "success",
+        tHealth(getLocale(), enabled ? "preLaunchGateEnabledToast" : "preLaunchGateDisabledToast"),
+      );
+    } catch (e) {
+      get().pushToast(
+        "error",
+        `${tHealth(getLocale(), "preLaunchGateSaveFailed")}: ${getErrorMessage(e)}`,
+      );
+    } finally {
+      set({ savingPreLaunchHealthCheck: false });
+    }
+  },
+
+  dismissPreLaunchHealthPrompt: () => set({ preLaunchHealthPrompt: null }),
+
+  launchGameVersion: async (req, options) => {
     const accounts = get().accounts;
     const reqAccountId = req.accountId?.trim();
     const targetAccount =
@@ -1957,9 +2019,64 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().pushToast("info", MIGRATION_LOCK_MESSAGE);
       return;
     }
-    if (get().launchingVersionId) {
+    if (get().launchingVersionId || get().checkingPreLaunchVersionId) {
       get().pushToast("info", "已有版本正在准备启动，请稍候...");
       return;
+    }
+    let activeProfile = get().launchProfile;
+    if (!activeProfile && !options?.skipHealthCheck) {
+      activeProfile = await api.getLaunchProfile().catch(() => null);
+      if (activeProfile) set({ launchProfile: activeProfile });
+    }
+    if (shouldRunPreLaunchHealthCheck(activeProfile, options)) {
+      set({ checkingPreLaunchVersionId: req.versionId });
+      const state = get();
+      const target = resolveLaunchHealthTarget(
+        req,
+        {
+          gameRoots: state.gameRoots,
+          installedVersions: state.installedVersions,
+          presets: state.presets,
+          activePresetId: state.config?.activePresetId,
+          gameModsDir: state.config?.gameModsDir,
+        },
+        options?.healthPresetId,
+      );
+      try {
+        const report = await checkInstanceHealth(
+          target.presetId,
+          target.gameRootId,
+          req.versionId,
+        );
+        if (shouldOpenPreLaunchHealthModal(report, { autoSyncPreset: target.autoSyncPreset })) {
+          set({
+            preLaunchHealthPrompt: {
+              presetId: target.presetId,
+              gameRootId: target.gameRootId,
+              versionId: req.versionId,
+              versionLabel: req.versionId,
+              initialReport: report,
+              pendingLaunch: req,
+            },
+          });
+          return;
+        }
+      } catch {
+        get().pushToast("info", tHealth(getLocale(), "preLaunchCheckFailed"));
+        set({
+          preLaunchHealthPrompt: {
+            presetId: target.presetId,
+            gameRootId: target.gameRootId,
+            versionId: req.versionId,
+            versionLabel: req.versionId,
+            initialReport: null,
+            pendingLaunch: req,
+          },
+        });
+        return;
+      } finally {
+        set({ checkingPreLaunchVersionId: null });
+      }
     }
     // Pre-check compatibility and prompt user to auto-install Java if missing
     if (!req.javaPath) {

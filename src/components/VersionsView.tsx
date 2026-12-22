@@ -26,7 +26,6 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { checkInstanceHealth } from "../api/health";
 import { deleteGameVersionSafe } from "../api/saveVault";
 import { api } from "../api/tauri";
 import { resolveInstallableJavaMajor } from "../config/java";
@@ -39,10 +38,7 @@ import type { InstalledVersion, VersionAddon } from "../types";
 import type { InstanceHealthReport } from "../types/health";
 import { getErrorMessage } from "../utils/errors";
 import { formatBytes, joinPath, normalizePathForCompare } from "../utils/format";
-import {
-  resolveVersionHealthPresetIdFromPresets,
-  shouldOpenPreLaunchHealthModal,
-} from "../utils/preLaunchGate";
+import { resolveVersionHealthPresetIdFromPresets } from "../utils/preLaunchGate";
 import { getActivePresetForVersion, getPresetsForVersion } from "../utils/presetGrouping";
 import { PageHeader } from "./layout/PageHeader";
 import { ExportModal } from "./modals/ExportModal";
@@ -55,6 +51,7 @@ import { SwitchConfirmModal } from "./modals/SwitchConfirmModal";
 import { WorldVaultModal } from "./modals/WorldVaultModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
 import { openContextMenu } from "./ui/ContextMenu";
+import { PreLaunchCheckToggle } from "./ui/PreLaunchCheckToggle";
 import { Tooltip } from "./ui/Tooltip";
 
 function getAddonBadgeClass(kind: string): string {
@@ -136,6 +133,7 @@ export function VersionsView({ onCreatePresetForVersion }: VersionsViewProps) {
   const stopRunningGame = useAppStore((s) => s.stopRunningGame);
   const runningGames = useAppStore((s) => s.runningGames);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
+  const checkingLaunchVersionId = useAppStore((s) => s.checkingPreLaunchVersionId);
   const accounts = useAppStore((s) => s.accounts);
 
   const [query, setQuery] = useState("");
@@ -152,7 +150,6 @@ export function VersionsView({ onCreatePresetForVersion }: VersionsViewProps) {
     maxMemoryMb: number;
     initialReport?: InstanceHealthReport | null;
   } | null>(null);
-  const [checkingLaunchVersionId, setCheckingLaunchVersionId] = useState<string | null>(null);
   const [managingVersion, setManagingVersion] = useState<InstalledVersion | null>(null);
   const [workspaceTarget, setWorkspaceTarget] = useState<{
     version: InstalledVersion;
@@ -411,54 +408,23 @@ export function VersionsView({ onCreatePresetForVersion }: VersionsViewProps) {
 
   const maxMemoryMb = launchProfile?.maxMemoryMb ?? 4096;
 
-  const handleLaunchVersion = async (ver: InstalledVersion) => {
+  const handleLaunchVersion = (ver: InstalledVersion) => {
     if (launchingVersionId || checkingLaunchVersionId) return;
-    if (!launchProfile?.preLaunchHealthCheck) {
-      void launchGameVersion({
-        rootPath: ver.rootPath,
-        versionId: ver.id,
-        accountId: activeAccount?.id ?? null,
-        maxMemoryMb,
-      });
-      return;
-    }
-    setCheckingLaunchVersionId(ver.id);
-    const boundPresetId = resolveVersionHealthPresetIdFromPresets(
-      ver.modsDir,
-      presets,
-      config?.activePresetId,
-      config?.gameModsDir,
-    );
-    try {
-      const report = await checkInstanceHealth(boundPresetId, activeRoot?.id ?? null, ver.id);
-      if (shouldOpenPreLaunchHealthModal(report, { autoSyncPreset: false })) {
-        setHealthCheckTarget({
-          presetId: boundPresetId,
-          versionId: ver.id,
-          rootPath: ver.rootPath,
-          maxMemoryMb,
-          initialReport: report,
-        });
-        return;
-      }
-      void launchGameVersion({
-        rootPath: ver.rootPath,
-        versionId: ver.id,
-        accountId: activeAccount?.id ?? null,
-        maxMemoryMb,
-      });
-    } catch {
-      pushToast("info", tHealth(locale, "preLaunchCheckFailed"));
-      setHealthCheckTarget({
-        presetId: boundPresetId,
-        versionId: ver.id,
-        rootPath: ver.rootPath,
-        maxMemoryMb,
-      });
-    } finally {
-      setCheckingLaunchVersionId(null);
-    }
+    void launchGameVersion({
+      rootPath: ver.rootPath,
+      versionId: ver.id,
+      accountId: activeAccount?.id ?? null,
+      maxMemoryMb,
+    });
   };
+
+  const healthTargetRunning =
+    healthCheckTarget != null &&
+    runningGames.some(
+      (g) =>
+        g.versionId === healthCheckTarget.versionId &&
+        normalizePathForCompare(g.rootPath) === normalizePathForCompare(healthCheckTarget.rootPath),
+    );
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -503,6 +469,7 @@ export function VersionsView({ onCreatePresetForVersion }: VersionsViewProps) {
         }
         actions={
           <div className="flex items-center gap-1.5 shrink-0">
+            <PreLaunchCheckToggle variant="pill" />
             <ActionMenu
               align="right"
               trigger={<MoreHorizontal className="w-4 h-4" />}
@@ -1294,18 +1261,25 @@ export function VersionsView({ onCreatePresetForVersion }: VersionsViewProps) {
                 }
               : undefined
           }
-          onProceedLaunch={() => {
-            const target = healthCheckTarget;
-            setHealthCheckTarget(null);
-            if (target) {
-              void launchGameVersion({
-                rootPath: target.rootPath,
-                versionId: target.versionId,
-                accountId: activeAccount?.id ?? null,
-                maxMemoryMb: target.maxMemoryMb,
-              });
-            }
-          }}
+          onProceedLaunch={
+            healthTargetRunning
+              ? undefined
+              : () => {
+                  const target = healthCheckTarget;
+                  setHealthCheckTarget(null);
+                  if (target) {
+                    void launchGameVersion(
+                      {
+                        rootPath: target.rootPath,
+                        versionId: target.versionId,
+                        accountId: activeAccount?.id ?? null,
+                        maxMemoryMb: target.maxMemoryMb,
+                      },
+                      { skipHealthCheck: true },
+                    );
+                  }
+                }
+          }
           onRefreshAfterFix={() => {
             void refreshAll();
             void refreshEnvironment();

@@ -49,6 +49,9 @@ export default function App() {
   const refreshEnvironment = useAppStore((s) => s.refreshEnvironment);
   const refreshInstalledVersions = useAppStore((s) => s.refreshInstalledVersions);
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
+  const selectPreset = useAppStore((s) => s.selectPreset);
+  const preLaunchHealthPrompt = useAppStore((s) => s.preLaunchHealthPrompt);
+  const dismissPreLaunchHealthPrompt = useAppStore((s) => s.dismissPreLaunchHealthPrompt);
   const initialized = useAppStore((s) => s.initialized);
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
@@ -682,11 +685,14 @@ export default function App() {
                   const targetVersion = healthCheckContext.version!;
                   const pid = currentDetail.preset.id;
                   setHealthCheckContext(null);
-                  void launchGameVersion({
-                    rootPath: targetVersion.rootPath,
-                    versionId: targetVersion.id,
-                    syncPresetId: pid,
-                  });
+                  void launchGameVersion(
+                    {
+                      rootPath: targetVersion.rootPath,
+                      versionId: targetVersion.id,
+                      syncPresetId: pid,
+                    },
+                    { skipHealthCheck: true },
+                  );
                 }
               : undefined
           }
@@ -696,6 +702,42 @@ export default function App() {
             if (healthCheckContext.version) {
               void refreshInstalledVersions(healthCheckContext.version.rootPath);
             }
+          }}
+        />
+      )}
+
+      {preLaunchHealthPrompt && (
+        <HealthCheckModal
+          open={Boolean(preLaunchHealthPrompt)}
+          presetId={preLaunchHealthPrompt.presetId}
+          gameRootId={preLaunchHealthPrompt.gameRootId}
+          versionId={preLaunchHealthPrompt.versionId}
+          versionLabel={preLaunchHealthPrompt.versionLabel}
+          initialReport={preLaunchHealthPrompt.initialReport}
+          onClose={dismissPreLaunchHealthPrompt}
+          onOpenMissingDeps={(pid) => {
+            dismissPreLaunchHealthPrompt();
+            void selectPreset(pid);
+            setActiveView("preset");
+            setShowMissingDepsModal(true);
+          }}
+          onOpenInstallJava={(major) => {
+            dismissPreLaunchHealthPrompt();
+            openInstallJavaModal(major);
+          }}
+          onOpenInstallVersion={() => {
+            dismissPreLaunchHealthPrompt();
+            setActiveView("versions");
+          }}
+          onProceedLaunch={() => {
+            const pending = preLaunchHealthPrompt.pendingLaunch;
+            dismissPreLaunchHealthPrompt();
+            void launchGameVersion(pending, { skipHealthCheck: true });
+          }}
+          onRefreshAfterFix={() => {
+            void refreshAll();
+            void refreshEnvironment();
+            void refreshInstalledVersions(preLaunchHealthPrompt.pendingLaunch.rootPath);
           }}
         />
       )}

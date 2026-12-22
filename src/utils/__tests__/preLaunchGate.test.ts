@@ -3,9 +3,11 @@ import { describe, it } from "node:test";
 import type { InstanceHealthReport } from "../../types/health.ts";
 import type { PresetSummary } from "../../types/index.ts";
 import {
+  resolveLaunchHealthTarget,
   resolveVersionHealthPresetId,
   resolveVersionHealthPresetIdFromPresets,
   shouldOpenPreLaunchHealthModal,
+  shouldRunPreLaunchHealthCheck,
 } from "../preLaunchGate.ts";
 
 function makeReport(overrides: Partial<InstanceHealthReport> = {}): InstanceHealthReport {
@@ -185,6 +187,94 @@ describe("resolveVersionHealthPresetIdFromPresets", () => {
     assert.equal(
       resolveVersionHealthPresetIdFromPresets(dir, presets, "legacy", "/versions/c/MODS/"),
       "legacy",
+    );
+  });
+});
+
+describe("shouldRunPreLaunchHealthCheck", () => {
+  it("runs only when preLaunchHealthCheck is enabled and not explicitly bypassed", () => {
+    assert.equal(shouldRunPreLaunchHealthCheck(null), false);
+    assert.equal(shouldRunPreLaunchHealthCheck({ preLaunchHealthCheck: false }), false);
+    assert.equal(shouldRunPreLaunchHealthCheck({ preLaunchHealthCheck: true }), true);
+    assert.equal(
+      shouldRunPreLaunchHealthCheck({ preLaunchHealthCheck: true }, { skipHealthCheck: true }),
+      false,
+    );
+  });
+});
+
+describe("resolveLaunchHealthTarget", () => {
+  const basePreset: PresetSummary = {
+    id: "preset-a",
+    name: "Pack A",
+    description: "",
+    mcVersion: "1.20.1",
+    loader: "forge",
+    accentColor: "#10B981",
+    targetModsDir: "C:\\MC\\versions\\PackA\\mods",
+    isActiveInDir: true,
+    createdAt: "",
+    updatedAt: "",
+    totalMods: 10,
+    enabledMods: 10,
+    totalSize: 1000,
+  };
+  const ctx = {
+    gameRoots: [{ id: "root-1", path: "C:\\MC" }],
+    installedVersions: [
+      { id: "PackA", rootPath: "C:\\MC", modsDir: "C:\\MC\\versions\\PackA\\mods" },
+      { id: "Vanilla", rootPath: "C:\\MC", modsDir: "C:\\MC\\versions\\Vanilla\\mods" },
+    ],
+    presets: [basePreset],
+    activePresetId: "preset-a",
+    gameModsDir: "C:\\MC\\versions\\PackA\\mods",
+  };
+
+  it("prefers explicit healthPresetId (e.g. ImportModal) over inferred preset", () => {
+    assert.deepEqual(
+      resolveLaunchHealthTarget(
+        { rootPath: "c:/mc/", versionId: "NewPack" },
+        ctx,
+        "imported-preset",
+      ),
+      {
+        presetId: "imported-preset",
+        gameRootId: "root-1",
+        autoSyncPreset: false,
+      },
+    );
+  });
+
+  it("uses syncPresetId and marks autoSyncPreset=true when launching from a preset", () => {
+    assert.deepEqual(
+      resolveLaunchHealthTarget(
+        { rootPath: "C:\\MC", versionId: "PackA", syncPresetId: "preset-a" },
+        ctx,
+      ),
+      {
+        presetId: "preset-a",
+        gameRootId: "root-1",
+        autoSyncPreset: true,
+      },
+    );
+  });
+
+  it("infers the active preset for a version directory and leaves unrelated versions version-only", () => {
+    assert.deepEqual(
+      resolveLaunchHealthTarget({ rootPath: "C:\\MC", versionId: "PackA" }, ctx),
+      {
+        presetId: "preset-a",
+        gameRootId: "root-1",
+        autoSyncPreset: false,
+      },
+    );
+    assert.deepEqual(
+      resolveLaunchHealthTarget({ rootPath: "C:\\MC", versionId: "Vanilla" }, ctx),
+      {
+        presetId: "",
+        gameRootId: "root-1",
+        autoSyncPreset: false,
+      },
     );
   });
 });

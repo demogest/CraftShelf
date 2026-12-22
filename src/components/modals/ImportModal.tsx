@@ -489,7 +489,9 @@ export function ImportModal({ preview, forceFreshImport = false, onClose }: Impo
     };
     setActiveView("versions");
     onClose();
-    await launchGameVersion(req);
+    await launchGameVersion(req, {
+      healthPresetId: result.preset?.id ?? null,
+    });
   };
 
   const progressPct =

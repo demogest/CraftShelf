@@ -21,12 +21,10 @@ import {
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { checkInstanceHealth } from "../api/health";
 import { api } from "../api/tauri";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { tBisect } from "../i18n/domains/bisect";
 import { issueBadge, tConflicts } from "../i18n/domains/conflicts";
-import { tHealth } from "../i18n/domains/health";
 import { useTranslation } from "../i18n/useTranslation";
 import { useAppStore } from "../store/useAppStore";
 import type { InstalledVersion, PresetDetail } from "../types";
@@ -37,7 +35,6 @@ import {
   getLoaderStyle,
   normalizePathForCompare,
 } from "../utils/format";
-import { shouldOpenPreLaunchHealthModal } from "../utils/preLaunchGate";
 import { getSiblingPresets, inferDirGroupLabel } from "../utils/presetGrouping";
 import {
   allowsFabricBridge,
@@ -48,6 +45,7 @@ import { isMigrationLocked, MIGRATION_LOCK_MESSAGE } from "../utils/migrationGua
 import { PageHeader } from "./layout/PageHeader";
 import { ModBisectModal } from "./modals/ModBisectModal";
 import { ActionMenu, type ActionMenuItem } from "./ui/ActionMenu";
+import { PreLaunchCheckToggle } from "./ui/PreLaunchCheckToggle";
 import { Tooltip } from "./ui/Tooltip";
 
 export interface PresetHealthCheckOpenOptions {
@@ -89,9 +87,9 @@ export function PresetHeader({
   const pushToast = useAppStore((s) => s.pushToast);
   const gameRoots = useAppStore((s) => s.gameRoots);
   const installedVersions = useAppStore((s) => s.installedVersions);
-  const launchProfile = useAppStore((s) => s.launchProfile);
   const launchGameVersion = useAppStore((s) => s.launchGameVersion);
   const launchingVersionId = useAppStore((s) => s.launchingVersionId);
+  const checkingPreLaunchVersionId = useAppStore((s) => s.checkingPreLaunchVersionId);
   const runningGames = useAppStore((s) => s.runningGames);
   const migrationPendingRestart = useAppStore((s) => s.migrationPendingRestart);
   const migrationLocked = isMigrationLocked(migrationPendingRestart);
@@ -100,7 +98,6 @@ export function PresetHeader({
   const [issuesExpanded, setIssuesExpanded] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [showBisectModal, setShowBisectModal] = useState(false);
-  const [checkingPreLaunch, setCheckingPreLaunch] = useState(false);
 
   useEscapeKey(() => setConfirmDelete(false), !confirmDelete);
 
@@ -139,43 +136,16 @@ export function PresetHeader({
       )?.id ?? null)
     : null;
 
-  const handleLaunchMatched = async (version: InstalledVersion) => {
-    if (launchingVersionId || checkingPreLaunch || migrationLocked) return;
-    if (!launchProfile?.preLaunchHealthCheck) {
-      void launchGameVersion({
-        rootPath: version.rootPath,
-        versionId: version.id,
-        syncPresetId: preset.id,
-      });
-      return;
-    }
-    setCheckingPreLaunch(true);
-    try {
-      const report = await checkInstanceHealth(preset.id, matchedRootId, version.id);
-      if (shouldOpenPreLaunchHealthModal(report, { autoSyncPreset: true })) {
-        onOpenHealthCheck?.({
-          gameRootId: matchedRootId,
-          version,
-          initialReport: report,
-          launchOnProceed: true,
-        });
-        return;
-      }
-      void launchGameVersion({
-        rootPath: version.rootPath,
-        versionId: version.id,
-        syncPresetId: preset.id,
-      });
-    } catch {
-      pushToast("info", tHealth(locale, "preLaunchCheckFailed"));
-      onOpenHealthCheck?.({
-        gameRootId: matchedRootId,
-        version,
-        launchOnProceed: true,
-      });
-    } finally {
-      setCheckingPreLaunch(false);
-    }
+  const checkingPreLaunch =
+    matchedVersion != null && checkingPreLaunchVersionId === matchedVersion.id;
+
+  const handleLaunchMatched = (version: InstalledVersion) => {
+    if (launchingVersionId || checkingPreLaunchVersionId || migrationLocked) return;
+    void launchGameVersion({
+      rootPath: version.rootPath,
+      versionId: version.id,
+      syncPresetId: preset.id,
+    });
   };
 
   const isMatchedLaunching = matchedVersion != null && launchingVersionId === matchedVersion.id;
@@ -354,8 +324,8 @@ export function PresetHeader({
             <span className="inline-flex">
               <button
                 type="button"
-                disabled={Boolean(launchingVersionId) || checkingPreLaunch || migrationLocked}
-                onClick={() => void handleLaunchMatched(matchedVersion)}
+                disabled={Boolean(launchingVersionId || checkingPreLaunchVersionId) || migrationLocked}
+                onClick={() => handleLaunchMatched(matchedVersion)}
                 className="btn btn-primary"
               >
                 {checkingPreLaunch ? (
@@ -443,6 +413,7 @@ export function PresetHeader({
         }
         actions={
           <div className="flex items-center gap-1.5 shrink-0">
+            <PreLaunchCheckToggle variant="pill" />
             {onOpenHealthCheck && (
               <button
                 type="button"
@@ -450,7 +421,7 @@ export function PresetHeader({
                   onOpenHealthCheck({
                     gameRootId: matchedRootId,
                     version: matchedVersion,
-                    launchOnProceed: Boolean(matchedVersion),
+                    launchOnProceed: Boolean(matchedVersion) && !isMatchedRunning,
                   })
                 }
                 className="btn btn-sm btn-secondary"

@@ -22,6 +22,7 @@ import type {
   InstanceHealthReport,
 } from "../../types/health";
 import { getErrorMessage } from "../../utils/errors";
+import { PreLaunchCheckToggle } from "../ui/PreLaunchCheckToggle";
 import { Tooltip } from "../ui/Tooltip";
 
 export interface HealthCheckModalProps {
@@ -404,6 +405,7 @@ function HealthDialog({
         </div>
 
         <div ref={body} className="modal-body space-y-4">
+          <PreLaunchCheckToggle variant="bar" disabled={mutating} />
           {result && (
             <div role="status" className={`callout ${partial ? "callout-warning" : "callout-success"}`}>
               {partial ? <AlertTriangle /> : <CheckCircle2 />}
