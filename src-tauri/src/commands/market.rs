@@ -81,6 +81,7 @@ pub async fn check_preset_updates_v2(
     state: State<'_, AppState>,
     preset_id: String,
     release_channel: mod_updates::Channel,
+    only_mod_hashes: Option<Vec<String>>,
 ) -> AppResult<mod_updates::PresetUpdateCheckResult> {
     let job = DownloadJob::start(&state, app, "check-mod-updates", "检查模组更新", None)?;
     let result = mod_updates::check_preset_updates_v2(
@@ -89,6 +90,7 @@ pub async fn check_preset_updates_v2(
         &state.storage,
         &preset_id,
         release_channel,
+        only_mod_hashes.as_deref(),
     )
     .await;
     job.finish(result)

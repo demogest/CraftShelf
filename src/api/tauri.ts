@@ -420,8 +420,16 @@ export const api = {
   }) => invoke<MarketVersionFile[]>("get_market_project_versions", params),
   installMarketItem: (req: InstallMarketItemRequest) =>
     invoke<InstallMarketItemResult>("install_market_item", { req }),
-  checkPresetUpdatesV2: (presetId: string, releaseChannel: ReleaseChannel) =>
-    invoke<PresetUpdateCheckResult>("check_preset_updates_v2", { presetId, releaseChannel }),
+  checkPresetUpdatesV2: (
+    presetId: string,
+    releaseChannel: ReleaseChannel,
+    onlyModHashes?: string[],
+  ) =>
+    invoke<PresetUpdateCheckResult>("check_preset_updates_v2", {
+      presetId,
+      releaseChannel,
+      ...(onlyModHashes && onlyModHashes.length > 0 ? { onlyModHashes } : {}),
+    }),
   applyPresetUpdatesV2: (presetId: string, items: UpdateSelection[], createSnapshotFirst: boolean) =>
     invoke<ApplyUpdatesResultV2>("apply_preset_updates_v2", { presetId, items, createSnapshotFirst }),
   createPresetSnapshot: (presetId: string, label: string, reason = "manual") =>

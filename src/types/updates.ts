@@ -21,6 +21,7 @@ export interface PresetUpdateCheckResult {
   updates: ModUpdateV2[];
   skippedMods: string[];
   warnings: string[];
+  failedModHashes: string[];
   checkedCount: number;
   modrinthChecked: number;
   curseforgeChecked: number;

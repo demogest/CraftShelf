@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 import {
   createCheckingState,
   deriveUpdateCheckStatus,
+  describeUpdateCheckStage,
+  isCancelledUpdateCheckError,
+  mergeRetryPresetUpdateReport,
   normalizeUpdateCheckError,
   resolveUpdateCheckError,
   resolveUpdateCheckSuccess,
@@ -57,5 +60,76 @@ describe("updateCheckState", () => {
     assert.equal(deriveUpdateCheckStatus(false, "   ", []), "up_to_date");
     assert.equal(deriveUpdateCheckStatus(false, null, []), "up_to_date");
     assert.equal(deriveUpdateCheckStatus(false, null, [{ id: 1 }]), "has_updates");
+  });
+
+  it("detects cancelled update check errors from string or structured DTO", () => {
+    assert.equal(isCancelledUpdateCheckError({ code: "CANCELLED", message: "任务已取消" }), true);
+    assert.equal(isCancelledUpdateCheckError("任务已取消"), true);
+    assert.equal(isCancelledUpdateCheckError(new Error("Modrinth 连接失败")), false);
+  });
+
+  it("maps backend check stages into ordered 3-step progress phases", () => {
+    assert.equal(describeUpdateCheckStage("hash").step, 1);
+    assert.equal(describeUpdateCheckStage("modrinth").step, 2);
+    assert.equal(describeUpdateCheckStage("curseforge-fingerprint").step, 3);
+    assert.equal(describeUpdateCheckStage("curseforge-index").step, 3);
+    assert.equal(describeUpdateCheckStage("curseforge-files").step, 3);
+    assert.equal(describeUpdateCheckStage("curseforge").step, 3);
+  });
+
+  it("merges targeted retry results cleanly into previous report", () => {
+    const previous = {
+      updates: [
+        {
+          modHash: "h1",
+          source: "modrinth" as const,
+          projectId: "p1",
+          versionId: "v2",
+          channel: "release" as const,
+          modName: "Mod 1",
+          currentVersion: "1.0",
+          latestVersion: "2.0",
+          latestFileName: "mod1-2.0.jar",
+          fileSize: 100,
+          changelogPreview: null,
+        },
+      ],
+      skippedMods: ["mod2.jar · Modrinth 查询失败，且 CurseForge 未命中", "local.jar · 未能匹配平台文件"],
+      warnings: ["Modrinth 查询失败（1 项）：请求超时"],
+      failedModHashes: ["h2"],
+      checkedCount: 1,
+      modrinthChecked: 3,
+      curseforgeChecked: 2,
+    };
+    const retry = {
+      updates: [
+        {
+          modHash: "h2",
+          source: "modrinth" as const,
+          projectId: "p2",
+          versionId: "v3",
+          channel: "release" as const,
+          modName: "Mod 2",
+          currentVersion: "1.0",
+          latestVersion: "1.5",
+          latestFileName: "mod2-1.5.jar",
+          fileSize: 200,
+          changelogPreview: null,
+        },
+      ],
+      skippedMods: [],
+      warnings: [],
+      failedModHashes: [],
+      checkedCount: 1,
+      modrinthChecked: 1,
+      curseforgeChecked: 0,
+    };
+
+    const merged = mergeRetryPresetUpdateReport(previous, retry, ["h2"], ["mod2.jar"]);
+    assert.equal(merged.updates.length, 2);
+    assert.deepEqual(merged.failedModHashes, []);
+    assert.deepEqual(merged.warnings, []);
+    assert.deepEqual(merged.skippedMods, ["local.jar · 未能匹配平台文件"]);
+    assert.equal(merged.checkedCount, 2);
   });
 });
