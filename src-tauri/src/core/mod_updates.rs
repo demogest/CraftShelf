@@ -238,10 +238,7 @@ async fn cancel_tick() {
     tick.await;
 }
 
-async fn run_cancellable<T>(
-    job: &DownloadJob,
-    work: impl Future<Output = T>,
-) -> AppResult<T> {
+async fn run_cancellable<T>(job: &DownloadJob, work: impl Future<Output = T>) -> AppResult<T> {
     let mut work = std::pin::pin!(work);
     let mut tick = std::pin::pin!(cancel_tick());
     std::future::poll_fn(|cx| {
@@ -660,10 +657,12 @@ impl Lookup<'_> {
         for l in batch {
             let sha = &l.hashes.sha512;
             rows.push(match latest.get(sha) {
-                Some(doc) => match self.mr_resolve_update(l, &installed[sha], doc, &prefetched_versions) {
-                    Ok(update) => MrItemOutcome::Matched(update),
-                    Err(e) => MrItemOutcome::Errored(e),
-                },
+                Some(doc) => {
+                    match self.mr_resolve_update(l, &installed[sha], doc, &prefetched_versions) {
+                        Ok(update) => MrItemOutcome::Matched(update),
+                        Err(e) => MrItemOutcome::Errored(e),
+                    }
+                }
                 None => MrItemOutcome::Missed,
             });
         }
@@ -1402,9 +1401,9 @@ async fn check_with_lookup(
     let mut fallback_items: Vec<CfMatched<'_>> = Vec::new();
     for item in matched_items {
         let fast_best = marketplace::curseforge_loader_type(item.local.loader).and_then(|loader| {
-            mod_indexes
-                .get(&item.pid)
-                .and_then(|indexes| cf_index_best_file_id(indexes, lookup.mc, loader, lookup.channel))
+            mod_indexes.get(&item.pid).and_then(|indexes| {
+                cf_index_best_file_id(indexes, lookup.mc, loader, lookup.channel)
+            })
         });
         match fast_best {
             Some(best_fid) if best_fid == item.fid => {
@@ -1602,7 +1601,10 @@ async fn check_with_lookup(
             Err(e) => {
                 cf_err_count += 1;
                 cf_last_err = Some(e.to_string());
-                push_unique(&mut report.failed_mod_hashes, item.local.item.mod_hash.clone());
+                push_unique(
+                    &mut report.failed_mod_hashes,
+                    item.local.item.mod_hash.clone(),
+                );
                 let suffix = if item.had_mr_error {
                     "Modrinth 与 CurseForge 均查询失败"
                 } else {
@@ -2262,8 +2264,7 @@ mod tests {
         let db = Database::open(&cas.db_path()).unwrap();
         let p = test_preset(&db, "fabric");
         let jar = make_test_jar(tmp.path(), "alpha", "1.0.0");
-        crate::core::sync_engine::import_jar_paths(&db, &cas, &[jar], Some(&p.id), |_| {})
-            .unwrap();
+        crate::core::sync_engine::import_jar_paths(&db, &cas, &[jar], Some(&p.id), |_| {}).unwrap();
         let mods = db.get_preset_mods(&p.id).unwrap();
         let h = cached_hashes(&db, &cas, &mods[0].mod_hash, mods[0].mod_info.file_size).unwrap();
         let sha = h.sha512.clone();
@@ -2376,9 +2377,24 @@ mod tests {
                 )
             })
             .collect();
-        let h_a = hashes.iter().find(|(id, _)| id == "uptodate").unwrap().1.clone();
-        let h_b = hashes.iter().find(|(id, _)| id == "fastupdate").unwrap().1.clone();
-        let h_c = hashes.iter().find(|(id, _)| id == "betaonly").unwrap().1.clone();
+        let h_a = hashes
+            .iter()
+            .find(|(id, _)| id == "uptodate")
+            .unwrap()
+            .1
+            .clone();
+        let h_b = hashes
+            .iter()
+            .find(|(id, _)| id == "fastupdate")
+            .unwrap()
+            .1
+            .clone();
+        let h_c = hashes
+            .iter()
+            .find(|(id, _)| id == "betaonly")
+            .unwrap()
+            .1
+            .clone();
 
         let per_mod_calls = std::sync::Arc::new(AtomicUsize::new(0));
         let per_mod_ref = std::sync::Arc::clone(&per_mod_calls);
@@ -2545,7 +2561,9 @@ mod tests {
             &lookup,
             &p,
             &mods,
-            Some(Some("$2a$10$testkeytestkeytestkeytestkeytestkeytestkeytestkey".into())),
+            Some(Some(
+                "$2a$10$testkeytestkeytestkeytestkeytestkeytestkeytestkey".into(),
+            )),
         ))
         .unwrap();
 
@@ -2571,8 +2589,7 @@ mod tests {
         let db = Database::open(&cas.db_path()).unwrap();
         let p = test_preset(&db, "fabric");
         let jar = make_test_jar(tmp.path(), "flaky", "1.0.0");
-        crate::core::sync_engine::import_jar_paths(&db, &cas, &[jar], Some(&p.id), |_| {})
-            .unwrap();
+        crate::core::sync_engine::import_jar_paths(&db, &cas, &[jar], Some(&p.id), |_| {}).unwrap();
         let mods = db.get_preset_mods(&p.id).unwrap();
 
         let base = spawn_mock_http(|_method, _path, _body| {

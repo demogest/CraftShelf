@@ -219,9 +219,7 @@ fn strip_duplicate_copy_suffix(stem: &str) -> Option<String> {
         // Trailing ` - Copy` (Windows English copy, case-insensitive)
         if cur.len() > " - copy".len() {
             let split_at = cur.len() - " - copy".len();
-            if cur.is_char_boundary(split_at)
-                && cur[split_at..].eq_ignore_ascii_case(" - copy")
-            {
+            if cur.is_char_boundary(split_at) && cur[split_at..].eq_ignore_ascii_case(" - copy") {
                 let prefix = cur[..split_at].trim_end();
                 if !prefix.is_empty() {
                     cur = prefix;
@@ -297,9 +295,7 @@ pub(crate) fn find_matching_installed_modpacks(
         .and_then(|n| n.to_str())
         .map(strip_pack_extensions);
     let file_stem_key = file_stem.as_deref().and_then(normalize_match_key);
-    let copy_stripped_stem_key = file_stem
-        .as_deref()
-        .and_then(strip_duplicate_copy_suffix);
+    let copy_stripped_stem_key = file_stem.as_deref().and_then(strip_duplicate_copy_suffix);
     let copy_stripped_safe_stem_key = copy_stripped_stem_key
         .as_deref()
         .and_then(normalize_safe_name_key);
@@ -347,10 +343,7 @@ pub(crate) fn find_matching_installed_modpacks(
 
         let same_project = incoming_origin.as_ref().is_some_and(|m| {
             pack.source.as_deref() == Some(m.source.as_str())
-                && pack
-                    .project_id
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
+                && pack.project_id.as_deref().filter(|p| !p.is_empty())
                     == Some(m.project_id.as_str())
         });
         let matches_any = |target: &Option<String>, candidates: &[&Option<String>]| -> bool {
@@ -2785,9 +2778,8 @@ mod tests {
         let f = Fixture::new();
 
         // Add a preset-only installed record for the same pack name (compatible)
-        let preset_only = f
-            .db
-            .create_preset(&CreatePresetInput {
+        let preset_only =
+            f.db.create_preset(&CreatePresetInput {
                 name: "Example Preset Only".into(),
                 mc_version: "1.20.1".into(),
                 loader: "fabric".into(),
