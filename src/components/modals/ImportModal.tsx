@@ -767,15 +767,18 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
               {/* Stage Stepper */}
               <ol
                 aria-label="部署阶段"
-                className="flex items-center justify-between gap-1.5 px-1"
+                className="flex items-center gap-2"
               >
                 {stages.map((st, idx) => {
                   const isDone = idx < activeStageIndex || progressPct >= 100;
                   const isCurrent = idx === activeStageIndex && progressPct < 100;
+                  const isLast = idx === stages.length - 1;
                   return (
                     <li
                       key={st.id}
-                      className="flex-1 flex items-center gap-1.5 min-w-0"
+                      className={`flex items-center gap-2 min-w-0 ${
+                        isLast ? "flex-initial" : "flex-auto"
+                      }`}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
@@ -807,8 +810,9 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
                           {st.label}
                         </span>
                       </div>
-                      {idx < stages.length - 1 && (
+                      {!isLast && (
                         <div
+                          aria-hidden="true"
                           className={`h-px flex-1 min-w-2 transition-colors ${
                             idx < activeStageIndex
                               ? "bg-emerald-500/60"
@@ -989,7 +993,13 @@ export function ImportModal({ preview, onClose }: ImportModalProps) {
               </div>
 
               {/* Name & Target Root */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div
+                className={
+                  mode === "deploy_version"
+                    ? "grid grid-cols-1 sm:grid-cols-2 gap-3"
+                    : "grid grid-cols-1 gap-3"
+                }
+              >
                 <div className="field">
                   <label htmlFor="import-pack-name" className="field-label">
                     {mode === "deploy_version" ? "独立版本名称" : "预设名称"}
