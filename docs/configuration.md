@@ -133,7 +133,8 @@ CraftShelf 自动更新使用**单文件原子签名清单 `update-manifest.json
    ```powershell
    node scripts/generate-changelog.mjs --version 1.2.0 --json-out tmp/changelog.json --md-out tmp/release-notes.md
    ```
-   - 未传 `--from <tag>` 时自动通过 `git describe --tags --abbrev=0 --match "v*" "<to>^"` 探测上一个发布标签（首次发版则收集全部可达非合并提交），按 Conventional Commits 规则输出结构化 JSON（供应用内更新弹窗展示）与 Markdown（供 GitHub Release 页面使用）。
+   - 未传 `--from <tag>` 时默认查询 GitHub Releases API，自动定位最近一个已发布的正式 Release 标签（跳过草稿、预发布及构建失败未发版的本地 tag；离线或 API 不可达时回退到本地 `v*` 标签，首次发版则收集全部可达非合并提交）。
+   - 自动过滤 `ci`、`chore`、`docs`、`style`、`test`、`build`、`merge` 以及仅涉及内部 scope（如 `fix(tests)`、`perf(ci)`）的提交（破坏性变更除外），输出面向用户的结构化 JSON（供应用内更新弹窗展示）与 Markdown（供 GitHub Release 页面使用）。
 
 3. **生成并签名 `update-manifest.json`**：
    ```powershell

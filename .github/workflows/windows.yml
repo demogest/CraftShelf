@@ -394,6 +394,8 @@ jobs:
 
       - name: Package portable archive, installer, SBOM and release notes
         if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
           $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
