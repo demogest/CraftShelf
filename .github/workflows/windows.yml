@@ -455,7 +455,7 @@ jobs:
           $outDir = Join-Path $env:RUNNER_TEMP "release-assets"
           $changelogJson = Join-Path $env:RUNNER_TEMP "release-meta/changelog.json"
           $releaseTag = if ($env:IS_CI_RELEASE -eq "true") {
-            "ci-latest"
+            "ci-v$env:EFFECTIVE_VERSION"
           } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
             $env:RELEASE_TAG.Trim()
           } else {
@@ -574,7 +574,7 @@ jobs:
           fi
 
   publish-ci:
-    name: Publish Rolling CI Pre-release (ci-latest)
+    name: Publish CI Pre-release (ci-v* + ci-latest pointer)
     needs: [prepare-and-frontend, sign-and-package]
     if: >-
       needs.prepare-and-frontend.outputs.should_publish_ci == 'true' &&
@@ -584,7 +584,7 @@ jobs:
       )
     runs-on: ubuntu-latest
 
-    # Serialize rolling ci-latest updates across pushes/dispatches so concurrent runs never cancel mid-upload.
+    # Serialize CI pre-release & ci-latest pointer updates across pushes/dispatches so concurrent runs never interleave.
     concurrency:
       group: windows-publish-ci-${{ github.repository }}
       cancel-in-progress: false
@@ -593,6 +593,19 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout pruning script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/prune-ci-releases.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
       - name: Download verified CI build assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -609,7 +622,7 @@ jobs:
         working-directory: assets
         run: sha256sum --check SHA256SUMS.txt
 
-      - name: Publish or update ci-latest pre-release (binaries before manifest)
+      - name: Publish immutable CI pre-release and update ci-latest pointer
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -617,58 +630,95 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          TAG="ci-latest"
-          TITLE="CraftShelf CI v${CI_VERSION}"
+          [ -n "$CI_VERSION" ] || { echo "CI_VERSION is empty" >&2; exit 1; }
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # Move rolling tag to current commit SHA
-            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${TAG}" \
-              -f sha="${TARGET_SHA}" \
-              -F force=true >/dev/null
+          VERSION_TAG="ci-v${CI_VERSION}"
+          POINTER_TAG="ci-latest"
+          VERSION_TITLE="CraftShelf CI v${CI_VERSION}"
+          POINTER_TITLE="CraftShelf CI Latest (v${CI_VERSION})"
+          VERSION_URL="https://github.com/${GH_REPO}/releases/tag/${VERSION_TAG}"
 
-            # Record existing assets before uploading new binaries
-            OLD_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name' || true)
-
-            # 1. Upload new installer & portable archive FIRST so manifest never points to missing files
-            gh release upload "$TAG" assets/*.exe assets/*.zip assets/*-sbom.cdx.json --clobber
-
-            # 2. Replace signed update-manifest.json and SHA256SUMS.txt last (reduces torn-read window; GitHub Release API is not cross-file atomic)
-            gh release upload "$TAG" assets/update-manifest.json assets/SHA256SUMS.txt --clobber
-
-            # 3. Update release title & notes
+          # Phase 1: Publish immutable versioned CI pre-release with all binaries, SBOM, manifest & checksums
+          if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
+            gh release upload "$VERSION_TAG" assets/* --clobber
             if [ -s release-meta/release-notes.md ]; then
-              gh release edit "$TAG" \
+              gh release edit "$VERSION_TAG" \
                 --prerelease \
-                --title "$TITLE" \
+                --title "$VERSION_TITLE" \
                 --notes-file release-meta/release-notes.md
             else
-              gh release edit "$TAG" \
+              gh release edit "$VERSION_TAG" \
                 --prerelease \
-                --title "$TITLE"
+                --title "$VERSION_TITLE"
             fi
-
-            # 4. Clean up obsolete versioned binaries from previous CI builds
-            while IFS= read -r old; do
-              [ -n "$old" ] || continue
-              if [ ! -f "assets/${old}" ]; then
-                echo "Deleting obsolete CI asset: ${old}"
-                gh release delete-asset "$TAG" "$old" --yes || true
-              fi
-            done <<< "$OLD_ASSETS"
           else
             if [ -s release-meta/release-notes.md ]; then
-              gh release create "$TAG" \
+              gh release create "$VERSION_TAG" \
                 --prerelease \
                 --target "$TARGET_SHA" \
                 --notes-file release-meta/release-notes.md \
-                --title "$TITLE" \
+                --title "$VERSION_TITLE" \
                 assets/*
             else
-              gh release create "$TAG" \
+              gh release create "$VERSION_TAG" \
                 --prerelease \
                 --target "$TARGET_SHA" \
                 --generate-notes \
-                --title "$TITLE" \
+                --title "$VERSION_TITLE" \
                 assets/*
             fi
           fi
+
+          # Phase 2: Update lightweight ci-latest updater pointer after versioned assets are live
+          POINTER_NOTES="release-meta/ci-latest-notes.md"
+          {
+            echo "> **CI 自动更新通道入口（指针）**"
+            echo ">"
+            echo "> 当前最新 CI 版本：[\`${VERSION_TAG}\`](${VERSION_URL})"
+            echo ">"
+            echo "> 安装包、便携 ZIP、SBOM 与 \`SHA256SUMS.txt\` 均托管在上方独立预发布页；历史 CI 版本自动保留最近 10 个，便于按版本回退。"
+            echo ""
+            if [ -s release-meta/release-notes.md ]; then
+              cat release-meta/release-notes.md
+            fi
+          } > "$POINTER_NOTES"
+
+          if gh release view "$POINTER_TAG" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${POINTER_TAG}" \
+              -f sha="${TARGET_SHA}" \
+              -F force=true >/dev/null
+
+            OLD_ASSETS=$(gh release view "$POINTER_TAG" --json assets --jq '.assets[].name' || true)
+
+            gh release upload "$POINTER_TAG" assets/update-manifest.json --clobber
+            gh release edit "$POINTER_TAG" \
+              --prerelease \
+              --title "$POINTER_TITLE" \
+              --notes-file "$POINTER_NOTES"
+
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
+              if [ "$old" != "update-manifest.json" ]; then
+                echo "Deleting legacy ci-latest asset: ${old}"
+                gh release delete-asset "$POINTER_TAG" "$old" --yes || true
+              fi
+            done <<< "$OLD_ASSETS"
+          else
+            gh release create "$POINTER_TAG" \
+              --prerelease \
+              --target "$TARGET_SHA" \
+              --notes-file "$POINTER_NOTES" \
+              --title "$POINTER_TITLE" \
+              assets/update-manifest.json
+          fi
+
+      - name: Prune old CI pre-releases (keep latest 10)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CI_VERSION: ${{ needs.prepare-and-frontend.outputs.ci_version }}
+        run: |
+          node scripts/prune-ci-releases.mjs \
+            --repo "$GH_REPO" \
+            --keep 10 \
+            --keep-tag "ci-v${CI_VERSION}"

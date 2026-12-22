@@ -91,7 +91,7 @@ It is designed to eliminate the friction of juggling multiple modpacks and Minec
 
 ### 8. Cryptographically Verified In-App Auto-Updater & Dual Channels
 - **Ed25519 + SHA-256 + Strict Channel Verification**: Every `update-manifest.json` is verified with an **Ed25519 digital signature**, **strict release channel matching (`stable` / `ci`)**, and **SHA-256 payload checksums** prior to installation.
-- **Stable & Rolling CI Update Channels**: Switch between **Stable** releases and rolling **CI (`ci-latest`)** builds under **Settings → Updates**; CI channel users receive a notice when a newer stable release is published.
+- **Stable & CI Pre-release Update Channels**: Switch between **Stable** releases and **CI** builds (updated via the `ci-latest` pointer, with the latest 10 immutable `ci-v*` pre-releases retained for rollback) under **Settings → Updates**; CI channel users receive a notice when a newer stable release is published.
 - **Three Acceleration Strategies**: Supports **Auto Acceleration** (public mirror with automatic GitHub fallback), **GitHub Direct**, and **Custom Mirror** (prefix or `{url}` / `{path}` template with live latency testing).
 - **NSIS & Portable In-Place Updates**: Seamlessly updates both the **Windows NSIS Installer** and **Portable ZIP** builds (performing atomic in-place binary replacement that preserves `CraftShelfData/` and `craftshelf_data_dir.txt`, with automatic rollback on failure), guarded by running-game detection and Conventional-Commit release notes.
 
@@ -232,7 +232,8 @@ CraftShelf/
 │   ├── build.ps1                      # Release build script (-Bundle / -Portable)
 │   ├── bump-version.ps1               # One-command version bumper (-DryRun / -Commit / -Tag / -Push)
 │   ├── bump-version.mjs               # Atomic 5-file version updater (UTF-8 no BOM + auto-rollback)
-│   ├── check-ci-release-trigger.mjs   # Rolling CI pre-release (ci-latest) trigger evaluator
+│   ├── check-ci-release-trigger.mjs   # CI pre-release (ci-v* / ci-latest) trigger evaluator
+│   ├── prune-ci-releases.mjs          # Rolling pruner keeping the latest 10 versioned ci-v* pre-releases & tags
 │   ├── check-version.ps1              # Multi-file version, tag & Cargo --locked consistency checker
 │   ├── generate-sbom.mjs              # CycloneDX 1.5 inventory from npm and Cargo lockfiles
 │   ├── generate-updater-keypair.mjs   # Ed25519 updater keypair generator
@@ -340,7 +341,7 @@ pwsh -File scripts/bump-version.ps1 minor -Push
 
 On `master`, the Windows and cross-platform workflows check versions, audit dependencies, build the frontend and run `npm test`. Both `npm audit --omit=dev --audit-level=high` and `cargo audit` block the build on failure. Rust formatting, Clippy and tests then run in parallel with the Tauri build. Release packages use ThinLTO. Fast `--no-bundle` checks disable LTO.
 
-- **[Windows CI and releases](.github/workflows/windows.yml)** run on PRs, pushes to `master` or `main`, `v*` tag pushes and manual dispatches. PRs skip packaging and signing. Tags publish stable releases. Qualifying branch pushes and manual runs with CI publishing enabled update `ci-latest`. Both channels publish an NSIS installer, portable ZIP, CycloneDX 1.5 SBOM, signed update manifest and `SHA256SUMS.txt`.
+- **[Windows CI and releases](.github/workflows/windows.yml)** run on PRs, pushes to `master` or `main`, `v*` tag pushes and manual dispatches. PRs skip packaging and signing. Tags publish stable releases. Qualifying branch pushes and manual runs with CI publishing enabled publish an immutable versioned `ci-v<version>` pre-release (automatically keeping the latest 10 for rollback) and update `ci-latest` as a lightweight updater pointer hosting `update-manifest.json`. Stable releases and each `ci-v*` pre-release include an NSIS installer, portable ZIP, CycloneDX 1.5 SBOM, signed update manifest and `SHA256SUMS.txt`.
 - **[Cross-platform CI](.github/workflows/cross-platform.yml)** verifies Linux x64 and macOS Apple Silicon on PRs, `v*` tag pushes and manual runs. Tags and manual packaging runs upload Linux DEB and AppImage artifacts. macOS builds use `--no-bundle` while `icon.icns` is missing.
 - **[Continuous security scanning](.github/workflows/security.yml)** runs on pushes and PRs to `master` or `main`, on demand and on a schedule. Daily checks cover npm and RustSec audits, OSV-Scanner and [cargo-deny](src-tauri/deny.toml) advisory and source checks. Weekly checks run CodeQL SAST for JavaScript/TypeScript and Rust, plus zizmor for GitHub Actions. PRs also get a dependency review.
 

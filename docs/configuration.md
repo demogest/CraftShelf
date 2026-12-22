@@ -65,13 +65,13 @@ pwsh -File scripts/build.ps1 -Bundle -Bundles nsis
 | 触发条件 | 构建与发布行为 |
 |---|---|
 | Pull Request | 仅验证，跳过打包、签名与发布。 |
-| 推送到 `master` 或 `main` | [触发脚本](../scripts/check-ci-release-trigger.mjs) 判定是否发布到 `ci-latest`。未触发发布且同一提交已有 `v*` 标签时，跳过重复的 Windows 检查与构建。 |
+| 推送到 `master` 或 `main` | [触发脚本](../scripts/check-ci-release-trigger.mjs) 判定是否发布 CI 预发布版（独立 `ci-v*` 预发布 + `ci-latest` 指针）。未触发发布且同一提交已有 `v*` 标签时，跳过重复的 Windows 检查与构建。 |
 | 推送 `v*` 标签（如 `v1.1.0`） | 拉取完整历史，用 `check-version.ps1 -ExpectedTag` 校验标签与仓库版本，随后构建并发布正式版。 |
-| 手动运行 `workflow_dispatch` | `package_release_assets` 默认开启，生成并上传 Actions 产物。`publish_ci_release` 默认关闭，开启后会打包并发布到 `ci-latest`。两项均关闭时仅验证。 |
+| 手动运行 `workflow_dispatch` | `package_release_assets` 默认开启，生成并上传 Actions 产物。`publish_ci_release` 默认关闭，开启后会打包并发布独立 `ci-v*` 预发布版及更新 `ci-latest` 指针。两项均关闭时仅验证。 |
 
-打包时，`build` 生成 NSIS 安装包，`sign-and-package` 等待构建和 Rust 检查通过后，打包便携 ZIP，生成 CycloneDX 1.5 SBOM、中文更新日志、`update-manifest.json` 与 `SHA256SUMS.txt`。正式版和滚动版均要求用 Ed25519 签署更新清单。只有手动打包且不发布时，缺少私钥才会自动添加 `--allow-unsigned`。
+打包时，`build` 生成 NSIS 安装包，`sign-and-package` 等待构建和 Rust 检查通过后，打包便携 ZIP，生成 CycloneDX 1.5 SBOM、中文更新日志、`update-manifest.json` 与 `SHA256SUMS.txt`。正式版和 CI 预发布版均要求用 Ed25519 签署更新清单（CI 通道清单指向对应的 `ci-v<ci_version>` 标签）。只有手动打包且不发布时，缺少私钥才会自动添加 `--allow-unsigned`。
 
-`publish` 和 `publish-ci` 分别负责正式版与滚动预发布版，发布前均验证 `SHA256SUMS.txt`。更新 `ci-latest` 时先上传安装包、便携 ZIP 和 SBOM，再替换签名清单与校验和。
+`publish` 和 `publish-ci` 分别负责正式版与 CI 预发布版，发布前均验证 `SHA256SUMS.txt`。`publish-ci` 会先发布不可变的 `ci-v<ci_version>` 预发布（包含安装包、便携 ZIP、SBOM、签名清单与校验和），再将 `ci-latest` 更新为仅承载 `update-manifest.json` 的轻量自动更新通道指针，最后运行 [prune-ci-releases.mjs](../scripts/prune-ci-releases.mjs) 自动滚动保留最近 10 个历史 CI 预发布版本（便于用户按版本回退）并清理更早版本及其 Git 标签。
 
 ### [Linux 与 macOS 验证](../.github/workflows/cross-platform.yml)
 

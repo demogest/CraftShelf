@@ -91,7 +91,7 @@
 
 ### 8. 应用内安全自动更新、双通道与国内加速镜像
 - **Ed25519 + SHA-256 + 通道一致性校验**：所有更新清单（`update-manifest.json`）均强制经过 **Ed25519 非对称数字签名**、**通道严格匹配（`stable` / `ci`）**与产物 **SHA-256 完整性校验**，防止中间人劫持、错配镜像与文件损坏。
-- **Stable 正式版 & CI 滚动更新双通道**：支持在「设置 → 更新」中自由切换 **正式版（Stable）** 与 **CI 滚动测试版（`ci-latest`）**，CI 用户在更新后可收到正式版就绪提示。
+- **Stable 正式版 & CI 预发布双通道**：支持在「设置 → 更新」中自由切换 **正式版（Stable）** 与 **CI 测试版（通过 `ci-latest` 指针自动更新，并保留最近 10 个独立 `ci-v*` 预发布版本便于回退）**，CI 用户在更新后可收到正式版就绪提示。
 - **三种下载加速策略**：支持「自动加速（公益镜像优先 + GitHub 官方回退）」「GitHub 官方直连」「自定义加速镜像站（支持前缀或 `{url}` / `{path}` 模板及实时测速）」。
 - **Windows 双发行形态原地升级**：统一覆盖 **Windows NSIS 安装版**与**便携版原地原子替换**（保留 `CraftShelfData/` 与 `craftshelf_data_dir.txt`，失败自动回滚）；升级前自动检测是否有游戏正在运行，并提供基于 Conventional Commits 生成的中文分组更新日志。
 
@@ -232,7 +232,8 @@ CraftShelf/
 │   ├── build.ps1                      # 发布编译入口（支持 -Bundle / -Portable）
 │   ├── bump-version.ps1               # 一键升版（支持 -DryRun / -Commit / -Tag / -Push）
 │   ├── bump-version.mjs               # 5 文件原子版本同步核心（UTF-8 无 BOM + 失败回滚）
-│   ├── check-ci-release-trigger.mjs   # CI 滚动测试版（ci-latest）发布触发判定
+│   ├── check-ci-release-trigger.mjs   # CI 预发布版（ci-v* / ci-latest）发布触发判定
+│   ├── prune-ci-releases.mjs          # 自动滚动保留最近 10 个历史 ci-v* 预发布版及清理过期标签
 │   ├── check-version.ps1              # 多文件与发布标签版本号及 Cargo --locked 一致性校验
 │   ├── generate-sbom.mjs              # 从 npm 与 Cargo 锁文件生成 CycloneDX 1.5 清单
 │   ├── generate-updater-keypair.mjs   # Ed25519 自动更新签名密钥对生成工具
@@ -340,7 +341,7 @@ pwsh -File scripts/bump-version.ps1 minor -Push
 
 在 `master` 上，Windows 与跨平台工作流先校验版本、审计依赖、构建前端并运行 `npm test`。`npm audit --omit=dev --audit-level=high` 或 `cargo audit` 失败会阻断构建。通过后，Rust 检查（格式、Clippy 和测试）与 Tauri 构建并行执行。发行包使用 ThinLTO，`--no-bundle` 快速编译检查关闭 LTO。
 
-- **[Windows 构建与发布](.github/workflows/windows.yml)** 在 PR、推送到 `master` 或 `main`、推送 `v*` 标签及手动触发时运行。PR 跳过打包与签名。标签推送发布正式版，符合条件的分支推送或手动启用 CI 发布时更新 `ci-latest`。两个通道均发布 NSIS 安装包、便携 ZIP、CycloneDX 1.5 依赖清单（SBOM）、已签名的更新清单和 `SHA256SUMS.txt`。
+- **[Windows 构建与发布](.github/workflows/windows.yml)** 在 PR、推送到 `master` 或 `main`、推送 `v*` 标签及手动触发时运行。PR 跳过打包与签名。标签推送发布正式版；符合条件的分支推送或手动启用 CI 发布时，会发布独立的不可变预发布版 `ci-v<版本号>`（自动滚动保留最近 10 个便于回退），并将 `ci-latest` 更新为仅承载签名清单的自动更新指针。正式版与每个 `ci-v*` 预发布均包含 NSIS 安装包、便携 ZIP、CycloneDX 1.5 依赖清单（SBOM）、已签名的更新清单和 `SHA256SUMS.txt`。
 - **[跨平台 CI](.github/workflows/cross-platform.yml)** 在 PR、推送 `v*` 标签或手动触发时验证 Linux x64 和 macOS Apple Silicon。标签构建和手动启用打包时上传 Linux DEB 与 AppImage 产物。macOS 因缺少 `icon.icns` 使用 `--no-bundle` 验证编译。
 - **[持续安全扫描](.github/workflows/security.yml)** 由面向 `master` 或 `main` 的推送和 PR 触发，也可手动或定时运行。每日运行 npm 与 RustSec 审计、OSV-Scanner 和 [cargo-deny](src-tauri/deny.toml) 安全公告与依赖来源检查。每周用 CodeQL 对 JavaScript/TypeScript 和 Rust 做静态安全分析（SAST），用 zizmor 审计 GitHub Actions。PR 还会检查依赖变更。
 

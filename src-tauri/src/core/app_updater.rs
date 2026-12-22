@@ -258,8 +258,16 @@ pub fn verify_manifest_envelope(
     Ok(manifest)
 }
 
+fn is_ci_release_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    trimmed.eq_ignore_ascii_case("ci-latest")
+        || trimmed
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ci-v"))
+}
+
 /// Strictly validate that a signed manifest matches the requested update channel (`stable` / `ci`).
-/// Rejects mismatched or unknown channels, as well as `ci-latest` tags delivered on the `stable` channel.
+/// Rejects mismatched or unknown channels, as well as CI tags (`ci-latest` / `ci-v*`) delivered on the `stable` channel.
 pub fn validate_manifest_channel(
     manifest: &SignedUpdateManifest,
     expected_channel: &str,
@@ -276,9 +284,9 @@ pub fn validate_manifest_channel(
             "更新清单通道不匹配（期望 {expected}，实际 {actual}），已拒绝该更新源"
         )));
     }
-    if expected == UPDATE_CHANNEL_STABLE && manifest.tag.trim().eq_ignore_ascii_case("ci-latest") {
+    if expected == UPDATE_CHANNEL_STABLE && is_ci_release_tag(&manifest.tag) {
         return Err(AppError::InvalidInput(
-            "Stable 通道拒绝接收标记为 ci-latest 的更新清单，已拒绝该更新源".into(),
+            "Stable 通道拒绝接收 CI 标签（ci-latest / ci-v*）的更新清单，已拒绝该更新源".into(),
         ));
     }
     Ok(())
@@ -562,7 +570,7 @@ fn manifest_to_update_info_with_running(
         .channel
         .trim()
         .eq_ignore_ascii_case(UPDATE_CHANNEL_CI)
-        || manifest.tag.eq_ignore_ascii_case("ci-latest")
+        || is_ci_release_tag(&manifest.tag)
     {
         UPDATE_CHANNEL_CI.to_string()
     } else {
@@ -1653,24 +1661,46 @@ mod tests {
         assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "STABLE").is_ok());
         assert!(verify_manifest_envelope_for_channel(&stable_env, &pub_b64, "ci").is_err());
 
-        // Same-channel ci passes; cross-channel request for stable rejects
+        // Same-channel ci passes (both rolling pointer and versioned ci-v* tags); cross-channel request for stable rejects
         let ci_env = sign_envelope(&key, &sample_payload_with_channel(Some("ci"), "ci-latest"));
         assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "ci").is_ok());
         assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "CI").is_ok());
         assert!(verify_manifest_envelope_for_channel(&ci_env, &pub_b64, "stable").is_err());
+
+        let ci_versioned_env = sign_envelope(
+            &key,
+            &sample_payload_with_channel(Some("ci"), "ci-v1.2.3-ci.3.ga8fc4b1"),
+        );
+        assert!(verify_manifest_envelope_for_channel(&ci_versioned_env, &pub_b64, "ci").is_ok());
+        assert!(verify_manifest_envelope_for_channel(&ci_versioned_env, &pub_b64, "CI").is_ok());
+        assert!(
+            verify_manifest_envelope_for_channel(&ci_versioned_env, &pub_b64, "stable").is_err()
+        );
 
         // Omitted channel defaults to stable -> passes stable, rejects ci
         let default_env = sign_envelope(&key, &sample_payload_with_channel(None, "v0.5.1"));
         assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "stable").is_ok());
         assert!(verify_manifest_envelope_for_channel(&default_env, &pub_b64, "ci").is_err());
 
-        // Spoofed stable channel with ci-latest tag is rejected on both channels
+        // Spoofed stable channel with ci-latest or ci-v* tag is rejected on both channels
         let spoofed_env = sign_envelope(
             &key,
             &sample_payload_with_channel(Some("stable"), "ci-latest"),
         );
         assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "stable").is_err());
         assert!(verify_manifest_envelope_for_channel(&spoofed_env, &pub_b64, "ci").is_err());
+
+        let spoofed_versioned_env = sign_envelope(
+            &key,
+            &sample_payload_with_channel(Some("stable"), "ci-v1.2.3-ci.3.ga8fc4b1"),
+        );
+        assert!(
+            verify_manifest_envelope_for_channel(&spoofed_versioned_env, &pub_b64, "stable")
+                .is_err()
+        );
+        assert!(
+            verify_manifest_envelope_for_channel(&spoofed_versioned_env, &pub_b64, "ci").is_err()
+        );
 
         // Unknown channel in manifest or expected channel is rejected
         let unknown_env = sign_envelope(
