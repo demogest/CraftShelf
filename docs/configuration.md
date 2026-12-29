@@ -75,7 +75,7 @@ pwsh -File scripts/build.ps1 -Bundle -Bundles nsis
 
 ### [Linux 与 macOS 验证](../.github/workflows/cross-platform.yml)
 
-PR、推送 `v*` 标签或手动运行时，工作流在 Ubuntu 22.04 x64 和 macOS Apple Silicon 上验证构建。Linux 测试使用无头 Secret Service。PR 只验证编译和测试。推送标签或手动启用 `package_bundles`（默认开启）时，Linux 会上传 DEB 与 AppImage 作为 Actions 产物。macOS 当前缺少 `src-tauri/icons/icon.icns`，自动使用 `--no-bundle`。此工作流不发布 GitHub Release。
+PR、推送 `v*` 标签或手动运行时，工作流在 Ubuntu 22.04 x64 和 macOS Apple Silicon 上验证构建。Linux 测试使用无头 Secret Service。PR 只验证编译和测试。推送标签或手动启用 `package_bundles`（默认开启）时，工作流与 Windows 流水线一致地透传并校验 `CRAFTSHELF_MS_CLIENT_ID` 与 `CRAFTSHELF_MS_AUTH_ENABLED`，Linux 会上传 DEB 与 AppImage 作为 Actions 产物。macOS 当前缺少 `src-tauri/icons/icon.icns`，自动使用 `--no-bundle`。此工作流不发布 GitHub Release。
 
 ### [持续安全扫描](../.github/workflows/security.yml)
 

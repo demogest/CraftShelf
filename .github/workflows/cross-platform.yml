@@ -246,11 +246,25 @@ jobs:
         if: github.event_name != 'pull_request' && steps.pkg_mode.outputs.should_bundle == 'true'
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          CRAFTSHELF_MS_CLIENT_ID: ${{ secrets.CRAFTSHELF_MS_CLIENT_ID || vars.CRAFTSHELF_MS_CLIENT_ID || '' }}
+          CRAFTSHELF_MS_AUTH_ENABLED: ${{ vars.CRAFTSHELF_MS_AUTH_ENABLED || 'false' }}
           CRAFTSHELF_UPDATER_PUBLIC_KEY: ${{ vars.CRAFTSHELF_UPDATER_PUBLIC_KEY || secrets.CRAFTSHELF_UPDATER_PUBLIC_KEY || '' }}
           CRAFTSHELF_UPDATER_REPO: ${{ vars.CRAFTSHELF_UPDATER_REPO || '' }}
           CRAFTSHELF_BUILD_COMMIT: ${{ steps.pkg_mode.outputs.build_commit }}
         run: |
           set -euo pipefail
+          trimmed_ms_id="$(printf '%s' "${CRAFTSHELF_MS_CLIENT_ID:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          uuid_re='^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+          if [[ -z "${trimmed_ms_id}" ]]; then
+            export CRAFTSHELF_MS_AUTH_ENABLED="false"
+            unset CRAFTSHELF_MS_CLIENT_ID
+            echo "No CRAFTSHELF_MS_CLIENT_ID configured; building with Microsoft auth disabled."
+          elif [[ ! "${trimmed_ms_id}" =~ ${uuid_re} ]]; then
+            echo "Invalid CRAFTSHELF_MS_CLIENT_ID format; expected standard UUID." >&2
+            exit 1
+          else
+            export CRAFTSHELF_MS_CLIENT_ID="${trimmed_ms_id}"
+          fi
           if [[ -z "${CRAFTSHELF_UPDATER_PUBLIC_KEY}" ]]; then
             unset CRAFTSHELF_UPDATER_PUBLIC_KEY
           fi

@@ -28,7 +28,7 @@
 
 | 事项 | 类别 | 当前状态 | 影响范围与启用路径 |
 |---|---|---|---|
-| **Microsoft OAuth（Azure / Minecraft 正版登录）** | 外部审批 | 审核中 | 设备码登录、令牌保护与编译开关已就绪；获批后按[配置说明](docs/configuration.md)在 Windows 与跨平台发布流水线统一配置 `CRAFTSHELF_MS_CLIENT_ID` 与 `CRAFTSHELF_MS_AUTH_ENABLED=true` |
+| **Microsoft OAuth（Azure / Minecraft 正版登录）** | 外部审批 | 已获批 | Mojang App ID 审批已通过；Windows 与跨平台发布流水线均已接入 `CRAFTSHELF_MS_CLIENT_ID` 与 `CRAFTSHELF_MS_AUTH_ENABLED=true`（详见[配置说明](docs/configuration.md)） |
 | **SignPath Foundation 开源代码签名** | 外部审批 | 上次申请未获批准 | CI 已接入上传、回拉与 `Authenticode` 有效性校验，默认关闭；满足条件后重新申请。期间 Windows 发行包保持未签名并附 `SHA256SUMS.txt` 与 Ed25519 签名更新清单（详见[签名政策](docs/code-signing-policy.md)） |
 | **Apple Developer ID 签名与公证** | 平台发行前置条件 | 尚未配置 | macOS 从「验证中 / 预览」毕业为「正式发行」的硬性前提 |
 
